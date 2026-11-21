@@ -1,0 +1,14 @@
+[package]
+name = "aether-platform-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Safe, OS-independent Aether OS platform abstraction traits and types."
+
+[dependencies]
+
+[lints]
+workspace = true

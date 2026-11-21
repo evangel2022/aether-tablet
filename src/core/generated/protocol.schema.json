@@ -1,0 +1,837 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AgentId": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "AgentSnapshot": {
+      "properties": {
+        "agent_id": {
+          "$ref": "#/definitions/AgentId"
+        },
+        "capability_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/AgentStatus"
+        }
+      },
+      "required": [
+        "agent_id",
+        "capability_ids",
+        "name",
+        "role",
+        "status"
+      ],
+      "type": "object"
+    },
+    "AgentStatus": {
+      "enum": [
+        "idle",
+        "working",
+        "waiting",
+        "offline"
+      ],
+      "type": "string"
+    },
+    "AppId": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "AppManifest": {
+      "properties": {
+        "app_id": {
+          "$ref": "#/definitions/AppId"
+        },
+        "icon_id": {
+          "description": "The Shell resolves this stable id to a presentation icon.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "window_height": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_min_height": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_min_width": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_width": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "app_id",
+        "icon_id",
+        "name",
+        "window_height",
+        "window_min_height",
+        "window_min_width",
+        "window_width"
+      ],
+      "type": "object"
+    },
+    "CapabilityDecision": {
+      "properties": {
+        "decision": {
+          "$ref": "#/definitions/CapabilityDecisionKind"
+        },
+        "expires_at_ms": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UnixMillis"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Unix epoch milliseconds."
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        }
+      },
+      "required": [
+        "decision",
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "CapabilityDecisionKind": {
+      "enum": [
+        "granted",
+        "denied",
+        "prompt_required"
+      ],
+      "type": "string"
+    },
+    "CapabilityRequest": {
+      "properties": {
+        "capability_id": {
+          "type": "string"
+        },
+        "principal": {
+          "description": "`shell`, `agent:<id>` or `app:<id>`.",
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        }
+      },
+      "required": [
+        "capability_id",
+        "principal",
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "CommandRequest": {
+      "properties": {
+        "locale": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "submitted_at_ms": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UnixMillis"
+            }
+          ],
+          "description": "Unix epoch milliseconds."
+        }
+      },
+      "required": [
+        "locale",
+        "prompt",
+        "request_id",
+        "submitted_at_ms"
+      ],
+      "type": "object"
+    },
+    "CommandResponse": {
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CoreError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "run_id": {
+          "$ref": "#/definitions/RunId"
+        }
+      },
+      "required": [
+        "accepted",
+        "request_id",
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "CoreError": {
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/CoreErrorCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "CoreErrorCode": {
+      "enum": [
+        "invalid_request",
+        "unsupported_protocol_version",
+        "capability_denied",
+        "not_found",
+        "not_implemented",
+        "timeout",
+        "cancelled",
+        "invalid_provenance",
+        "internal"
+      ],
+      "type": "string"
+    },
+    "EventId": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "HelloRequest": {
+      "properties": {
+        "client_name": {
+          "type": "string"
+        },
+        "client_version": {
+          "type": "string"
+        },
+        "protocol_version": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        }
+      },
+      "required": [
+        "client_name",
+        "client_version",
+        "protocol_version",
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "HelloResponse": {
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "core_version": {
+          "type": "string"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CoreError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protocol_version": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "server_time_ms": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UnixMillis"
+            }
+          ],
+          "description": "Unix epoch milliseconds."
+        }
+      },
+      "required": [
+        "accepted",
+        "capabilities",
+        "core_version",
+        "protocol_version",
+        "request_id",
+        "server_time_ms"
+      ],
+      "type": "object"
+    },
+    "PingRequest": {
+      "properties": {
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "sent_at_ms": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UnixMillis"
+            }
+          ],
+          "description": "Unix epoch milliseconds."
+        }
+      },
+      "required": [
+        "request_id",
+        "sent_at_ms"
+      ],
+      "type": "object"
+    },
+    "PingResponse": {
+      "properties": {
+        "core_version": {
+          "type": "string"
+        },
+        "received_at_ms": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UnixMillis"
+            }
+          ],
+          "description": "Unix epoch milliseconds."
+        },
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        }
+      },
+      "required": [
+        "core_version",
+        "received_at_ms",
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "RequestId": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "RunEvent": {
+      "description": "Explicit discriminated union for execution events.\n\nSerialized form is internally tagged with `type`, for example: `{\"type\":\"started\",\"event_id\":\"evt-1\",\"run_id\":\"run-1\",...}`.",
+      "oneOf": [
+        {
+          "properties": {
+            "at_ms": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/UnixMillis"
+                }
+              ],
+              "description": "Unix epoch milliseconds."
+            },
+            "event_id": {
+              "$ref": "#/definitions/EventId"
+            },
+            "provenance": {
+              "$ref": "#/definitions/RuntimeProvenance"
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            },
+            "type": {
+              "enum": [
+                "started"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "at_ms",
+            "event_id",
+            "provenance",
+            "run_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "at_ms": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/UnixMillis"
+                }
+              ],
+              "description": "Unix epoch milliseconds."
+            },
+            "event_id": {
+              "$ref": "#/definitions/EventId"
+            },
+            "provenance": {
+              "$ref": "#/definitions/RuntimeProvenance"
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            },
+            "stage_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "stage"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "at_ms",
+            "event_id",
+            "provenance",
+            "run_id",
+            "stage_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "at_ms": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/UnixMillis"
+                }
+              ],
+              "description": "Unix epoch milliseconds."
+            },
+            "event_id": {
+              "$ref": "#/definitions/EventId"
+            },
+            "provenance": {
+              "$ref": "#/definitions/RuntimeProvenance"
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            },
+            "type": {
+              "enum": [
+                "completed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "at_ms",
+            "event_id",
+            "provenance",
+            "run_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "at_ms": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/UnixMillis"
+                }
+              ],
+              "description": "Unix epoch milliseconds."
+            },
+            "event_id": {
+              "$ref": "#/definitions/EventId"
+            },
+            "provenance": {
+              "$ref": "#/definitions/RuntimeProvenance"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            },
+            "type": {
+              "enum": [
+                "cancelled"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "at_ms",
+            "event_id",
+            "provenance",
+            "run_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "at_ms": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/UnixMillis"
+                }
+              ],
+              "description": "Unix epoch milliseconds."
+            },
+            "error": {
+              "$ref": "#/definitions/CoreError"
+            },
+            "event_id": {
+              "$ref": "#/definitions/EventId"
+            },
+            "provenance": {
+              "$ref": "#/definitions/RuntimeProvenance"
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            },
+            "type": {
+              "enum": [
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "at_ms",
+            "error",
+            "event_id",
+            "provenance",
+            "run_id",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RunId": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "RuntimeProvenance": {
+      "description": "A validated runtime provenance record with a strict model/simulated shape.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "simulated"
+            },
+            "provider_id": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "model"
+            },
+            "model_id": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "provider_id": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "model_id",
+            "provider_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SnapshotRequest": {
+      "properties": {
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "SnapshotResponse": {
+      "properties": {
+        "agents": {
+          "items": {
+            "$ref": "#/definitions/AgentSnapshot"
+          },
+          "type": "array"
+        },
+        "apps": {
+          "items": {
+            "$ref": "#/definitions/AppManifest"
+          },
+          "type": "array"
+        },
+        "core_version": {
+          "type": "string"
+        },
+        "generated_at_ms": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UnixMillis"
+            }
+          ],
+          "description": "Unix epoch milliseconds."
+        },
+        "protocol_version": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/definitions/TaskSnapshot"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "agents",
+        "apps",
+        "core_version",
+        "generated_at_ms",
+        "protocol_version",
+        "request_id",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "TaskId": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "TaskSnapshot": {
+      "properties": {
+        "agent_id": {
+          "$ref": "#/definitions/AgentId"
+        },
+        "created_at_ms": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UnixMillis"
+            }
+          ],
+          "description": "Unix epoch milliseconds."
+        },
+        "provenance": {
+          "$ref": "#/definitions/RuntimeProvenance"
+        },
+        "run_id": {
+          "$ref": "#/definitions/RunId"
+        },
+        "status": {
+          "$ref": "#/definitions/TaskStatus"
+        },
+        "task_id": {
+          "$ref": "#/definitions/TaskId"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UnixMillis"
+            }
+          ],
+          "description": "Unix epoch milliseconds."
+        }
+      },
+      "required": [
+        "agent_id",
+        "created_at_ms",
+        "provenance",
+        "run_id",
+        "status",
+        "task_id",
+        "title",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "TaskStatus": {
+      "enum": [
+        "queued",
+        "running",
+        "review",
+        "completed",
+        "cancelled",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "UnixMillis": {
+      "format": "uint64",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "properties": {
+    "agent_snapshot": {
+      "$ref": "#/definitions/AgentSnapshot"
+    },
+    "app_manifest": {
+      "$ref": "#/definitions/AppManifest"
+    },
+    "capability_decision": {
+      "$ref": "#/definitions/CapabilityDecision"
+    },
+    "capability_request": {
+      "$ref": "#/definitions/CapabilityRequest"
+    },
+    "command_request": {
+      "$ref": "#/definitions/CommandRequest"
+    },
+    "command_response": {
+      "$ref": "#/definitions/CommandResponse"
+    },
+    "core_error": {
+      "$ref": "#/definitions/CoreError"
+    },
+    "hello_request": {
+      "$ref": "#/definitions/HelloRequest"
+    },
+    "hello_response": {
+      "$ref": "#/definitions/HelloResponse"
+    },
+    "ping_request": {
+      "$ref": "#/definitions/PingRequest"
+    },
+    "ping_response": {
+      "$ref": "#/definitions/PingResponse"
+    },
+    "run_event": {
+      "$ref": "#/definitions/RunEvent"
+    },
+    "snapshot_request": {
+      "$ref": "#/definitions/SnapshotRequest"
+    },
+    "snapshot_response": {
+      "$ref": "#/definitions/SnapshotResponse"
+    },
+    "task_snapshot": {
+      "$ref": "#/definitions/TaskSnapshot"
+    }
+  },
+  "required": [
+    "agent_snapshot",
+    "app_manifest",
+    "capability_decision",
+    "capability_request",
+    "command_request",
+    "command_response",
+    "core_error",
+    "hello_request",
+    "hello_response",
+    "ping_request",
+    "ping_response",
+    "run_event",
+    "snapshot_request",
+    "snapshot_response",
+    "task_snapshot"
+  ],
+  "title": "ProtocolCatalog",
+  "type": "object",
+  "x-aether-protocol-version": 1
+}

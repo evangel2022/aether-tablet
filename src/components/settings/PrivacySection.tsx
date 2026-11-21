@@ -11,7 +11,7 @@ import { Button } from '@/components/ui/Button';
 import { SettingsCard } from '@/components/settings/SettingsCard';
 import { Toggle } from '@/components/ui/Toggle';
 import { useI18n } from '@/i18n';
-import { useDemoData } from '@/state/demo-data';
+import { useResetDemo } from '@/state/demo-data';
 import { useSettings } from '@/state/settings';
 
 export type ResetPhase = 'idle' | 'confirming' | 'done';
@@ -24,7 +24,7 @@ interface PrivacySectionProps {
 export function PrivacySection({ phase, onPhaseChange }: PrivacySectionProps) {
   const { t } = useI18n();
   const { settings, updateSetting, resetSettings } = useSettings();
-  const { resetDemoData } = useDemoData();
+  const resetDemo = useResetDemo();
 
   const localFacts = [
     t('settings.privacy.localFact1'),
@@ -39,7 +39,7 @@ export function PrivacySection({ phase, onPhaseChange }: PrivacySectionProps) {
   }, [phase, onPhaseChange]);
 
   const handleReset = () => {
-    resetDemoData();
+    resetDemo();
     resetSettings();
     onPhaseChange('done');
   };

@@ -1,8 +1,9 @@
-import { CalendarClock, ChevronRight, Clock } from 'lucide-react';
+import { CalendarClock, ChevronRight, Clock, Play, XCircle } from 'lucide-react';
 import { getAgent } from '@/data/agents';
 import { AgentAvatar } from '@/components/common/AgentAvatar';
 import { PriorityBadge, TaskStatusBadge } from '@/components/common/StatusBadge';
 import { Badge } from '@/components/ui/Badge';
+import { Button } from '@/components/ui/Button';
 import { Progress } from '@/components/ui/Progress';
 import { useI18n } from '@/i18n';
 import type { TaskRecord } from '@/types';
@@ -10,15 +11,20 @@ import type { TaskRecord } from '@/types';
 interface TaskRowProps {
   task: TaskRecord;
   onOpen: (task: TaskRecord) => void;
+  onStart: (taskId: string) => void;
+  onCancel: (taskId: string) => void;
 }
 
-export function TaskRow({ task, onOpen }: TaskRowProps) {
+export function TaskRow({ task, onOpen, onStart, onCancel }: TaskRowProps) {
   const { t, tr } = useI18n();
   const agent = getAgent(task.agentId);
-  const showProgress = task.status === 'in_progress' || task.status === 'review';
+  const showProgress = task.status === 'running' || task.status === 'review';
+  const canStart = task.status === 'queued';
+  const canCancel = task.status === 'queued' || task.status === 'running' || task.status === 'review';
 
   return (
-    <button
+    <div>
+      <button
       type="button"
       data-testid={`task-row-${task.id}`}
       aria-haspopup="dialog"
@@ -92,6 +98,40 @@ export function TaskRow({ task, onOpen }: TaskRowProps) {
           <ChevronRight className="size-3.5" strokeWidth={2} aria-hidden />
         </span>
       </div>
-    </button>
+      </button>
+
+    {canStart || canCancel ? (
+      <div className="flex items-center justify-end gap-2 px-4 pb-3 -mt-1 sm:px-5">
+        {canStart ? (
+          <Button
+            size="sm"
+            variant="soft"
+            data-testid={`task-start-${task.id}`}
+            leadingIcon={<Play className="size-3.5" />}
+            onClick={(event) => {
+              event.stopPropagation();
+              onStart(task.id);
+            }}
+          >
+            {t('tasks.start.action')}
+          </Button>
+        ) : null}
+        {canCancel ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            data-testid={`task-cancel-${task.id}`}
+            leadingIcon={<XCircle className="size-3.5" />}
+            onClick={(event) => {
+              event.stopPropagation();
+              onCancel(task.id);
+            }}
+          >
+            {t('tasks.cancel.action')}
+          </Button>
+        ) : null}
+      </div>
+    ) : null}
+    </div>
   );
 }

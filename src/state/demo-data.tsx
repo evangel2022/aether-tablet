@@ -11,7 +11,6 @@ import {
 import { getAgent } from '@/data/agents';
 import { INITIAL_MEMORIES } from '@/data/memories';
 import { INITIAL_NOTIFICATIONS } from '@/data/notifications';
-import { INITIAL_TASKS } from '@/data/tasks';
 import { translate, translateAll } from '@/i18n/translate';
 import {
   SIMULATED_STEP_MS,
@@ -19,20 +18,8 @@ import {
   buildCommandRun,
 } from '@/lib/command-simulation';
 import { createId, truncate } from '@/lib/format';
-import type {
-  AppNotification,
-  CommandRun,
-  MemoryItem,
-  TaskRecord,
-} from '@/types';
-
-function cloneTasks(source: TaskRecord[]): TaskRecord[] {
-  return source.map((task) => ({
-    ...task,
-    tags: [...task.tags],
-    steps: task.steps.map((step) => ({ ...step })),
-  }));
-}
+import { useTaskEngine } from '@/state/task-engine';
+import type { AppNotification, CommandRun, MemoryItem, TaskRecord } from '@/types';
 
 function cloneMemories(source: MemoryItem[]): MemoryItem[] {
   return source.map((memory) => ({ ...memory, tags: [...memory.tags] }));
@@ -43,6 +30,7 @@ function cloneNotifications(source: AppNotification[]): AppNotification[] {
 }
 
 interface DemoDataContextValue {
+  /** Read-only view of the authoritative task store (owned by TaskEngine). */
   tasks: TaskRecord[];
   memories: MemoryItem[];
   notifications: AppNotification[];
@@ -60,8 +48,22 @@ interface DemoDataContextValue {
 
 const DemoDataContext = createContext<DemoDataContextValue | null>(null);
 
-export function DemoDataProvider({ children }: { children: ReactNode }) {
-  const [tasks, setTasks] = useState<TaskRecord[]>(() => cloneTasks(INITIAL_TASKS));
+/**
+ * Demo concerns that are not Task lifecycle: memories, notifications and the
+ * simulated Command Center run.
+ *
+ * Task state is owned by `TaskEngineProvider`; this provider reads it and can
+ * append simulated tasks to it. It never keeps a second task copy.
+ */
+export function DemoDataProvider({
+  children,
+  tasks,
+  appendTask,
+}: {
+  children: ReactNode;
+  tasks: TaskRecord[];
+  appendTask: (task: TaskRecord) => void;
+}) {
   const [memories, setMemories] = useState<MemoryItem[]>(() =>
     cloneMemories(INITIAL_MEMORIES),
   );
@@ -96,7 +98,7 @@ export function DemoDataProvider({ children }: { children: ReactNode }) {
     });
   }, [activeRun]);
 
-  /* A completed simulation creates an explicitly-labelled demo task. */
+  /* A completed simulation appends an explicitly-labelled demo task. */
   useEffect(() => {
     if (!activeRun || activeRun.status !== 'ready') return;
     if (finalizedRuns.current.has(activeRun.id)) return;
@@ -105,7 +107,7 @@ export function DemoDataProvider({ children }: { children: ReactNode }) {
     const agent = getAgent(activeRun.agentId);
     const taskId = createId('task');
     const shortPrompt = truncate(
-      activeRun.prompt.replace(/[。．.!?！？]+$/u, ''),
+      activeRun.prompt.replace(/[。．.!?？！]+$/u, ''),
       110,
     );
     const shortTitle = {
@@ -132,9 +134,13 @@ export function DemoDataProvider({ children }: { children: ReactNode }) {
         id: `cmd-${step.id}`,
         label: step.label,
         detail: step.detail,
-        status: 'done',
+        status: 'done' as const,
       })),
       output: translateAll('command.task.output'),
+      scenario: 'success',
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+      events: [],
     };
 
     const notificationTitle = translateAll('command.notification.title');
@@ -149,7 +155,7 @@ export function DemoDataProvider({ children }: { children: ReactNode }) {
       }),
     };
 
-    setTasks((current) => [task, ...current]);
+    appendTask(task);
     setNotifications((current) => [
       {
         id: createId('note'),
@@ -161,7 +167,7 @@ export function DemoDataProvider({ children }: { children: ReactNode }) {
       },
       ...current,
     ]);
-  }, [activeRun]);
+  }, [activeRun, appendTask]);
 
   const runCommand = useCallback((prompt: string): CommandRun | null => {
     const trimmed = prompt.trim();
@@ -215,7 +221,6 @@ export function DemoDataProvider({ children }: { children: ReactNode }) {
   const clearNotifications = useCallback(() => setNotifications([]), []);
 
   const resetDemoData = useCallback(() => {
-    setTasks(cloneTasks(INITIAL_TASKS));
     setMemories(cloneMemories(INITIAL_MEMORIES));
     setNotifications(cloneNotifications(INITIAL_NOTIFICATIONS));
     setActiveRun(null);
@@ -267,4 +272,17 @@ export function useDemoData(): DemoDataContextValue {
     throw new Error('useDemoData must be used inside DemoDataProvider');
   }
   return context;
+}
+
+/**
+ * Reset both halves of the demo: Task lifecycle (TaskEngine) and the unrelated
+ * demo concerns owned here.
+ */
+export function useResetDemo() {
+  const demo = useDemoData();
+  const engine = useTaskEngine();
+  return useCallback(() => {
+    engine.resetTasks();
+    demo.resetDemoData();
+  }, [demo, engine]);
 }

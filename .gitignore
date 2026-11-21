@@ -18,6 +18,8 @@ id_ed25519
 dist
 dist-ssr
 *.local
+crates/target
+target
 
 # Test output
 coverage

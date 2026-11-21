@@ -9,13 +9,24 @@ import { DetailSheet } from '@/components/ui/DetailSheet';
 import { Progress } from '@/components/ui/Progress';
 import { TaskStepTimeline } from '@/components/tasks/TaskStepTimeline';
 import { useI18n } from '@/i18n';
-import type { TaskRecord } from '@/types';
+import type { TaskExecutionEvent, TaskRecord } from '@/types';
 
 interface TaskDetailSheetProps {
   task: TaskRecord | null;
   open: boolean;
   onClose: () => void;
+  onStart?: (taskId: string) => void;
+  onCancel?: (taskId: string) => void;
 }
+
+const STATUS_LABEL_KEYS = {
+  queued: 'status.queued',
+  running: 'status.running',
+  review: 'status.review',
+  completed: 'status.completed',
+  cancelled: 'status.cancelled',
+  failed: 'status.failed',
+} as const;
 
 function SectionLabel({ children }: { children: string }) {
   return (
@@ -34,12 +45,117 @@ function MetaRow({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+/**
+ * Read-only execution history rendered from the authoritative `task.events`
+ * recorded by the Task Engine. Nothing is synthesised here: if the task has no
+ * events, an empty state is shown.
+ */
+function TaskExecutionHistory({ task }: { task: TaskRecord }) {
+  const { t, tr } = useI18n();
+  const events: TaskExecutionEvent[] = task.events ?? [];
+
+  const formatTime = (atMs: number): string | null => {
+    if (!Number.isFinite(atMs) || atMs <= 0) return null;
+    const date = new Date(atMs);
+    const pad = (value: number) => String(value).padStart(2, '0');
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  };
+
+  const transitionLabel = (event: TaskExecutionEvent): string | null => {
+    if (event.kind !== 'status' || !event.status) return null;
+    return t(STATUS_LABEL_KEYS[event.status]);
+  };
+
+  return (
+    <div className="mt-5" data-testid="task-execution-history">
+      <div className="flex items-center justify-between gap-3">
+        <SectionLabel>{t('tasks.events.history.title')}</SectionLabel>
+        <span className="text-[10px] font-medium tabular-nums text-muted">
+          {t('tasks.events.history.count', { count: events.length })}
+        </span>
+      </div>
+
+      {events.length === 0 ? (
+        <div
+          data-testid="task-execution-history-empty"
+          className="mt-3 rounded-[17px] border border-dashed border-line/15 px-3.5 py-3"
+        >
+          <p className="text-[11px] leading-relaxed text-muted">
+            {t('tasks.events.history.empty')}
+          </p>
+          <p className="mt-1 text-[10.5px] leading-relaxed text-muted/80">
+            {t('tasks.events.history.emptyHint')}
+          </p>
+        </div>
+      ) : (
+        <ol className="mt-3 flex flex-col gap-0" data-testid="task-execution-history-list">
+          {events.map((event) => {
+            const kindLabel = t(
+              event.kind === 'status'
+                ? 'tasks.events.history.kindStatus'
+                : 'tasks.events.history.kindLog',
+            );
+            const transition = transitionLabel(event);
+            const time = formatTime(event.atMs);
+            const isFailure = event.status === 'failed' || event.status === 'cancelled';
+            return (
+              <li
+                key={event.id}
+                data-testid={`task-event-${event.id}`}
+                data-kind={event.kind}
+                data-status={event.status ?? ''}
+                className="relative flex gap-3 border-l border-line/20 pb-3 pl-3.5 last:pb-0"
+              >
+                <span
+                  className={`absolute -left-[3.5px] top-1.5 size-1.5 rounded-full ${
+                    isFailure ? 'bg-danger' : 'bg-accent'
+                  }`}
+                  aria-hidden
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="text-[9.5px] font-semibold uppercase tracking-[0.08em] text-muted">
+                      {kindLabel}
+                    </span>
+                    {transition ? (
+                      <span className="text-[11px] font-medium text-ink">
+                        {transition}
+                      </span>
+                    ) : null}
+                    {time ? (
+                      <span className="text-[10px] tabular-nums text-muted">{time}</span>
+                    ) : null}
+                  </div>
+                  {event.message ? (
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-ink-2">
+                      {tr(event.message)}
+                    </p>
+                  ) : null}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+
+      {task.failureReason ? (
+        <p
+          data-testid="task-execution-history-reason"
+          className="mt-3 rounded-[14px] border border-danger/25 bg-danger/[0.04] px-3.5 py-2.5 text-[11px] leading-relaxed text-danger"
+        >
+          {t('tasks.events.history.reason', { reason: tr(task.failureReason) })}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function TaskDetailContent({ task }: { task: TaskRecord }) {
   const { t, tr } = useI18n();
   const agent = getAgent(task.agentId);
   const originLabel =
     task.origin === 'simulated' ? t('tasks.simulatedPlan') : t('tasks.origin.demo');
-  const showProgress = task.status === 'in_progress' || task.status === 'review';
+  const showProgress = task.status === 'running' || task.status === 'review';
   const doneSteps = task.steps.filter((step) => step.status === 'done').length;
 
   return (
@@ -124,6 +240,8 @@ function TaskDetailContent({ task }: { task: TaskRecord }) {
           </p>
         </div>
       )}
+
+      <TaskExecutionHistory task={task} />
 
       <div className="mt-5">
         <SectionLabel>{t('tasks.detail.details')}</SectionLabel>

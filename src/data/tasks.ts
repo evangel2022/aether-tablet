@@ -13,7 +13,7 @@ export const INITIAL_TASKS: TaskRecord[] = [
       'Turn the latest interview notes and twelve product teardowns into a one-page brief with clear product implications for Aether OS.',
     ),
     agentId: 'research',
-    status: 'in_progress',
+    status: 'running',
     priority: 'high',
     progress: 68,
     updatedAt: localized('5 分钟前', '5m ago'),
@@ -71,7 +71,7 @@ export const INITIAL_TASKS: TaskRecord[] = [
       'Make desktop windows feel physical: predictable focus order, smooth dragging, restrained motion, and clear pinned-window behaviour.',
     ),
     agentId: 'coding',
-    status: 'in_progress',
+    status: 'running',
     priority: 'medium',
     progress: 42,
     updatedAt: localized('18 分钟前', '18m ago'),
@@ -354,3 +354,6 @@ export const INITIAL_TASKS: TaskRecord[] = [
     ],
   },
 ];
+
+/** Deterministic default dataset used by the demo Task engine. */
+export const DEFAULT_TASKS: TaskRecord[] = INITIAL_TASKS;

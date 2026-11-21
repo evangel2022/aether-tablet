@@ -99,10 +99,16 @@ export interface Agent {
 /*  Tasks                                                                     */
 /* -------------------------------------------------------------------------- */
 
-export type TaskStatus = 'in_progress' | 'queued' | 'review' | 'completed';
+export type TaskStatus =
+  | 'queued'
+  | 'running'
+  | 'review'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
 export type TaskPriority = 'high' | 'medium' | 'low';
 export type TaskStepStatus = 'done' | 'active' | 'pending';
-export type TaskOrigin = 'demo' | 'simulated';
+export type TaskOrigin = 'demo' | 'simulated' | 'created';
 
 export interface TaskStep {
   id: string;
@@ -126,6 +132,28 @@ export interface TaskRecord {
   tags: LocalizedText[];
   steps: TaskStep[];
   output?: LocalizedText;
+  /** Demo execution scenario selected at creation time. */
+  scenario?: TaskScenario;
+  /** Why a demo execution failed or timed out. */
+  failureReason?: LocalizedText;
+  /** Creation timestamp in epoch milliseconds (used for ordering). */
+  createdAtMs?: number;
+  /** Last update timestamp in epoch milliseconds. */
+  updatedAtMs?: number;
+  /** Observable demo execution events, most recent last. */
+  events?: TaskExecutionEvent[];
+}
+
+export type TaskScenario = 'success' | 'failure' | 'timeout';
+
+export interface TaskExecutionEvent {
+  /** Stable event id. */
+  id: string;
+  /** Event kind, mir: 'status', 'event'. */
+  kind: 'status' | 'log';
+  status?: TaskStatus;
+  message?: LocalizedText;
+  atMs: number;
 }
 
 /* -------------------------------------------------------------------------- */

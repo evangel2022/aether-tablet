@@ -1,0 +1,24 @@
+[package]
+name = "aether-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Aether OS headless System Core foundation."
+
+[features]
+# P2.2.3-R1 test-only fault injection for the Store close failure path.
+test-close-failure = []
+
+[dependencies]
+aether-domain = { path = "../aether-domain" }
+aether-platform-api = { path = "../aether-platform-api" }
+aether-protocol = { path = "../aether-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+
+[lints]
+workspace = true

@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react';
 import { TaskDetailSheet } from '@/components/tasks/TaskDetailSheet';
 import { TaskRow } from '@/components/tasks/TaskRow';
 import { TaskToolbar, type TaskFilter } from '@/components/tasks/TaskToolbar';
+import { TaskCreateDialog } from '@/components/tasks/TaskCreateDialog';
 import { Button } from '@/components/ui/Button';
 import { DemoBadge } from '@/components/ui/Badge';
 import { EmptyState } from '@/components/ui/EmptyState';
@@ -11,24 +12,26 @@ import { PageHeader } from '@/components/ui/PageHeader';
 import { getAgent } from '@/data/agents';
 import { useI18n, type TranslationKey } from '@/i18n';
 import { cn } from '@/lib/cn';
-import { useDemoData } from '@/state/demo-data';
-import { useDesktop } from '@/state/desktop';
-import { useWindows } from '@/state/windows';
+import { useTaskEngine } from '@/state/task-engine';
 import type { LocalizedText, TaskRecord, TaskStatus } from '@/types';
 
 /** Labels shared by the summary line, the empty state and the filter pills. */
 const STATUS_FILTER_KEYS = {
-  in_progress: 'status.inProgress',
   queued: 'status.queued',
+  running: 'status.running',
   review: 'status.review',
   completed: 'status.completed',
+  cancelled: 'status.cancelled',
+  failed: 'status.failed',
 } as const satisfies Record<TaskStatus, TranslationKey>;
 
 const EMPTY_TITLE_KEYS = {
-  in_progress: 'tasks.empty.filteredTitle.in_progress',
   queued: 'tasks.empty.filteredTitle.queued',
+  running: 'tasks.empty.filteredTitle.running',
   review: 'tasks.empty.filteredTitle.review',
   completed: 'tasks.empty.filteredTitle.completed',
+  cancelled: 'tasks.empty.filteredTitle.cancelled',
+  failed: 'tasks.empty.filteredTitle.failed',
 } as const satisfies Record<TaskStatus, TranslationKey>;
 
 type Translate = (
@@ -59,22 +62,24 @@ function matchesQuery(
 }
 
 export function TasksPage({ embedded = false }: { embedded?: boolean }) {
-  const { navigate } = useDesktop();
-  const { openApp } = useWindows();
-  const { tasks } = useDemoData();
+  const { tasks, startTask, cancelTask } = useTaskEngine();
   const { t, tr } = useI18n();
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [query, setQuery] = useState('');
   const [selectedTask, setSelectedTask] = useState<TaskRecord | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const counts = useMemo<Record<TaskFilter, number>>(() => {
     const next: Record<TaskFilter, number> = {
       all: tasks.length,
-      in_progress: 0,
       queued: 0,
+      running: 0,
       review: 0,
       completed: 0,
+      cancelled: 0,
+      failed: 0,
     };
     for (const task of tasks) {
       next[task.status] += 1;
@@ -115,7 +120,7 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
     }
     return t('tasks.summary.all', {
       tasks: formatTaskCount(t, tasks.length),
-      active: counts.in_progress,
+      active: counts.running,
       review: counts.review,
       completed: counts.completed,
     });
@@ -129,13 +134,8 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
     setQuery('');
   };
 
-  const openNewPlan = () => {
-    if (embedded) {
-      openApp('command');
-    } else {
-      navigate('command');
-    }
-  };
+  /* The primary creation entry point opens the task dialog. */
+  const openNewPlan = () => setCreateOpen(true);
 
   const openTask = (task: TaskRecord) => {
     setSelectedTask(task);
@@ -143,6 +143,27 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
   };
 
   const closeSheet = () => setSheetOpen(false);
+
+  /* The detail sheet must show live state from the authoritative store. */
+  const liveSelectedTask = selectedTask
+    ? (tasks.find((task) => task.id === selectedTask.id) ?? selectedTask)
+    : null;
+
+  const handleStart = (taskId: string) => {
+    setActionError(null);
+    if (!startTask(taskId)) {
+      setActionError(t('tasks.events.failed'));
+    }
+  };
+
+  const handleCancel = (taskId: string) => {
+    setActionError(null);
+    if (!cancelTask(taskId)) {
+      setActionError(t('tasks.events.failed'));
+    }
+  };
+
+  const closeCreate = () => setCreateOpen(false);
 
   const trimmedQuery = query.trim();
   const emptyTitle = trimmedQuery
@@ -172,7 +193,7 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
               <span className="text-[10.5px] font-medium text-muted">
                 {t('tasks.embeddedSummary', {
                   tasks: formatTaskCount(t, counts.all),
-                  active: counts.in_progress,
+                  active: counts.running,
                   review: counts.review,
                 })}
               </span>
@@ -273,14 +294,38 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
                 }}
                 className="border-b border-line/[0.05] last:border-b-0"
               >
-                <TaskRow task={task} onOpen={openTask} />
+                <TaskRow
+                  task={task}
+                  onOpen={openTask}
+                  onStart={handleStart}
+                  onCancel={handleCancel}
+                />
               </motion.div>
             ))}
           </div>
         )}
       </div>
 
-      <TaskDetailSheet task={selectedTask} open={sheetOpen} onClose={closeSheet} />
+      <TaskDetailSheet
+        task={liveSelectedTask}
+        open={sheetOpen}
+        onClose={closeSheet}
+        onStart={handleStart}
+        onCancel={handleCancel}
+      />
+      <TaskCreateDialog
+        open={createOpen}
+        onClose={closeCreate}
+        onCreated={(taskId) => {
+          const created = tasks.find((task) => task.id === taskId);
+          if (created) openTask(created);
+        }}
+      />
+      {actionError ? (
+        <p role="alert" className="mt-3 text-[11px] text-danger">
+          {actionError}
+        </p>
+      ) : null}
     </div>
   );
 }

@@ -1,0 +1,448 @@
+//! CP2-B2 loopback HTTP adapter.
+//!
+//! Transport only: every business operation delegates to
+//! [`aether_core::host_api::CoreTaskApi`]. This module owns no task state, holds
+//! no database transaction and never writes business state.
+//!
+//! Request handling uses a fixed pool of worker threads; each request holds a
+//! cloneable `CoreTaskApi` handle and never owns the `CoreRuntime`.
+
+pub mod routes;
+pub mod security;
+
+use std::io::Read;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use aether_core::host_api::CoreTaskApi;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use security::{RateLimiter, RequestLimits, SessionToken, ALLOWED_ORIGIN};
+
+/// Default loopback port for the HTTP adapter.
+pub const DEFAULT_PORT: u16 = 48_712;
+
+/// Fixed number of request-handling worker threads (bounded, never grows).
+const WORKER_THREADS: usize = 4;
+
+/// Failure to start the adapter.
+#[derive(Debug)]
+pub enum HttpStartError {
+    /// Could not bind the requested loopback address.
+    Bind(String),
+    /// The OS entropy source is unavailable, so no safe token could be made.
+    NoEntropy,
+    /// A worker thread could not be spawned.
+    Spawn(String),
+}
+
+impl std::fmt::Display for HttpStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bind(m) => write!(f, "http bind failed: {m}"),
+            Self::NoEntropy => write!(f, "csprng unavailable"),
+            Self::Spawn(m) => write!(f, "http worker spawn failed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for HttpStartError {}
+
+/// Shared, immutable configuration for every request.
+pub struct HttpContext {
+    pub api: CoreTaskApi,
+    pub token: SessionToken,
+    /// The exact `Host` value clients must send, e.g. `127.0.0.1:48712`.
+    pub bound_authority: String,
+    pub limits: RequestLimits,
+    pub started_at: Instant,
+    /// Set once shutdown begins: new business requests are refused.
+    admission_closed: AtomicBool,
+    /// Number of requests currently being served.
+    active: AtomicUsize,
+    /// Total requests observed (diagnostics only, no payloads).
+    pub requests: AtomicU64,
+    /// Sliding-window limiter for the credential bootstrap endpoint.
+    pub bootstrap: Mutex<RateLimiter>,
+}
+
+impl HttpContext {
+    fn new(api: CoreTaskApi, token: SessionToken, bound_authority: String) -> Self {
+        let limits = RequestLimits::default();
+        Self {
+            api,
+            token,
+            bound_authority,
+            bootstrap: Mutex::new(RateLimiter::new(
+                limits.bootstrap_per_minute,
+                std::time::Duration::from_secs(60),
+            )),
+            limits,
+            started_at: Instant::now(),
+            admission_closed: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            requests: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether the adapter still accepts business requests.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        !self.admission_closed.load(Ordering::SeqCst)
+    }
+
+    fn try_acquire_slot(&self) -> Option<ActiveSlot<'_>> {
+        let mut current = self.active.load(Ordering::SeqCst);
+        loop {
+            if current >= self.limits.max_concurrent {
+                return None;
+            }
+            match self.active.compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(ActiveSlot { context: self }),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+/// RAII guard tracking one in-flight request.
+struct ActiveSlot<'a> {
+    context: &'a HttpContext,
+}
+
+impl Drop for ActiveSlot<'_> {
+    fn drop(&mut self) {
+        self.context.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A running loopback HTTP adapter.
+pub struct HttpServer {
+    context: Arc<HttpContext>,
+    server: Arc<Server>,
+    workers: Vec<JoinHandle<()>>,
+    address: SocketAddr,
+}
+
+/// Starts the adapter against an existing Core API handle.
+pub struct HttpServerBuilder {
+    api: CoreTaskApi,
+    port: u16,
+}
+
+impl HttpServerBuilder {
+    #[must_use]
+    pub fn new(api: CoreTaskApi, port: u16) -> Self {
+        Self { api, port }
+    }
+
+    /// Bind `127.0.0.1:<port>` and start serving.
+    ///
+    /// Binding is IPv4 loopback by construction; no other address is reachable
+    /// from this code path.
+    pub fn start(self) -> Result<HttpServer, HttpStartError> {
+        let Some(token) = SessionToken::generate() else {
+            return Err(HttpStartError::NoEntropy);
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let server = Server::http(addr).map_err(|error| HttpStartError::Bind(error.to_string()))?;
+        let actual = server
+            .server_addr()
+            .to_ip()
+            .ok_or_else(|| HttpStartError::Bind("listener is not an ip socket".to_owned()))?;
+        let bound_authority = format!("127.0.0.1:{}", actual.port());
+
+        let context = Arc::new(HttpContext::new(self.api, token, bound_authority));
+        let server = Arc::new(server);
+
+        let mut workers = Vec::with_capacity(WORKER_THREADS);
+        for _ in 0..WORKER_THREADS {
+            let server = Arc::clone(&server);
+            let context = Arc::clone(&context);
+            let worker = thread::Builder::new()
+                .name("aether-http".to_owned())
+                .spawn(move || worker_loop(&server, &context))
+                .map_err(|error| HttpStartError::Spawn(error.to_string()))?;
+            workers.push(worker);
+        }
+
+        Ok(HttpServer {
+            context,
+            server,
+            workers,
+            address: actual,
+        })
+    }
+}
+
+fn worker_loop(server: &Server, context: &HttpContext) {
+    loop {
+        let request = match server.recv() {
+            Ok(request) => request,
+            // recv returns an error once unblock() has been signalled.
+            Err(_) => return,
+        };
+        // handle_request owns the shutdown gate and the concurrency slot, so
+        // the worker only forwards requests after reserving a slot.
+        context.requests.fetch_add(1, Ordering::Relaxed);
+        let Some(_slot) = context.try_acquire_slot() else {
+            respond_error(request, routes::ErrorKind::Overloaded);
+            continue;
+        };
+        handle_request(request, context);
+    }
+}
+
+impl HttpServer {
+    /// The port the listener actually bound.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.address.port()
+    }
+
+    /// The exact `Host` authority clients must send.
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        &self.context.bound_authority
+    }
+
+    /// The loopback socket address actually bound.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The shared request context.
+    #[must_use]
+    pub fn context(&self) -> &Arc<HttpContext> {
+        &self.context
+    }
+
+    /// The session token. Never logged by the host.
+    #[must_use]
+    pub fn token(&self) -> &SessionToken {
+        &self.context.token
+    }
+
+    /// Stop admitting new business requests. In-flight requests finish.
+    pub fn close_admission(&self) {
+        self.context.admission_closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Close admission, stop the listener and join every worker.
+    ///
+    /// Safe to call at most once per server (it consumes `self`).
+    pub fn shutdown(self) -> Result<(), HttpStartError> {
+        self.close_admission();
+        // Wake each blocked `recv()`; one `unblock` per worker.
+        for _ in 0..self.workers.len() {
+            self.server.unblock();
+        }
+        for worker in self.workers {
+            let _ = worker.join();
+        }
+        Ok(())
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Request handling                                                          */
+/* -------------------------------------------------------------------------- */
+
+/// Validate, authenticate and route one request.
+///
+/// Each rejection path consumes the request and writes exactly one response.
+fn handle_request(mut request: Request, context: &HttpContext) {
+    let method = request.method().clone();
+    let url = request.url().to_owned();
+
+    // 1. URI length.
+    if !context.limits.uri_ok(&url) {
+        return respond_error(request, routes::ErrorKind::UriTooLong);
+    }
+    // 2. Header size limits.
+    if !header_limits_ok(&request, context) {
+        return respond_error(request, routes::ErrorKind::HeaderTooLarge);
+    }
+    // 3. Host (anti DNS-rebinding).
+    if !security::host_allowed(header(&request, "Host"), &context.bound_authority) {
+        return respond_error(request, routes::ErrorKind::ForbiddenHost);
+    }
+    let path = url.split('?').next().unwrap_or("").to_owned();
+    let is_health_path = method == Method::Get && path == "/api/v1/health";
+
+    // 4. Origin (exact allowlist).
+    if !security::origin_allowed(header(&request, "Origin")) {
+        return respond_error(request, routes::ErrorKind::ForbiddenOrigin);
+    }
+    // 5. Fetch Metadata.
+    let fetch_site = header(&request, "Sec-Fetch-Site");
+    let fetch_mode = header(&request, "Sec-Fetch-Mode");
+    if matches!(
+        security::fetch_metadata(fetch_site, fetch_mode),
+        security::FetchMetadata::Rejected
+    ) {
+        return respond_error(request, routes::ErrorKind::ForbiddenOrigin);
+    }
+
+    // 6. Shutdown gate (health stays available for liveness probing).
+    if !is_health_path && !context.is_open() {
+        return respond_error(request, routes::ErrorKind::ShuttingDown);
+    }
+
+    // 7. Declared body length.
+    if !context.limits.body_length_ok(request.body_length()) {
+        return respond_error(request, routes::ErrorKind::PayloadTooLarge);
+    }
+    // 8. Read the body under a hard cap.
+    let mut body = Vec::new();
+    let cap = u64::try_from(context.limits.max_body_bytes).unwrap_or(u64::MAX);
+    if request
+        .as_reader()
+        .take(cap + 1)
+        .read_to_end(&mut body)
+        .is_err()
+    {
+        return respond_error(request, routes::ErrorKind::InvalidBody);
+    }
+    if body.len() > context.limits.max_body_bytes {
+        return respond_error(request, routes::ErrorKind::PayloadTooLarge);
+    }
+
+    // 9. Authenticate business endpoints (bootstrap issues the credential and
+    //    CORS preflight is unauthenticated by definition).
+    let is_preflight = method == Method::Options;
+    let needs_auth = !is_health_path && path != "/api/v1/bootstrap" && !is_preflight;
+    if needs_auth {
+        let authenticated = match header(&request, "Authorization") {
+            Some(value) => context.token.verify(bearer(value).unwrap_or("")),
+            None => false,
+        };
+        if !authenticated {
+            return respond_error(request, routes::ErrorKind::Unauthorized);
+        }
+    }
+
+    // 10. Delegate to the router, which only calls CoreTaskApi.
+    match routes::dispatch(context, &method, &path, &url, &body) {
+        Ok(outcome) => write_outcome(request, outcome),
+        Err(kind) => respond_error(request, kind),
+    }
+}
+
+fn header_limits_ok(request: &Request, context: &HttpContext) -> bool {
+    let mut total = 0_usize;
+    for header in request.headers() {
+        let field = header.field.as_str();
+        let name = field.as_str().len();
+        let value = header.value.as_str().len();
+        if name + value > context.limits.max_single_header_bytes {
+            return false;
+        }
+        total += name + value + 4;
+        if total > context.limits.max_header_bytes {
+            return false;
+        }
+    }
+    true
+}
+
+fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|candidate| candidate.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|candidate| candidate.value.as_str())
+}
+
+/// Extract the token from `Bearer <token>`.
+fn bearer(value: &str) -> Option<&str> {
+    let rest = value.strip_prefix("Bearer ")?;
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Responses                                                                 */
+/* -------------------------------------------------------------------------- */
+
+/// Headers attached to every response.
+pub fn cors_headers() -> Vec<Header> {
+    vec![
+        Header::from_bytes("Access-Control-Allow-Origin", ALLOWED_ORIGIN).expect("static header"),
+        Header::from_bytes("Vary", "Origin").expect("static header"),
+        Header::from_bytes("Cache-Control", "no-store").expect("static header"),
+        Header::from_bytes("X-Content-Type-Options", "nosniff").expect("static header"),
+    ]
+}
+
+fn write_outcome(request: Request, outcome: routes::HttpOutcome) {
+    let mut headers = cors_headers();
+    headers.extend(outcome.headers);
+    let status = StatusCode(outcome.status);
+    let data = outcome.body;
+    let length = data.len();
+    let mut cursor = std::io::Cursor::new(data);
+    let response = Response::new(status, headers, &mut cursor, Some(length), None);
+    let _ = request.respond(response);
+}
+
+fn respond_error(request: Request, kind: routes::ErrorKind) {
+    write_outcome(request, routes::error_response(&kind));
+}
+
+/// Send one raw HTTP/1.1 request and return the raw response text.
+///
+/// Test/diagnostic helper; used by integration tests that must exercise the
+/// real listener rather than calling handler functions directly.
+#[doc(hidden)]
+pub fn raw_request(addr: SocketAddr, raw: &[u8]) -> std::io::Result<String> {
+    use std::io::Write as _;
+    let mut stream = std::net::TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    stream.write_all(raw)?;
+    stream.flush()?;
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buffer.extend_from_slice(&chunk[..n]);
+                if response_complete(&buffer) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+fn response_complete(buffer: &[u8]) -> bool {
+    let Some(split) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buffer[..split]).to_ascii_lowercase();
+    let body_len = buffer.len() - (split + 4);
+    for line in head.lines() {
+        if let Some(rest) = line.strip_prefix("content-length:") {
+            if let Ok(expected) = rest.trim().parse::<usize>() {
+                return body_len >= expected;
+            }
+        }
+    }
+    true
+}

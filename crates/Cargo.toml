@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "aether-domain",
+    "aether-protocol",
+    "aether-platform-api",
+    "aether-platform-windows",
+    "aether-core",
+    "aether-host",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.0"
+license = "MIT"
+authors = ["Aether OS"]
+repository = "https://github.com/evangel2022/aether-os"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+schemars = { version = "0.8", features = ["derive"] }
+# CP2-B2: minimal blocking HTTP/1.1 server for the loopback host adapter.
+tiny_http = "0.12"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

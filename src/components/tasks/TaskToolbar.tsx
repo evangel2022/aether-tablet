@@ -8,10 +8,12 @@ import type { TaskStatus } from '@/types';
 export type TaskFilter = 'all' | TaskStatus;
 
 const STATUS_LABEL_KEYS = {
-  in_progress: 'status.inProgress',
   queued: 'status.queued',
+  running: 'status.running',
   review: 'status.review',
   completed: 'status.completed',
+  cancelled: 'status.cancelled',
+  failed: 'status.failed',
 } as const satisfies Record<TaskStatus, TranslationKey>;
 
 interface TaskToolbarProps {
@@ -39,12 +41,9 @@ export function TaskToolbar({
 }: TaskToolbarProps) {
   const { t } = useI18n();
 
-  const statusFilters: { value: TaskStatus; label: string }[] = [
-    { value: 'in_progress', label: t(STATUS_LABEL_KEYS.in_progress) },
-    { value: 'queued', label: t(STATUS_LABEL_KEYS.queued) },
-    { value: 'review', label: t(STATUS_LABEL_KEYS.review) },
-    { value: 'completed', label: t(STATUS_LABEL_KEYS.completed) },
-  ];
+  const statusFilters: { value: TaskStatus; label: string }[] = (
+    ['queued', 'running', 'review', 'completed', 'cancelled', 'failed'] as const
+  ).map((value) => ({ value, label: t(STATUS_LABEL_KEYS[value]) }));
 
   const options: FilterOption<TaskFilter>[] = [
     { value: 'all', label: t('common.all'), count: counts.all },

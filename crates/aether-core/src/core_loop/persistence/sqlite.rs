@@ -1,0 +1,3537 @@
+//! SQLite connection ownership, migration, transaction and backup primitives.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
+
+use aether_platform_api::PlatformError;
+#[cfg(test)]
+use aether_platform_api::PlatformProvider;
+use serde_json::Value;
+
+use super::core_epoch::CoreEpoch;
+use super::error::{PersistenceError, Result};
+use super::process_owner::{LeaseError, ProcessWriterOwner, WriterLeaseView};
+use crate::core_gate::{CoreGateError, CoreQuarantineGate};
+
+fn map_core_gate_error(error: CoreGateError) -> PersistenceError {
+    match error {
+        CoreGateError::Quarantined => PersistenceError::CoreQuarantined,
+        CoreGateError::ShuttingDown => PersistenceError::CoreShuttingDown,
+    }
+}
+
+fn map_lease_error(error: LeaseError) -> PersistenceError {
+    match error {
+        LeaseError::AlreadyLeased => PersistenceError::WriterLockUnavailable(
+            "a Store already holds this process writer lease".to_owned(),
+        ),
+    }
+}
+
+fn map_platform_error(error: PlatformError) -> PersistenceError {
+    match error {
+        PlatformError::AlreadyHeld { .. } => PersistenceError::WriterLockHeld,
+        PlatformError::Unavailable(source) => {
+            PersistenceError::WriterLockUnavailable(source.to_string())
+        }
+        PlatformError::UnsupportedPlatform => {
+            PersistenceError::WriterLockUnavailable("unsupported platform".to_owned())
+        }
+    }
+}
+use super::lifecycle::{
+    CloseFailure, CloseReceipt, CommitOutcome, ConnectionGeneration, ObservedTxnState,
+    StoreLifecycle, TransactionState,
+};
+use super::migrations::{migrate, schema_version, validate_history};
+use super::schema::{
+    payload_fingerprint, AppendedEvent, BackupReport, CommandOutcome, CommandRequest,
+    ConfigurationReport, EventDraft, EventRecord, IdempotencyRecord, IdempotentCommand,
+    MigrationReport, Mutation, MutationOutcome, MutationPlan, OutboxRecord, SequenceAllocation,
+    TaskState, TaskStateDraft, CANONICALIZATION_VERSION, CURRENT_SCHEMA_VERSION,
+    DEFAULT_BUSY_TIMEOUT_MS, FINGERPRINT_VERSION, FOREIGN_KEYS_ON, MAX_EVENT_PAYLOAD_BYTES,
+    RESPONSE_SCHEMA_VERSION, SINGLETON_ID, SYNCHRONOUS_FULL, TEST_DATABASE_APPLICATION_ID,
+    WAL_AUTOCHECKPOINT_PAGES,
+};
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupEpochFault {
+    None,
+    PanicBeforeCommit,
+    PanicAfterCommit,
+    UnknownAfterCommit,
+}
+
+/// Persisted application-level identity observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PersistedSystemIdentity {
+    Present(String),
+    Missing,
+    Corrupt(String),
+}
+
+/// Owns one SQLite connection and exposes only persistence primitives.
+///
+/// The connection is not a general-purpose SQL doorway: no method accepts
+/// caller-provided SQL.
+pub struct Store {
+    pub(super) connection: Connection,
+    path: PathBuf,
+    migration: MigrationReport,
+    lifecycle: StoreLifecycle,
+    transaction_state: TransactionState,
+    commit_outcome: Option<CommitOutcome>,
+    generation: ConnectionGeneration,
+    quarantine_reason: Option<String>,
+    test_database_marker: bool,
+    #[cfg(test)]
+    simulate_commit_unknown: bool,
+    #[cfg(test)]
+    simulate_commit_autocommit_false: bool,
+    #[cfg(test)]
+    simulate_rollback_failure: bool,
+    #[cfg(test)]
+    simulate_close_failure: bool,
+    #[cfg(test)]
+    panic_after_mutations: bool,
+    /// Test-only: fail the next idempotent write inside the transaction.
+    #[cfg(test)]
+    pre_commit_failure_armed: bool,
+    /// Non-owning lease on the process-level WriterLock owner. Declared last so
+    /// the SQLite connection closes before the lease reference is dropped.
+    writer_lease: Option<WriterLeaseView>,
+    core_epoch: Option<CoreEpoch>,
+    #[cfg(test)]
+    startup_epoch_fault: StartupEpochFault,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Store")
+            .field("path", &self.path)
+            .field("migration", &self.migration)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// Open or create a writable store, configure it and apply migrations.
+    #[cfg(test)]
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_busy_timeout(path, DEFAULT_BUSY_TIMEOUT_MS)
+    }
+
+    /// Test-only writable constructor. Production writable Stores must use
+    /// [`Store::open_with_platform`].
+    #[cfg(test)]
+    pub fn open_with_busy_timeout(path: impl AsRef<Path>, busy_timeout_ms: u64) -> Result<Self> {
+        Self::open_with_busy_timeout_internal(path, busy_timeout_ms, false, None)
+    }
+
+    /// Test-only legacy constructor. Production B4c open is
+    /// `open_with_owner`; this path is kept only for existing test fixtures.
+    #[cfg(test)]
+    pub(crate) fn open_with_platform(
+        path: impl AsRef<Path>,
+        busy_timeout_ms: u64,
+        platform: &dyn PlatformProvider,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let owner = ProcessWriterOwner::acquire(platform, path).map_err(map_platform_error)?;
+        let writer_lease = owner.try_lease().map_err(map_lease_error)?;
+        let mut store = Self::open_with_busy_timeout_internal(
+            path,
+            busy_timeout_ms,
+            false,
+            Some(writer_lease),
+        )?;
+        store.startup_core_epoch()?;
+        Ok(store)
+    }
+
+    /// B4c process-owned writable Store constructor.
+    ///
+    /// The external `ProcessWriterOwner` holds the final guard; the Store only
+    /// holds a non-owning lease. Closing/dropping the Store cannot release the
+    /// process lock while the owner is alive.
+    pub(crate) fn open_with_owner(
+        path: impl AsRef<Path>,
+        busy_timeout_ms: u64,
+        owner: &Arc<ProcessWriterOwner>,
+        gate: &CoreQuarantineGate,
+    ) -> Result<Self> {
+        gate.check_store_open().map_err(map_core_gate_error)?;
+        let writer_lease = owner.try_lease().map_err(map_lease_error)?;
+        let mut store = Self::open_with_busy_timeout_internal(
+            path.as_ref(),
+            busy_timeout_ms,
+            false,
+            Some(writer_lease),
+        )?;
+        store.startup_core_epoch()?;
+        Ok(store)
+    }
+
+    /// Test-only startup constructor with injected platform and epoch fault.
+    #[cfg(test)]
+    pub(crate) fn open_with_platform_for_test(
+        path: impl AsRef<Path>,
+        busy_timeout_ms: u64,
+        platform: &dyn PlatformProvider,
+        fault: StartupEpochFault,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let owner = ProcessWriterOwner::acquire(platform, path).map_err(map_platform_error)?;
+        let writer_lease = owner.try_lease().map_err(map_lease_error)?;
+        let mut store = Self::open_with_busy_timeout_internal(
+            path,
+            busy_timeout_ms,
+            false,
+            Some(writer_lease),
+        )?;
+        store.startup_epoch_fault = fault;
+        if fault == StartupEpochFault::UnknownAfterCommit {
+            store.simulate_commit_autocommit_false = true;
+        }
+        store.startup_core_epoch()?;
+        Ok(store)
+    }
+
+    /// Test-only secondary connection used by transaction-boundary tests. It
+    /// bypasses only the test-database marker check in test builds so a second
+    /// writable connection can observe/attempt a claim while the primary
+    /// transaction is open. It is absent from production builds.
+    #[cfg(test)]
+    pub(super) fn open_test_secondary(
+        path: impl AsRef<Path>,
+        busy_timeout_ms: u64,
+    ) -> Result<Self> {
+        Self::open_with_busy_timeout_internal(path, busy_timeout_ms, true, None)
+    }
+
+    fn open_with_busy_timeout_internal(
+        path: impl AsRef<Path>,
+        busy_timeout_ms: u64,
+        allow_test_database: bool,
+        writer_lease: Option<WriterLeaseView>,
+    ) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+
+        // Ownership was acquired before this constructor was entered. Test-only
+        // constructors deliberately pass None and are excluded from production
+        // writable Store enforcement.
+
+        // Read the version before changing any persistent connection setting.
+        // A read-only probe avoids journal-mode/WAL writes for an existing DB.
+        if let Some(preflight_version) = preflight_user_version(&path)? {
+            if preflight_version > CURRENT_SCHEMA_VERSION {
+                return Err(PersistenceError::UnsupportedSchemaVersion {
+                    found: preflight_version,
+                    supported: CURRENT_SCHEMA_VERSION,
+                });
+            }
+        }
+
+        let mut connection = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
+        )?;
+        if !allow_test_database {
+            reject_test_database(&connection)?;
+        }
+        // Re-check immediately after opening and before configuration. This is
+        // the path for a database that could not be opened read-only (for
+        // example, a WAL database without a usable read-only sidecar).
+        let opened_version = schema_version(&connection)?;
+        if opened_version > CURRENT_SCHEMA_VERSION {
+            return Err(PersistenceError::UnsupportedSchemaVersion {
+                found: opened_version,
+                supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+        configure_writable_connection(&connection, busy_timeout_ms)?;
+        let migration = migrate(&mut connection)?;
+        validate_schema_version(&connection)?;
+        validate_schema_objects(&connection)?;
+        quick_check_connection(&connection)?;
+        let test_database_marker = allow_test_database && is_test_database_marker(&connection)?;
+        Ok(Self {
+            connection,
+            path,
+            migration,
+            lifecycle: StoreLifecycle::Open,
+            transaction_state: TransactionState::Idle,
+            commit_outcome: Some(CommitOutcome::NotStarted),
+            generation: ConnectionGeneration::next(),
+            quarantine_reason: None,
+            test_database_marker,
+            #[cfg(test)]
+            simulate_commit_unknown: false,
+            #[cfg(test)]
+            simulate_commit_autocommit_false: false,
+            #[cfg(test)]
+            simulate_rollback_failure: false,
+            #[cfg(test)]
+            simulate_close_failure: false,
+            #[cfg(test)]
+            panic_after_mutations: false,
+            #[cfg(test)]
+            pre_commit_failure_armed: false,
+            writer_lease,
+            core_epoch: None,
+            #[cfg(test)]
+            startup_epoch_fault: StartupEpochFault::None,
+        })
+    }
+
+    /// Open an existing database read-only, without running migrations.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let connection = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        reject_test_database(&connection)?;
+        configure_read_only_connection(&connection)?;
+        validate_schema_version(&connection)?;
+        validate_history(&connection)?;
+        validate_schema_objects(&connection)?;
+        quick_check_connection(&connection)?;
+        Ok(Self {
+            connection,
+            path,
+            migration: MigrationReport {
+                from_version: CURRENT_SCHEMA_VERSION,
+                to_version: CURRENT_SCHEMA_VERSION,
+                applied: false,
+                checksum: 0,
+            },
+            lifecycle: StoreLifecycle::Open,
+            transaction_state: TransactionState::Idle,
+            commit_outcome: Some(CommitOutcome::NotStarted),
+            generation: ConnectionGeneration::next(),
+            quarantine_reason: None,
+            test_database_marker: false,
+            #[cfg(test)]
+            simulate_commit_unknown: false,
+            #[cfg(test)]
+            simulate_commit_autocommit_false: false,
+            #[cfg(test)]
+            simulate_rollback_failure: false,
+            #[cfg(test)]
+            simulate_close_failure: false,
+            #[cfg(test)]
+            panic_after_mutations: false,
+            #[cfg(test)]
+            pre_commit_failure_armed: false,
+            writer_lease: None,
+            core_epoch: None,
+            #[cfg(test)]
+            startup_epoch_fault: StartupEpochFault::None,
+        })
+    }
+
+    /// Open a test-marked Store. This method exists only in test builds; it
+    /// marks the database after opening so production opens of the same path
+    /// fail closed.
+    #[cfg(test)]
+    pub fn open_test(path: impl AsRef<Path>) -> Result<Self> {
+        let mut store = Self::open(path)?;
+        store.mark_test_database()?;
+        Ok(store)
+    }
+
+    /// Mark the current test database and remember that it is test-only.
+    #[cfg(test)]
+    pub fn mark_test_database(&mut self) -> Result<()> {
+        self.connection
+            .pragma_update(None, "application_id", TEST_DATABASE_APPLICATION_ID)?;
+        self.test_database_marker = true;
+        Ok(())
+    }
+
+    /// Test-only observation injection for the commit-uncertain state machine.
+    #[cfg(test)]
+    pub fn set_simulate_commit_unknown(&mut self, enabled: bool) {
+        self.simulate_commit_unknown = enabled;
+    }
+
+    /// Test-only hook: panic after mutations/idempotency are applied but before
+    /// COMMIT is requested. The transaction Drop performs rollback, but the
+    /// caller must treat the outcome as unknown and quarantine the Store.
+    #[cfg(test)]
+    pub fn set_panic_after_mutations(&mut self, enabled: bool) {
+        self.panic_after_mutations = enabled;
+    }
+
+    /// Quarantine this Store. This is deliberately not a recovery operation and
+    /// makes no claim that the current transaction terminated.
+    pub fn quarantine(&mut self, reason: impl Into<String>) {
+        if self.lifecycle == StoreLifecycle::Open
+            && self
+                .lifecycle
+                .can_transition_to(StoreLifecycle::Quarantined)
+        {
+            self.lifecycle = StoreLifecycle::Quarantined;
+        }
+        self.quarantine_reason = Some(reason.into());
+    }
+
+    /// Whether this Store has been quarantined.
+    #[must_use]
+    pub fn is_quarantined(&self) -> bool {
+        self.lifecycle.is_quarantined()
+    }
+
+    /// Current memory-only Store lifecycle (diagnostics/tests).
+    #[must_use]
+    pub(crate) fn lifecycle(&self) -> StoreLifecycle {
+        self.lifecycle
+    }
+
+    /// Current transaction phase (diagnostics/tests).
+    #[must_use]
+    pub(crate) fn transaction_state(&self) -> TransactionState {
+        self.transaction_state
+    }
+
+    /// Last established transaction-scoped CommitOutcome, if any.
+    #[must_use]
+    pub(crate) fn commit_outcome(&self) -> Option<CommitOutcome> {
+        self.commit_outcome
+    }
+
+    /// Process-local connection generation.
+    #[must_use]
+    pub(crate) fn generation(&self) -> ConnectionGeneration {
+        self.generation
+    }
+
+    /// Core Epoch bound to this Store, if it is a production writable Store.
+    #[must_use]
+    pub(crate) fn core_epoch(&self) -> Option<CoreEpoch> {
+        self.core_epoch
+    }
+
+    #[cfg(test)]
+    pub fn set_simulate_commit_autocommit_false(&mut self, enabled: bool) {
+        self.simulate_commit_autocommit_false = enabled;
+    }
+
+    #[cfg(test)]
+    pub fn set_simulate_close_failure(&mut self, enabled: bool) {
+        self.simulate_close_failure = enabled;
+    }
+
+    #[cfg(test)]
+    /// Test-only: arm a deterministic pre-COMMIT persistence failure.
+    #[cfg(test)]
+    pub(crate) fn arm_pre_commit_failure_for_test(&mut self) {
+        self.pre_commit_failure_armed = true;
+    }
+
+    /// Test-only: whether the pre-COMMIT failure is armed.
+    #[cfg(test)]
+    pub(crate) fn pre_commit_failure_armed_for_test(&self) -> bool {
+        self.pre_commit_failure_armed
+    }
+
+    /// Test-only: consume the armed pre-COMMIT failure flag.
+    #[cfg(test)]
+    pub(crate) fn take_pre_commit_failure_for_test(&mut self) -> bool {
+        std::mem::take(&mut self.pre_commit_failure_armed)
+    }
+
+    #[cfg(test)]
+    pub fn set_simulate_rollback_failure(&mut self, enabled: bool) {
+        self.simulate_rollback_failure = enabled;
+    }
+
+    #[cfg(test)]
+    fn note_simulated_commit_unknown(&mut self, reason: &str) {
+        self.transaction_state = TransactionState::TerminationUnknown;
+        self.commit_outcome = Some(CommitOutcome::OutcomeUnknown);
+        self.quarantine(reason);
+    }
+
+    #[cfg(test)]
+    fn note_simulated_rollback_failure(&mut self) {
+        self.transaction_state = TransactionState::TerminationUnknown;
+        self.commit_outcome = Some(CommitOutcome::OutcomeUnknown);
+        self.quarantine("simulated rollback failure after Core Epoch fencing rejection");
+    }
+
+    /// Test-only real COMMIT failure using a deferred foreign-key violation.
+    /// This exercises SQLite's actual COMMIT error path; it is not a fake error.
+    #[cfg(test)]
+    pub(crate) fn test_deferred_foreign_key_commit_error(&mut self) -> Result<()> {
+        self.with_immediate_transaction(|transaction| {
+            transaction.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+            transaction.execute(
+                "INSERT INTO event_outbox
+                    (event_id, destination, delivery_status, created_at_ms)
+                 VALUES ('missing-event-for-b2', 'test', 'pending', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn record_commit_result(&mut self, result: rusqlite::Result<()>) -> Result<()> {
+        let autocommit = self.connection.is_autocommit();
+        #[cfg(test)]
+        let autocommit = if self.simulate_commit_autocommit_false {
+            false
+        } else {
+            autocommit
+        };
+        let commit_ok = result.is_ok();
+        let (transaction_state, commit_outcome, quarantine) =
+            classify_commit_observation(commit_ok, autocommit);
+        self.transaction_state = transaction_state;
+        self.commit_outcome = Some(commit_outcome);
+        match result {
+            Ok(()) if !quarantine => Ok(()),
+            Ok(()) => {
+                self.quarantine("commit returned ok but autocommit observation was false");
+                Err(PersistenceError::CommitOutcomeUnknown(
+                    "committed transaction but autocommit observation was false".to_owned(),
+                ))
+            }
+            Err(error) => {
+                self.quarantine(format!("commit failed: {error}"));
+                Err(PersistenceError::CommitOutcomeUnknown(error.to_string()))
+            }
+        }
+    }
+
+    fn record_rollback_result(&mut self, result: rusqlite::Result<()>) -> Result<()> {
+        match result {
+            Ok(()) if self.connection.is_autocommit() => {
+                self.transaction_state = TransactionState::Finalized;
+                self.commit_outcome = Some(CommitOutcome::DefinitelyNotCommitted);
+                Ok(())
+            }
+            Ok(()) => {
+                self.transaction_state = TransactionState::TerminationUnknown;
+                self.commit_outcome = Some(CommitOutcome::OutcomeUnknown);
+                self.quarantine("rollback returned ok but autocommit observation was false");
+                Err(PersistenceError::CommitOutcomeUnknown(
+                    "rollback could not prove transaction termination".to_owned(),
+                ))
+            }
+            Err(error) => {
+                self.transaction_state = TransactionState::TerminationUnknown;
+                self.commit_outcome = Some(CommitOutcome::OutcomeUnknown);
+                self.quarantine(format!("rollback failed: {error}"));
+                Err(PersistenceError::CommitOutcomeUnknown(format!(
+                    "rollback failed: {error}"
+                )))
+            }
+        }
+    }
+
+    fn with_startup_transaction<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_writable()?;
+        let transaction = match self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                self.transaction_state = TransactionState::Idle;
+                self.commit_outcome = Some(CommitOutcome::NotStarted);
+                return Err(PersistenceError::from(error));
+            }
+        };
+        self.transaction_state = TransactionState::Active;
+        self.commit_outcome = None;
+        let mut transaction = transaction;
+        match operation(&mut transaction) {
+            Ok(value) => {
+                self.transaction_state = TransactionState::CommitRequested;
+                let result = transaction.commit();
+                self.record_commit_result(result)?;
+                Ok(value)
+            }
+            Err(error) => {
+                let result = transaction.rollback();
+                self.record_rollback_result(result)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn startup_core_epoch(&mut self) -> Result<()> {
+        #[cfg(test)]
+        let startup_fault = self.startup_epoch_fault;
+        let next_epoch = self.with_startup_transaction(|transaction| {
+            let row: Option<(i64, Option<String>)> = transaction
+                .query_row(
+                    "SELECT epoch, system_id FROM core_epoch WHERE id = ?1",
+                    params![SINGLETON_ID],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(map_epoch_row_error)?;
+            let (raw_epoch, bound_system_id) = row.ok_or(PersistenceError::CoreEpochMissing)?;
+            let current = u64::try_from(raw_epoch).map_err(|_| {
+                PersistenceError::CoreEpochMalformed("epoch is not a non-negative u64".to_owned())
+            })?;
+
+            let initialized_system: Option<String> = transaction
+                .query_row(
+                    "SELECT system_id FROM system_meta WHERE id = ?1",
+                    params![SINGLETON_ID],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match (bound_system_id.as_deref(), initialized_system.as_deref()) {
+                (None, None) => {}
+                (Some(bound), Some(initialized)) if bound == initialized => {}
+                _ => return Err(PersistenceError::CoreEpochSystemMismatch),
+            }
+
+            let next = current
+                .checked_add(1)
+                .ok_or(PersistenceError::CoreEpochOverflow)?;
+            #[cfg(test)]
+            if startup_fault == StartupEpochFault::PanicBeforeCommit {
+                panic!("injected Core Epoch startup panic before COMMIT");
+            }
+            let updated_at_ms = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+            let changed = transaction.execute(
+                "UPDATE core_epoch SET epoch = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![
+                    i64::try_from(next).map_err(|_| PersistenceError::CoreEpochOverflow)?,
+                    updated_at_ms,
+                    SINGLETON_ID
+                ],
+            )?;
+            if changed != 1 {
+                return Err(PersistenceError::CoreEpochMissing);
+            }
+            Ok(CoreEpoch::from_persisted(next))
+        })?;
+        self.core_epoch = Some(next_epoch);
+        #[cfg(test)]
+        if startup_fault == StartupEpochFault::PanicAfterCommit {
+            panic!("injected Core Epoch startup panic after COMMIT");
+        }
+        Ok(())
+    }
+
+    fn with_immediate_transaction<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_writable()?;
+        let transaction = match self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                self.transaction_state = TransactionState::Idle;
+                self.commit_outcome = Some(CommitOutcome::NotStarted);
+                return Err(PersistenceError::from(error));
+            }
+        };
+        self.transaction_state = TransactionState::Active;
+        self.commit_outcome = None;
+        let mut transaction = transaction;
+        if let Err(error) = check_epoch_fence(&transaction, self.core_epoch) {
+            let result = transaction.rollback();
+            #[cfg(test)]
+            if self.simulate_rollback_failure {
+                self.note_simulated_rollback_failure();
+                return Err(PersistenceError::CommitOutcomeUnknown(
+                    "simulated rollback failure after Core Epoch fencing rejection".to_owned(),
+                ));
+            }
+            self.record_rollback_result(result)?;
+            self.quarantine(format!("Core Epoch fence rejected write: {error}"));
+            return Err(error);
+        }
+        match operation(&mut transaction) {
+            Ok(value) => {
+                self.transaction_state = TransactionState::CommitRequested;
+                let result = transaction.commit();
+                self.record_commit_result(result)?;
+                Ok(value)
+            }
+            Err(error) => {
+                let result = transaction.rollback();
+                self.record_rollback_result(result)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn with_write_transaction<T>(
+        &mut self,
+        operation: impl FnOnce(&mut WriteTransaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_writable()?;
+        // Read the test-only flag before the connection borrows `self`.
+        #[cfg(test)]
+        let pre_commit_failure = self.take_pre_commit_failure_for_test();
+        let transaction = match self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                self.transaction_state = TransactionState::Idle;
+                self.commit_outcome = Some(CommitOutcome::NotStarted);
+                return Err(PersistenceError::from(error));
+            }
+        };
+        self.transaction_state = TransactionState::Active;
+        self.commit_outcome = None;
+        let mut writable = WriteTransaction { transaction };
+        if let Err(error) = check_epoch_fence(writable.connection(), self.core_epoch) {
+            let transaction = writable.into_transaction();
+            let result = transaction.rollback();
+            #[cfg(test)]
+            if self.simulate_rollback_failure {
+                self.note_simulated_rollback_failure();
+                return Err(PersistenceError::CommitOutcomeUnknown(
+                    "simulated rollback failure after Core Epoch fencing rejection".to_owned(),
+                ));
+            }
+            self.record_rollback_result(result)?;
+            self.quarantine(format!("Core Epoch fence rejected write: {error}"));
+            return Err(error);
+        }
+        let operation_result = operation(&mut writable);
+        let transaction = writable.into_transaction();
+        #[cfg(test)]
+        if pre_commit_failure {
+            // Known pre-COMMIT failure: roll back through the normal path.
+            let result = transaction.rollback();
+            self.record_rollback_result(result)?;
+            return Err(PersistenceError::InvalidConfiguration(
+                "injected pre-commit persistence failure".to_owned(),
+            ));
+        }
+        match operation_result {
+            Ok(value) => {
+                self.transaction_state = TransactionState::CommitRequested;
+                let result = transaction.commit();
+                self.record_commit_result(result)?;
+                Ok(value)
+            }
+            Err(error) => {
+                let result = transaction.rollback();
+                self.record_rollback_result(result)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Consume the Store and release the SQLite connection.
+    ///
+    /// On error the Store is returned so the caller retains the connection and
+    /// the established CommitOutcome. Close failure never rewrites a Committed
+    /// outcome.
+    #[allow(clippy::result_large_err)] // B2 contract requires returning the Store on failure.
+    pub(crate) fn close(mut self) -> std::result::Result<CloseReceipt, (Self, CloseFailure)> {
+        if matches!(
+            self.transaction_state,
+            TransactionState::Active | TransactionState::CommitRequested
+        ) {
+            return Err((self, CloseFailure::ActiveTransaction));
+        }
+        if self.transaction_state == TransactionState::TerminationUnknown {
+            return Err((self, CloseFailure::TransactionTerminationUnknown));
+        }
+        if !self.lifecycle.can_transition_to(StoreLifecycle::Closing) {
+            return Err((self, CloseFailure::ActiveTransaction));
+        }
+        self.lifecycle = StoreLifecycle::Closing;
+        #[cfg(test)]
+        if self.simulate_close_failure {
+            self.lifecycle = StoreLifecycle::CloseFailed;
+            return Err((self, CloseFailure::Simulated));
+        }
+
+        let closed_at_ms = now_unix_ms();
+        let observed = ObservedTxnState::from(self.transaction_state);
+        let commit_outcome = self.commit_outcome.unwrap_or(CommitOutcome::NotStarted);
+
+        let Self {
+            connection,
+            path,
+            migration,
+            lifecycle,
+            transaction_state,
+            commit_outcome: retained_commit_outcome,
+            generation,
+            quarantine_reason,
+            test_database_marker,
+            #[cfg(test)]
+            simulate_commit_unknown,
+            #[cfg(test)]
+            simulate_commit_autocommit_false,
+            #[cfg(test)]
+            simulate_rollback_failure,
+            #[cfg(test)]
+            simulate_close_failure,
+            #[cfg(test)]
+            panic_after_mutations,
+            #[cfg(test)]
+            pre_commit_failure_armed,
+            writer_lease,
+            core_epoch,
+            #[cfg(test)]
+            startup_epoch_fault,
+        } = self;
+
+        match connection.close() {
+            Ok(()) => {
+                // The lease is dropped after SQLite close. It never owns the
+                // final WriterLock: an external ProcessWriterOwner keeps it live.
+                Ok(CloseReceipt {
+                    generation,
+                    transaction_state: observed,
+                    commit_outcome,
+                    closed_at_ms,
+                })
+            }
+            Err((connection, error)) => {
+                let store = Self {
+                    connection,
+                    path,
+                    migration,
+                    lifecycle: StoreLifecycle::CloseFailed,
+                    transaction_state,
+                    commit_outcome: retained_commit_outcome,
+                    generation,
+                    quarantine_reason,
+                    test_database_marker,
+                    #[cfg(test)]
+                    simulate_commit_unknown,
+                    #[cfg(test)]
+                    simulate_commit_autocommit_false,
+                    #[cfg(test)]
+                    simulate_rollback_failure,
+                    #[cfg(test)]
+                    simulate_close_failure,
+                    #[cfg(test)]
+                    panic_after_mutations,
+                    #[cfg(test)]
+                    pre_commit_failure_armed,
+                    writer_lease,
+                    core_epoch,
+                    #[cfg(test)]
+                    startup_epoch_fault,
+                };
+                let _ = lifecycle;
+                Err((store, CloseFailure::Sqlite(error)))
+            }
+        }
+    }
+
+    /// Owner identity of the Store's non-owning lease, if any.
+    pub(crate) fn writer_lease_owner_id(&self) -> Option<u64> {
+        self.writer_lease.as_ref().map(WriterLeaseView::owner_id)
+    }
+
+    /// Human-readable quarantine reason, if any.    #[must_use]
+    pub fn quarantine_reason(&self) -> Option<&str> {
+        self.quarantine_reason.as_deref()
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        self.ensure_readable()?;
+        #[cfg(not(test))]
+        if self.writer_lease.is_none() {
+            return Err(PersistenceError::WriterLockUnavailable(
+                "writable Store has no live writer lock".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Quarantined connections are not valid recovery or business-read
+    /// evidence. Only truly local diagnostics may bypass this guard.
+    pub(super) fn ensure_readable(&self) -> Result<()> {
+        if !self.lifecycle.permits_business_io() {
+            return Err(PersistenceError::Quarantined);
+        }
+        Ok(())
+    }
+
+    /// Database file path used to open this store.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Migration report produced when this store was opened.
+    #[must_use]
+    pub fn migration_report(&self) -> &MigrationReport {
+        &self.migration
+    }
+
+    /// Current schema version.
+    pub fn schema_version(&self) -> Result<u32> {
+        self.ensure_readable()?;
+        schema_version(&self.connection)
+    }
+
+    /// Verified connection configuration.
+    pub fn configuration_report(&self) -> Result<ConfigurationReport> {
+        self.ensure_readable()?;
+        configuration_report(&self.connection)
+    }
+
+    /// User tables currently present in the database.
+    pub fn table_names(&self) -> Result<Vec<String>> {
+        self.ensure_readable()?;
+        let mut statement = self
+            .connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(PersistenceError::from)
+    }
+
+    /// Read the persisted application-level system identity.
+    pub(crate) fn persisted_system_identity(&self) -> Result<PersistedSystemIdentity> {
+        self.ensure_readable()?;
+        let value: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT system_id FROM system_meta WHERE id = ?1",
+                params![SINGLETON_ID],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match value {
+            None => PersistedSystemIdentity::Missing,
+            Some(value) if value.trim().is_empty() || value.len() > 256 => {
+                PersistedSystemIdentity::Corrupt(value)
+            }
+            Some(value) => PersistedSystemIdentity::Present(value),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_system_identity_for_test(&mut self, value: &str) -> Result<()> {
+        self.ensure_writable()?;
+        self.connection.execute(
+            "UPDATE system_meta SET system_id = ?1 WHERE id = ?2",
+            params![value, SINGLETON_ID],
+        )?;
+        self.connection.execute(
+            "UPDATE core_epoch SET system_id = ?1 WHERE id = ?2",
+            params![value, SINGLETON_ID],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_extra_index_for_integrity_test(&mut self) -> Result<()> {
+        self.ensure_writable()?;
+        self.connection.execute_batch(
+            "CREATE TABLE integrity_probe(a INTEGER, b INTEGER);
+             CREATE INDEX integrity_probe_idx ON integrity_probe(a);
+             INSERT INTO integrity_probe(a,b) VALUES (1,10),(2,20),(3,30);
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_schema
+                SET sql = 'CREATE INDEX integrity_probe_idx ON integrity_probe(b)'
+              WHERE name = 'integrity_probe_idx';
+             PRAGMA writable_schema=OFF;",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drop_schema_table_for_test(&mut self, table: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let sql = format!("DROP TABLE {table}");
+        self.connection.execute_batch(&sql)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_user_version_for_test(&mut self, value: u32) -> Result<()> {
+        self.ensure_writable()?;
+        self.connection
+            .pragma_update(None, "user_version", i64::from(value))?;
+        Ok(())
+    }
+
+    /// Insert the singleton system metadata and ensure the global counter row.
+    pub fn initialize_system(
+        &mut self,
+        system_id: &str,
+        core_version: &str,
+        protocol_version: u32,
+        now_ms: u64,
+    ) -> Result<()> {
+        if self.test_database_marker {
+            return Err(PersistenceError::TestDatabaseRejected);
+        }
+        self.ensure_writable()?;
+        if system_id.trim().is_empty() {
+            return Err(PersistenceError::InvalidArgument(
+                "system_id must not be empty".to_owned(),
+            ));
+        }
+        if core_version.trim().is_empty() {
+            return Err(PersistenceError::InvalidArgument(
+                "core_version must not be empty".to_owned(),
+            ));
+        }
+        let now = to_i64(now_ms)?;
+        self.with_write_transaction(|writable| {
+            let connection = writable.connection();
+            let existing: Option<(String, String, i64)> = connection
+                .query_row(
+                    "SELECT system_id, core_version, protocol_version FROM system_meta WHERE id = ?1",
+                    params![SINGLETON_ID],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((existing_id, existing_core, existing_protocol)) = existing {
+                if existing_id == system_id
+                    && existing_core == core_version
+                    && existing_protocol == i64::from(protocol_version)
+                {
+                    // F-10: matching metadata does not prove sequence integrity.
+                    ensure_global_sequence(connection)?;
+                    bind_core_epoch_system(connection, system_id)?;
+                    return Ok(());
+                }
+                return Err(PersistenceError::AlreadyInitialized);
+            }
+            connection.execute(
+                "INSERT INTO system_meta
+                    (id, system_id, core_version, protocol_version, revision, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+                params![
+                    SINGLETON_ID,
+                    system_id,
+                    core_version,
+                    i64::from(protocol_version),
+                    now
+                ],
+            )?;
+            ensure_global_sequence(connection)?;
+            bind_core_epoch_system(connection, system_id)?;
+            Ok(())
+        })
+    }
+
+    /// Execute one data-only mutation plan inside a single `BEGIN IMMEDIATE`
+    /// transaction.
+    ///
+    /// There is no closure in this API. Only the constrained [`Mutation`]
+    /// variants can run inside the transaction; external effects are not
+    /// representable as a mutation.
+    pub fn apply_plan(&mut self, plan: &MutationPlan) -> Result<MutationOutcome> {
+        self.ensure_writable()?;
+        #[cfg(test)]
+        if self.simulate_commit_unknown {
+            self.note_simulated_commit_unknown("injected commit outcome unknown");
+            return Err(PersistenceError::CommitOutcomeUnknown(
+                "injected commit outcome unknown".to_owned(),
+            ));
+        }
+        self.with_write_transaction(|writable| writable.execute_plan(plan))
+    }
+
+    /// Test-only synchronization hook. It is not part of the production API and
+    /// exists so process/thread fault tests can hold an open transaction.
+    #[cfg(test)]
+    pub(super) fn apply_plan_with_test_hook(
+        &mut self,
+        plan: &MutationPlan,
+        hook: impl FnOnce(),
+    ) -> Result<MutationOutcome> {
+        self.with_write_transaction(|writable| {
+            let outcome = writable.execute_plan(plan)?;
+            hook();
+            Ok(outcome)
+        })
+    }
+
+    /// Allocate one global and one aggregate sequence in a single transaction.
+    pub fn allocate_sequences(
+        &mut self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        now_ms: u64,
+    ) -> Result<SequenceAllocation> {
+        let plan = MutationPlan::new().allocate_sequences(aggregate_type, aggregate_id, now_ms);
+        self.apply_plan(&plan)?
+            .sequence_allocations
+            .into_iter()
+            .next()
+            .ok_or(PersistenceError::InvalidArgument(
+                "plan did not allocate a sequence".to_owned(),
+            ))
+    }
+
+    /// Bump the global system revision with optimistic concurrency.
+    pub fn bump_system_revision(&mut self, expected: u64, now_ms: u64) -> Result<u64> {
+        self.apply_plan(&MutationPlan::new().bump_system_revision(expected, now_ms))?
+            .system_revision
+            .ok_or(PersistenceError::InvalidArgument(
+                "plan did not bump the system revision".to_owned(),
+            ))
+    }
+
+    /// Read the global system revision.
+    pub fn system_revision(&self) -> Result<u64> {
+        self.ensure_readable()?;
+        let raw: i64 = self
+            .connection
+            .query_row(
+                "SELECT revision FROM system_meta WHERE id = ?1",
+                params![SINGLETON_ID],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(PersistenceError::NotInitialized)?;
+        to_u64(raw)
+    }
+
+    /// Execute an idempotent command from a data-only command and plan.
+    ///
+    /// The constrained mutation plan and the idempotency row commit atomically.
+    /// A replay with matching versions, key, payload and identity returns the
+    /// stored response without executing the plan. Incompatible versions or
+    /// different payloads fail explicitly; no record is overwritten.
+    pub fn execute_idempotent(
+        &mut self,
+        command: &IdempotentCommand,
+        now_ms: u64,
+    ) -> Result<CommandOutcome> {
+        self.ensure_writable()?;
+        #[cfg(test)]
+        if self.simulate_commit_unknown {
+            self.note_simulated_commit_unknown("injected commit outcome unknown");
+            return Err(PersistenceError::CommitOutcomeUnknown(
+                "injected commit outcome unknown".to_owned(),
+            ));
+        }
+        #[cfg(test)]
+        let panic_after_mutations = self.panic_after_mutations;
+        let request = &command.request;
+        validate_command_request(request)?;
+        let fingerprint = payload_fingerprint(&request.payload);
+        self.with_write_transaction(|writable| {
+            let connection = writable.connection();
+            let existing: Option<ExistingIdempotencyRow> = connection
+                .query_row(
+                    "SELECT command_identity, request_fingerprint, response_json,
+                            committed_revision, status, fingerprint_version,
+                            canonicalization_version, response_schema_version
+                     FROM command_idempotency
+                     WHERE scope = ?1 AND idempotency_key = ?2",
+                    params![request.scope, request.idempotency_key],
+                    |row| {
+                        Ok(ExistingIdempotencyRow {
+                            command_identity: row.get(0)?,
+                            request_fingerprint: row.get(1)?,
+                            response_json: row.get(2)?,
+                            committed_revision: row.get(3)?,
+                            status: row.get(4)?,
+                            fingerprint_version: row.get(5)?,
+                            canonicalization_version: row.get(6)?,
+                            response_schema_version: row.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+
+            if let Some(existing) = existing {
+                let ExistingIdempotencyRow {
+                    command_identity: identity,
+                    request_fingerprint: stored_fingerprint,
+                    response_json,
+                    committed_revision: revision,
+                    status,
+                    fingerprint_version: stored_fingerprint_version,
+                    canonicalization_version: stored_canonicalization_version,
+                    response_schema_version: stored_response_version,
+                } = existing;
+                if stored_fingerprint_version != i64::from(FINGERPRINT_VERSION)
+                    || stored_canonicalization_version != i64::from(CANONICALIZATION_VERSION)
+                    || stored_response_version != i64::from(RESPONSE_SCHEMA_VERSION)
+                {
+                    return Err(PersistenceError::IdempotencyVersionMismatch(format!(
+                        "stored versions ({stored_fingerprint_version}, {stored_canonicalization_version}, {stored_response_version}) do not match current versions ({FINGERPRINT_VERSION}, {CANONICALIZATION_VERSION}, {RESPONSE_SCHEMA_VERSION})"
+                    )));
+                }
+                if identity != request.command_identity
+                    || stored_fingerprint != fingerprint
+                    || status != "committed"
+                {
+                    return Err(PersistenceError::IdempotencyConflict {
+                        scope: request.scope.clone(),
+                        key: request.idempotency_key.clone(),
+                    });
+                }
+                return Ok(CommandOutcome {
+                    response_json,
+                    committed_revision: to_u64(revision)?,
+                    replayed: true,
+                });
+            }
+
+            writable.execute_plan(&command.plan)?;
+            let committed_revision = writable.system_revision()?;
+            writable.insert_idempotency(&IdempotencyValues {
+                scope: &request.scope,
+                idempotency_key: &request.idempotency_key,
+                command_identity: &request.command_identity,
+                request_fingerprint: &fingerprint,
+                response_json: &command.response_json,
+                committed_revision,
+                created_at_ms: now_ms,
+                fingerprint_version: FINGERPRINT_VERSION,
+                canonicalization_version: CANONICALIZATION_VERSION,
+                response_schema_version: RESPONSE_SCHEMA_VERSION,
+            })?;
+            #[cfg(test)]
+            if panic_after_mutations {
+                panic!("injected panic after mutations before commit");
+            }
+            Ok(CommandOutcome {
+                response_json: command.response_json.clone(),
+                committed_revision,
+                replayed: false,
+            })
+        })
+    }
+
+    /// Read a stored idempotency row, if present.
+    pub fn lookup_idempotency(
+        &self,
+        scope: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<IdempotencyRecord>> {
+        self.ensure_readable()?;
+        let row = self
+            .connection
+            .query_row(
+                "SELECT scope, idempotency_key, command_identity, request_fingerprint,
+                        response_json, committed_revision, status, created_at_ms,
+                        fingerprint_version, canonicalization_version,
+                        response_schema_version
+                 FROM command_idempotency
+                 WHERE scope = ?1 AND idempotency_key = ?2",
+                params![scope, idempotency_key],
+                |row| {
+                    Ok(StoredIdempotencyRow {
+                        scope: row.get(0)?,
+                        idempotency_key: row.get(1)?,
+                        command_identity: row.get(2)?,
+                        request_fingerprint: row.get(3)?,
+                        response_json: row.get(4)?,
+                        committed_revision: row.get(5)?,
+                        status: row.get(6)?,
+                        created_at_ms: row.get(7)?,
+                        fingerprint_version: row.get(8)?,
+                        canonicalization_version: row.get(9)?,
+                        response_schema_version: row.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        row.map(|row| {
+            Ok(IdempotencyRecord {
+                scope: row.scope,
+                idempotency_key: row.idempotency_key,
+                command_identity: row.command_identity,
+                request_fingerprint: row.request_fingerprint,
+                response_json: row.response_json,
+                committed_revision: to_u64(row.committed_revision)?,
+                status: row.status,
+                created_at_ms: to_u64(row.created_at_ms)?,
+                fingerprint_version: to_u32(row.fingerprint_version)?,
+                canonicalization_version: to_u32(row.canonicalization_version)?,
+                response_schema_version: to_u32(row.response_schema_version)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Read the current aggregate revision without mutating it.
+    pub fn aggregate_revision(&self, aggregate_type: &str, aggregate_id: &str) -> Result<u64> {
+        self.ensure_readable()?;
+        let raw: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT revision FROM aggregate_revisions
+                 WHERE aggregate_type = ?1 AND aggregate_id = ?2",
+                params![aggregate_type, aggregate_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map_or(Ok(0), to_u64)
+    }
+
+    /// Read all journal events in sequence order, for internal verification.
+    pub fn journal_events(&self) -> Result<Vec<EventRecord>> {
+        self.ensure_readable()?;
+        let mut statement = self.connection.prepare(
+            "SELECT event_id, aggregate_type, aggregate_id, aggregate_sequence,
+                    global_sequence, event_type, schema_version, payload_json,
+                    provenance_json, correlation_id, causation_id, created_at_ms
+             FROM event_journal ORDER BY global_sequence",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, i64>(11)?,
+            ))
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (
+                event_id,
+                aggregate_type,
+                aggregate_id,
+                aggregate_sequence,
+                global_sequence,
+                event_type,
+                schema_version,
+                payload_json,
+                provenance_json,
+                correlation_id,
+                causation_id,
+                created_at_ms,
+            ) = row?;
+            events.push(EventRecord {
+                event_id,
+                aggregate_type,
+                aggregate_id,
+                aggregate_sequence: to_u64(aggregate_sequence)?,
+                global_sequence: to_u64(global_sequence)?,
+                event_type,
+                schema_version: to_u32(schema_version)?,
+                payload_json,
+                provenance_json,
+                correlation_id,
+                causation_id,
+                created_at_ms: to_u64(created_at_ms)?,
+            });
+        }
+        Ok(events)
+    }
+
+    /// Read a Task's current materialized state plus its authoritative aggregate
+    /// revision. The revision always comes from `aggregate_revisions`.
+    pub fn task_state(&self, task_id: &str) -> Result<Option<TaskState>> {
+        self.ensure_readable()?;
+        let row = self
+            .connection
+            .query_row(
+                "SELECT task_id, run_id, agent_id, title, status, provenance_json,
+                        created_at_ms, updated_at_ms
+                 FROM task_state WHERE task_id = ?1",
+                params![task_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            task_id,
+            run_id,
+            agent_id,
+            title,
+            status,
+            provenance_json,
+            created_at_ms,
+            updated_at_ms,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let revision = self.aggregate_revision("task", &task_id)?;
+        Ok(Some(TaskState {
+            task_id,
+            run_id,
+            agent_id,
+            title,
+            status,
+            provenance_json,
+            created_at_ms: to_u64(created_at_ms)?,
+            updated_at_ms: to_u64(updated_at_ms)?,
+            revision,
+        }))
+    }
+
+    /// Read all outbox rows, for internal verification.
+    pub fn outbox_entries(&self) -> Result<Vec<OutboxRecord>> {
+        self.ensure_readable()?;
+        let mut statement = self.connection.prepare(
+            "SELECT outbox_id, event_id, destination, delivery_status,
+                    attempt_count, next_attempt_at_ms, lease_owner,
+                    lease_generation, lease_expires_at_ms, delivery_started_at_ms,
+                    last_error_code, created_at_ms, delivered_at_ms
+             FROM event_outbox ORDER BY outbox_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, Option<i64>>(12)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (
+                outbox_id,
+                event_id,
+                destination,
+                delivery_status,
+                attempt_count,
+                next_attempt_at_ms,
+                lease_owner,
+                lease_generation,
+                lease_expires_at_ms,
+                delivery_started_at_ms,
+                last_error_code,
+                created_at_ms,
+                delivered_at_ms,
+            ) = row?;
+            entries.push(OutboxRecord {
+                outbox_id,
+                event_id,
+                destination,
+                delivery_status,
+                attempt_count: to_u32(attempt_count)?,
+                next_attempt_at_ms: to_u64(next_attempt_at_ms)?,
+                lease_owner,
+                lease_generation: to_u64(lease_generation)?,
+                lease_expires_at_ms: lease_expires_at_ms.map(to_u64).transpose()?,
+                delivery_started_at_ms: delivery_started_at_ms.map(to_u64).transpose()?,
+                last_error_code,
+                created_at_ms: to_u64(created_at_ms)?,
+                delivered_at_ms: delivered_at_ms.map(to_u64).transpose()?,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Commit one execution result atomically (Task terminal state + Journal
+    /// event + Outbox delivered) in a single IMMEDIATE transaction.
+    pub fn commit_execution_result(
+        &mut self,
+        identity: &super::execution_result::ExecutionResultIdentity,
+        outcome: &super::execution_result::ExecutionResultOutcome,
+        now_ms: u64,
+    ) -> Result<super::execution_result::ExecutionCommit> {
+        self.ensure_writable()?;
+        let mut committed = None;
+        let mut rejected = None;
+        self.with_write_transaction(|writable| {
+            let result = super::execution_result::commit_execution_result(
+                writable, identity, outcome, now_ms,
+            )?;
+            match result {
+                Ok(commit) => committed = Some(commit),
+                Err(rejection) => rejected = Some(rejection),
+            }
+            Ok(())
+        })?;
+        if let Some(commit) = committed {
+            return Ok(commit);
+        }
+        Ok(super::execution_result::ExecutionCommit::Rejected(
+            rejected.expect("rejection recorded"),
+        ))
+    }
+
+    /// Claim due/expired outbox rows for one destination with a lease
+    /// generation fence.
+    ///
+    /// The destination filter is applied inside SQL, so a claimant never sees
+    /// rows belonging to another destination.
+    pub fn claim_outbox_destination(
+        &mut self,
+        owner: &str,
+        destination: &str,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<OutboxRecord>> {
+        if destination.trim().is_empty() {
+            return Err(PersistenceError::InvalidArgument(
+                "outbox destination must not be empty".to_owned(),
+            ));
+        }
+        self.claim_outbox_rows(owner, Some(destination), now_ms, lease_ms, limit)
+    }
+
+    /// Claim due/expired outbox rows with a lease generation fence.
+    ///
+    /// Claims across all destinations. Callers that own a single destination
+    /// must use [`Store::claim_outbox_destination`] so they cannot consume rows
+    /// belonging to another destination.
+    pub fn claim_outbox(
+        &mut self,
+        owner: &str,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<OutboxRecord>> {
+        self.claim_outbox_rows(owner, None, now_ms, lease_ms, limit)
+    }
+
+    fn claim_outbox_rows(
+        &mut self,
+        owner: &str,
+        destination: Option<&str>,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<OutboxRecord>> {
+        if owner.trim().is_empty() || limit == 0 {
+            return Err(PersistenceError::InvalidArgument(
+                "outbox owner must be non-empty and limit positive".to_owned(),
+            ));
+        }
+        let now = to_i64(now_ms)?;
+        let lease_expires = now_ms
+            .checked_add(lease_ms)
+            .ok_or(PersistenceError::NumericOverflow)?;
+        self.with_immediate_transaction(|transaction| {
+            let ids = {
+                let mut statement = if destination.is_some() {
+                    transaction.prepare(
+                        "SELECT outbox_id FROM event_outbox
+                         WHERE ((delivery_status IN ('pending', 'retry_scheduled')
+                                 AND next_attempt_at_ms <= ?1)
+                             OR (delivery_status IN ('leased', 'delivery_started')
+                                 AND lease_expires_at_ms IS NOT NULL
+                                 AND lease_expires_at_ms <= ?1))
+                           AND destination = ?3
+                         ORDER BY next_attempt_at_ms, outbox_id
+                         LIMIT ?2",
+                    )?
+                } else {
+                    transaction.prepare(
+                        "SELECT outbox_id FROM event_outbox
+                         WHERE (delivery_status IN ('pending', 'retry_scheduled')
+                                 AND next_attempt_at_ms <= ?1)
+                             OR (delivery_status IN ('leased', 'delivery_started')
+                                 AND lease_expires_at_ms IS NOT NULL
+                                 AND lease_expires_at_ms <= ?1)
+                         ORDER BY next_attempt_at_ms, outbox_id
+                         LIMIT ?2",
+                    )?
+                };
+                let ids: Vec<i64> = if let Some(destination) = destination {
+                    let rows = statement
+                        .query_map(params![now, i64::from(limit), destination], |row| {
+                            row.get::<_, i64>(0)
+                        })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                } else {
+                    let rows = statement
+                        .query_map(params![now, i64::from(limit)], |row| row.get::<_, i64>(0))?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                ids
+            };
+            let mut claimed = Vec::new();
+            for id in ids {
+                let changed = transaction.execute(
+                    "UPDATE event_outbox
+                     SET delivery_status = 'leased',
+                         lease_owner = ?1,
+                         lease_generation = lease_generation + 1,
+                         lease_expires_at_ms = ?2,
+                         attempt_count = attempt_count + 1
+                     WHERE outbox_id = ?3",
+                    params![owner, to_i64(lease_expires)?, id],
+                )?;
+                if changed == 1 {
+                    claimed.push(read_outbox_by_id(transaction, id)?);
+                }
+            }
+            Ok(claimed)
+        })
+    }
+
+    /// Mark the beginning of a simulated delivery attempt.
+    pub fn mark_outbox_delivery_started(
+        &mut self,
+        outbox_id: i64,
+        owner: &str,
+        generation: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.with_immediate_transaction(|transaction| {
+            let changed = transaction.execute(
+                "UPDATE event_outbox
+                 SET delivery_status = 'delivery_started',
+                     delivery_started_at_ms = ?1
+                 WHERE outbox_id = ?2 AND lease_owner = ?3
+                   AND lease_generation = ?4 AND delivery_status = 'leased'",
+                params![to_i64(now_ms)?, outbox_id, owner, to_i64(generation)?],
+            )?;
+            if changed != 1 {
+                return Err(PersistenceError::OutboxLeaseFenced);
+            }
+            Ok(())
+        })
+    }
+
+    /// Mark a fenced delivery as delivered.
+    pub fn mark_outbox_delivered(
+        &mut self,
+        outbox_id: i64,
+        owner: &str,
+        generation: u64,
+        delivered_at_ms: u64,
+    ) -> Result<()> {
+        self.with_immediate_transaction(|transaction| {
+            let changed = transaction.execute(
+                "UPDATE event_outbox
+                 SET delivery_status = 'delivered',
+                     delivered_at_ms = ?1,
+                     lease_owner = NULL,
+                     lease_expires_at_ms = NULL,
+                     last_error_code = NULL
+                 WHERE outbox_id = ?2 AND lease_owner = ?3
+                   AND lease_generation = ?4 AND delivery_status = 'delivery_started'",
+                params![
+                    to_i64(delivered_at_ms)?,
+                    outbox_id,
+                    owner,
+                    to_i64(generation)?
+                ],
+            )?;
+            if changed != 1 {
+                return Err(PersistenceError::OutboxLeaseFenced);
+            }
+            Ok(())
+        })
+    }
+
+    /// Schedule a fenced retry.
+    pub fn mark_outbox_retry_scheduled(
+        &mut self,
+        outbox_id: i64,
+        owner: &str,
+        generation: u64,
+        next_attempt_at_ms: u64,
+        error_code: &str,
+    ) -> Result<()> {
+        self.with_immediate_transaction(|transaction| {
+            let changed = transaction.execute(
+                "UPDATE event_outbox
+                 SET delivery_status = 'retry_scheduled',
+                     next_attempt_at_ms = ?1,
+                     lease_owner = NULL,
+                     lease_expires_at_ms = NULL,
+                     last_error_code = ?2
+                 WHERE outbox_id = ?3 AND lease_owner = ?4
+                   AND lease_generation = ?5 AND delivery_status = 'delivery_started'",
+                params![
+                    to_i64(next_attempt_at_ms)?,
+                    error_code,
+                    outbox_id,
+                    owner,
+                    to_i64(generation)?
+                ],
+            )?;
+            if changed != 1 {
+                return Err(PersistenceError::OutboxLeaseFenced);
+            }
+            Ok(())
+        })
+    }
+
+    /// Move a fenced attempt to dead letter.
+    pub fn mark_outbox_dead_letter(
+        &mut self,
+        outbox_id: i64,
+        owner: &str,
+        generation: u64,
+        error_code: &str,
+    ) -> Result<()> {
+        self.with_immediate_transaction(|transaction| {
+            let changed = transaction.execute(
+                "UPDATE event_outbox
+                 SET delivery_status = 'dead_letter',
+                     lease_owner = NULL,
+                     lease_expires_at_ms = NULL,
+                     last_error_code = ?1
+                 WHERE outbox_id = ?2 AND lease_owner = ?3
+                   AND lease_generation = ?4 AND delivery_status = 'delivery_started'",
+                params![error_code, outbox_id, owner, to_i64(generation)?],
+            )?;
+            if changed != 1 {
+                return Err(PersistenceError::OutboxLeaseFenced);
+            }
+            Ok(())
+        })
+    }
+
+    /// Mark a fenced delivery outcome unknown. No automatic retry is allowed.
+    pub fn mark_outbox_outcome_unknown(
+        &mut self,
+        outbox_id: i64,
+        owner: &str,
+        generation: u64,
+        error_code: &str,
+    ) -> Result<()> {
+        self.with_immediate_transaction(|transaction| {
+            let changed = transaction.execute(
+                "UPDATE event_outbox
+                 SET delivery_status = 'outcome_unknown',
+                     lease_owner = NULL,
+                     lease_expires_at_ms = NULL,
+                     last_error_code = ?1
+                 WHERE outbox_id = ?2 AND lease_owner = ?3
+                   AND lease_generation = ?4 AND delivery_status = 'delivery_started'",
+                params![error_code, outbox_id, owner, to_i64(generation)?],
+            )?;
+            if changed != 1 {
+                return Err(PersistenceError::OutboxLeaseFenced);
+            }
+            Ok(())
+        })
+    }
+
+    /// Run SQLite `integrity_check`; every result row must be `ok`.
+    pub fn integrity_check(&self) -> Result<()> {
+        self.ensure_readable()?;
+        check_pragma(&self.connection, "integrity_check")
+    }
+
+    /// Run SQLite `quick_check`; every result row must be `ok`.
+    pub fn quick_check(&self) -> Result<()> {
+        self.ensure_readable()?;
+        quick_check_connection(&self.connection)
+    }
+
+    /// Create a consistent backup using SQLite `VACUUM INTO`, then verify it.
+    ///
+    /// `VACUUM INTO` is an official SQLite snapshot operation and does not
+    /// require the optional rusqlite `backup` feature.
+    pub fn backup_to(&self, target: impl AsRef<Path>) -> Result<BackupReport> {
+        self.ensure_readable()?;
+        self.quick_check()?;
+        let target = target.as_ref();
+        let target_string = path_for_sqlite(target);
+        self.connection
+            .execute("VACUUM INTO ?1", params![target_string.clone()])
+            .map_err(|error| PersistenceError::BackupFailed(error.to_string()))?;
+        let backup = Connection::open_with_flags(target, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| PersistenceError::BackupFailed(error.to_string()))?;
+        check_pragma(&backup, "quick_check")
+            .map_err(|error| PersistenceError::BackupFailed(error.to_string()))?;
+        Ok(BackupReport {
+            backup_path: target_string,
+            integrity_verified: true,
+        })
+    }
+
+    /// Restore a verified backup into a new database path.
+    ///
+    /// The target must not already exist: `VACUUM INTO` fails rather than
+    /// overwriting an existing database.
+    #[cfg(test)]
+    pub fn restore_to_new(
+        backup_path: impl AsRef<Path>,
+        new_path: impl AsRef<Path>,
+        platform: &dyn PlatformProvider,
+    ) -> Result<Self> {
+        let backup_path = backup_path.as_ref();
+        let new_path = new_path.as_ref();
+        let backup = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| PersistenceError::BackupFailed(error.to_string()))?;
+        reject_test_database(&backup)?;
+        check_pragma(&backup, "quick_check")
+            .map_err(|error| PersistenceError::BackupFailed(error.to_string()))?;
+        backup
+            .execute("VACUUM INTO ?1", params![path_for_sqlite(new_path)])
+            .map_err(|error| PersistenceError::BackupFailed(error.to_string()))?;
+        drop(backup);
+        let store = Self::open_with_platform(new_path, DEFAULT_BUSY_TIMEOUT_MS, platform)?;
+        store.integrity_check()?;
+        Ok(store)
+    }
+}
+
+/// A write transaction wrapper exposing controlled persistence primitives.
+pub struct WriteTransaction<'a> {
+    transaction: Transaction<'a>,
+}
+
+impl<'a> WriteTransaction<'a> {
+    pub(super) fn connection(&self) -> &Connection {
+        &self.transaction
+    }
+
+    pub(super) fn transaction_ref(&self) -> &Transaction<'a> {
+        &self.transaction
+    }
+
+    pub(super) fn execute_plan_internal(&mut self, plan: &MutationPlan) -> Result<MutationOutcome> {
+        self.execute_plan(plan)
+    }
+
+    pub(super) fn execute_raw(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+        self.transaction
+            .execute(sql, params)
+            .map_err(PersistenceError::from)
+    }
+
+    /// Read the current Task state inside the write transaction.
+    pub(super) fn task_state(&self, task_id: &str) -> Result<Option<TaskState>> {
+        let row = self
+            .transaction
+            .query_row(
+                "SELECT task_id, run_id, agent_id, title, status, provenance_json,
+                        created_at_ms, updated_at_ms
+                 FROM task_state WHERE task_id = ?1",
+                [task_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            task_id,
+            run_id,
+            agent_id,
+            title,
+            status,
+            provenance_json,
+            created_at_ms,
+            updated_at_ms,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let revision: Option<i64> = self
+            .transaction
+            .query_row(
+                "SELECT revision FROM aggregate_revisions
+                 WHERE aggregate_type = ?1 AND aggregate_id = ?2",
+                ("task", &task_id),
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(Some(TaskState {
+            task_id,
+            run_id,
+            agent_id,
+            title,
+            status,
+            provenance_json,
+            created_at_ms: to_u64(created_at_ms)?,
+            updated_at_ms: to_u64(updated_at_ms)?,
+            revision: revision.map_or(Ok(0), to_u64)?,
+        }))
+    }
+
+    fn into_transaction(self) -> Transaction<'a> {
+        self.transaction
+    }
+
+    fn execute_plan(&mut self, plan: &MutationPlan) -> Result<MutationOutcome> {
+        let mut outcome = MutationOutcome::default();
+        for mutation in &plan.mutations {
+            match mutation {
+                Mutation::AllocateSequences {
+                    aggregate_type,
+                    aggregate_id,
+                    now_ms,
+                } => {
+                    outcome.sequence_allocations.push(self.allocate_sequences(
+                        aggregate_type,
+                        aggregate_id,
+                        *now_ms,
+                    )?);
+                }
+                Mutation::BumpSystemRevision { expected, now_ms } => {
+                    outcome.system_revision = Some(self.bump_system_revision(*expected, *now_ms)?);
+                }
+                Mutation::BumpAggregateRevision {
+                    aggregate_type,
+                    aggregate_id,
+                    expected,
+                    now_ms,
+                } => {
+                    outcome
+                        .aggregate_revisions
+                        .push(self.bump_aggregate_revision(
+                            aggregate_type,
+                            aggregate_id,
+                            *expected,
+                            *now_ms,
+                        )?);
+                }
+                Mutation::AppendEvent { event } => {
+                    outcome.events.push(self.append_event(event)?);
+                }
+                Mutation::UpsertTaskState { task } => {
+                    self.upsert_task_state(task)?;
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn upsert_task_state(&mut self, task: &TaskStateDraft) -> Result<()> {
+        if task.task_id.trim().is_empty()
+            || task.run_id.trim().is_empty()
+            || task.agent_id.trim().is_empty()
+            || task.title.trim().is_empty()
+            || task.status.trim().is_empty()
+            || task.provenance_json.trim().is_empty()
+        {
+            return Err(PersistenceError::InvalidArgument(
+                "task state fields must not be empty".to_owned(),
+            ));
+        }
+        if task.updated_at_ms < task.created_at_ms {
+            return Err(PersistenceError::InvalidArgument(
+                "task updated_at_ms must not precede created_at_ms".to_owned(),
+            ));
+        }
+        self.transaction.execute(
+            "INSERT INTO task_state
+                (task_id, run_id, agent_id, title, status, provenance_json,
+                 created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(task_id) DO UPDATE SET
+                title = excluded.title,
+                status = excluded.status,
+                provenance_json = excluded.provenance_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                task.task_id,
+                task.run_id,
+                task.agent_id,
+                task.title,
+                task.status,
+                task.provenance_json,
+                to_i64(task.created_at_ms)?,
+                to_i64(task.updated_at_ms)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn append_event(&mut self, event: &EventDraft) -> Result<AppendedEvent> {
+        validate_event_draft(event)?;
+        let allocation = self.allocate_sequences(
+            &event.aggregate_type,
+            &event.aggregate_id,
+            event.occurred_at_ms,
+        )?;
+        let event_id = format!("evt-{}", allocation.global_sequence);
+        self.transaction.execute(
+            "INSERT INTO event_journal
+                (event_id, aggregate_type, aggregate_id, aggregate_sequence,
+                 global_sequence, event_type, schema_version, payload_json,
+                 provenance_json, correlation_id, causation_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                event_id,
+                event.aggregate_type,
+                event.aggregate_id,
+                to_i64(allocation.aggregate_sequence)?,
+                to_i64(allocation.global_sequence)?,
+                event.event_type,
+                i64::from(event.schema_version),
+                event.payload_json,
+                event.provenance_json,
+                event.correlation_id,
+                event.causation_id,
+                to_i64(event.occurred_at_ms)?
+            ],
+        )?;
+        let outbox_id = if let Some(destination) = &event.outbox_destination {
+            if destination.trim().is_empty() {
+                return Err(PersistenceError::InvalidArgument(
+                    "outbox destination must not be empty".to_owned(),
+                ));
+            }
+            self.transaction.execute(
+                "INSERT INTO event_outbox
+                    (event_id, destination, delivery_status, attempt_count,
+                     next_attempt_at_ms, lease_generation, created_at_ms)
+                 VALUES (?1, ?2, 'pending', 0, ?3, 0, ?4)",
+                params![
+                    event_id,
+                    destination,
+                    to_i64(event.occurred_at_ms)?,
+                    to_i64(event.occurred_at_ms)?
+                ],
+            )?;
+            Some(self.transaction.last_insert_rowid())
+        } else {
+            None
+        };
+        Ok(AppendedEvent {
+            event_id,
+            global_sequence: allocation.global_sequence,
+            aggregate_sequence: allocation.aggregate_sequence,
+            outbox_id,
+        })
+    }
+
+    /// Read the current global system revision inside the transaction.
+    pub fn system_revision(&self) -> Result<u64> {
+        let raw: i64 = self
+            .transaction
+            .query_row(
+                "SELECT revision FROM system_meta WHERE id = ?1",
+                params![SINGLETON_ID],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(PersistenceError::NotInitialized)?;
+        to_u64(raw)
+    }
+
+    /// Allocate one global and one aggregate sequence.
+    pub fn allocate_sequences(
+        &mut self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        now_ms: u64,
+    ) -> Result<SequenceAllocation> {
+        if aggregate_type.is_empty() || aggregate_id.is_empty() {
+            return Err(PersistenceError::InvalidArgument(
+                "aggregate_type and aggregate_id must not be empty".to_owned(),
+            ));
+        }
+        let global_next: Option<i64> = self
+            .transaction
+            .query_row(
+                "SELECT next_global_sequence FROM global_sequence WHERE id = ?1",
+                params![SINGLETON_ID],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let global_next = global_next.ok_or(PersistenceError::NotInitialized)?;
+        let aggregate_next: Option<i64> = self
+            .transaction
+            .query_row(
+                "SELECT next_sequence FROM aggregate_sequences
+                 WHERE aggregate_type = ?1 AND aggregate_id = ?2",
+                params![aggregate_type, aggregate_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let aggregate_next = aggregate_next.unwrap_or(1);
+        let allocation = SequenceAllocation {
+            global_sequence: to_u64(global_next)?,
+            aggregate_sequence: to_u64(aggregate_next)?,
+        };
+        let next_global = global_next
+            .checked_add(1)
+            .ok_or(PersistenceError::NumericOverflow)?;
+        let next_aggregate = aggregate_next
+            .checked_add(1)
+            .ok_or(PersistenceError::NumericOverflow)?;
+        let now = to_i64(now_ms)?;
+        self.transaction.execute(
+            "UPDATE global_sequence
+             SET next_global_sequence = ?1, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![next_global, now, SINGLETON_ID],
+        )?;
+        self.transaction.execute(
+            "INSERT INTO aggregate_sequences
+                (aggregate_type, aggregate_id, next_sequence, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(aggregate_type, aggregate_id) DO UPDATE SET
+                next_sequence = excluded.next_sequence,
+                updated_at_ms = excluded.updated_at_ms",
+            params![aggregate_type, aggregate_id, next_aggregate, now],
+        )?;
+        Ok(allocation)
+    }
+
+    /// Bump the global system revision if the expected revision matches.
+    pub fn bump_system_revision(&mut self, expected: u64, now_ms: u64) -> Result<u64> {
+        let actual = self.system_revision()?;
+        if actual != expected {
+            return Err(PersistenceError::StaleRevision { expected, actual });
+        }
+        let next = actual
+            .checked_add(1)
+            .ok_or(PersistenceError::NumericOverflow)?;
+        self.transaction.execute(
+            "UPDATE system_meta
+             SET revision = ?1, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![to_i64(next)?, to_i64(now_ms)?, SINGLETON_ID],
+        )?;
+        Ok(next)
+    }
+
+    /// Bump an aggregate revision if the expected revision matches.
+    pub fn bump_aggregate_revision(
+        &mut self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        expected: u64,
+        now_ms: u64,
+    ) -> Result<u64> {
+        if aggregate_type.is_empty() || aggregate_id.is_empty() {
+            return Err(PersistenceError::InvalidArgument(
+                "aggregate_type and aggregate_id must not be empty".to_owned(),
+            ));
+        }
+        let existing: Option<i64> = self
+            .transaction
+            .query_row(
+                "SELECT revision FROM aggregate_revisions
+                 WHERE aggregate_type = ?1 AND aggregate_id = ?2",
+                params![aggregate_type, aggregate_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let actual = existing.map_or(Ok(0_u64), to_u64)?;
+        if actual != expected {
+            return Err(PersistenceError::StaleAggregateRevision {
+                aggregate_type: aggregate_type.to_owned(),
+                aggregate_id: aggregate_id.to_owned(),
+                expected,
+                actual,
+            });
+        }
+        let next = actual
+            .checked_add(1)
+            .ok_or(PersistenceError::NumericOverflow)?;
+        self.transaction.execute(
+            "INSERT INTO aggregate_revisions
+                (aggregate_type, aggregate_id, revision, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(aggregate_type, aggregate_id) DO UPDATE SET
+                revision = excluded.revision,
+                updated_at_ms = excluded.updated_at_ms",
+            params![aggregate_type, aggregate_id, to_i64(next)?, to_i64(now_ms)?],
+        )?;
+        Ok(next)
+    }
+
+    fn insert_idempotency(&mut self, values: &IdempotencyValues<'_>) -> Result<()> {
+        self.transaction.execute(
+            "INSERT INTO command_idempotency
+                (scope, idempotency_key, command_identity, request_fingerprint,
+                 response_json, committed_revision, status, created_at_ms,
+                 fingerprint_version, canonicalization_version, response_schema_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'committed', ?7, ?8, ?9, ?10)",
+            params![
+                values.scope,
+                values.idempotency_key,
+                values.command_identity,
+                values.request_fingerprint,
+                values.response_json,
+                to_i64(values.committed_revision)?,
+                to_i64(values.created_at_ms)?,
+                i64::from(values.fingerprint_version),
+                i64::from(values.canonicalization_version),
+                i64::from(values.response_schema_version)
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+struct ExistingIdempotencyRow {
+    command_identity: String,
+    request_fingerprint: String,
+    response_json: String,
+    committed_revision: i64,
+    status: String,
+    fingerprint_version: i64,
+    canonicalization_version: i64,
+    response_schema_version: i64,
+}
+
+struct StoredIdempotencyRow {
+    scope: String,
+    idempotency_key: String,
+    command_identity: String,
+    request_fingerprint: String,
+    response_json: String,
+    committed_revision: i64,
+    status: String,
+    created_at_ms: i64,
+    fingerprint_version: i64,
+    canonicalization_version: i64,
+    response_schema_version: i64,
+}
+
+struct IdempotencyValues<'a> {
+    scope: &'a str,
+    idempotency_key: &'a str,
+    command_identity: &'a str,
+    request_fingerprint: &'a str,
+    response_json: &'a str,
+    committed_revision: u64,
+    created_at_ms: u64,
+    fingerprint_version: u32,
+    canonicalization_version: u32,
+    response_schema_version: u32,
+}
+
+fn validate_event_draft(event: &EventDraft) -> Result<()> {
+    for (label, value) in [
+        ("aggregate_type", event.aggregate_type.as_str()),
+        ("aggregate_id", event.aggregate_id.as_str()),
+        ("event_type", event.event_type.as_str()),
+        ("provenance_json", event.provenance_json.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(PersistenceError::InvalidArgument(format!(
+                "{label} must not be empty"
+            )));
+        }
+    }
+    if event.schema_version == 0 {
+        return Err(PersistenceError::InvalidArgument(
+            "event schema_version must be positive".to_owned(),
+        ));
+    }
+    if event.payload_json.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return Err(PersistenceError::InvalidArgument(
+            "event payload exceeds maximum size".to_owned(),
+        ));
+    }
+    serde_json::from_str::<Value>(&event.payload_json).map_err(|error| {
+        PersistenceError::InvalidArgument(format!("event payload must be valid JSON: {error}"))
+    })?;
+    serde_json::from_str::<Value>(&event.provenance_json).map_err(|error| {
+        PersistenceError::InvalidArgument(format!("event provenance must be valid JSON: {error}"))
+    })?;
+    for (label, value) in [
+        ("correlation_id", event.correlation_id.as_deref()),
+        ("causation_id", event.causation_id.as_deref()),
+    ] {
+        if value.is_some_and(|value| value.trim().is_empty()) {
+            return Err(PersistenceError::InvalidArgument(format!(
+                "{label} must not be empty when present"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_command_request(request: &CommandRequest) -> Result<()> {
+    if request.scope.trim().is_empty() {
+        return Err(PersistenceError::InvalidArgument(
+            "scope must not be empty".to_owned(),
+        ));
+    }
+    if request.idempotency_key.trim().is_empty() {
+        return Err(PersistenceError::InvalidArgument(
+            "idempotency_key must not be empty".to_owned(),
+        ));
+    }
+    if request.command_identity.trim().is_empty() {
+        return Err(PersistenceError::InvalidArgument(
+            "command_identity must not be empty".to_owned(),
+        ));
+    }
+    if matches!(request.payload, Value::Null) {
+        return Err(PersistenceError::InvalidArgument(
+            "payload must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn configure_writable_connection(connection: &Connection, busy_timeout_ms: u64) -> Result<()> {
+    connection.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
+    validate_configuration(connection, busy_timeout_ms)
+}
+
+fn configure_read_only_connection(connection: &Connection) -> Result<()> {
+    connection.busy_timeout(Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS))?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    validate_configuration(connection, DEFAULT_BUSY_TIMEOUT_MS)
+}
+
+fn validate_configuration(connection: &Connection, expected_busy_timeout_ms: u64) -> Result<()> {
+    let report = configuration_report(connection)?;
+    if !report.journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(PersistenceError::InvalidConfiguration(format!(
+            "journal_mode must be WAL, found {:?}",
+            report.journal_mode
+        )));
+    }
+    if report.synchronous != SYNCHRONOUS_FULL {
+        return Err(PersistenceError::InvalidConfiguration(format!(
+            "synchronous must be FULL (2), found {}",
+            report.synchronous
+        )));
+    }
+    if report.foreign_keys != FOREIGN_KEYS_ON {
+        return Err(PersistenceError::InvalidConfiguration(format!(
+            "foreign_keys must be ON (1), found {}",
+            report.foreign_keys
+        )));
+    }
+    if report.wal_autocheckpoint <= 0 {
+        return Err(PersistenceError::InvalidConfiguration(
+            "wal_autocheckpoint must be positive".to_owned(),
+        ));
+    }
+    if report.busy_timeout_ms != expected_busy_timeout_ms {
+        return Err(PersistenceError::InvalidConfiguration(format!(
+            "busy_timeout must be {expected_busy_timeout_ms} ms, found {}",
+            report.busy_timeout_ms
+        )));
+    }
+    Ok(())
+}
+
+fn configuration_report(connection: &Connection) -> Result<ConfigurationReport> {
+    let journal_mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    let synchronous: i64 = connection.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+    let foreign_keys: i64 = connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    let busy_timeout_ms: i64 = connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+    let wal_autocheckpoint: i64 =
+        connection.query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))?;
+    Ok(ConfigurationReport {
+        journal_mode,
+        synchronous,
+        foreign_keys,
+        busy_timeout_ms: to_u64(busy_timeout_ms)?,
+        wal_autocheckpoint,
+        user_version: schema_version(connection)?,
+    })
+}
+
+fn preflight_user_version(path: &Path) -> Result<Option<u32>> {
+    match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(connection) => Ok(Some(schema_version(&connection)?)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn validate_schema_version(connection: &Connection) -> Result<()> {
+    let version = schema_version(connection)?;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(PersistenceError::UnsupportedSchemaVersion {
+            found: version,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    if version < CURRENT_SCHEMA_VERSION {
+        return Err(PersistenceError::UnsupportedSchemaVersion {
+            found: version,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+struct ColumnSpec {
+    name: &'static str,
+    declaration: &'static str,
+    not_null: bool,
+    default_value: Option<&'static str>,
+    primary_key_position: i64,
+}
+
+struct IndexSpec {
+    name: &'static str,
+    unique: bool,
+    columns: &'static [&'static str],
+}
+
+struct TableSpec {
+    name: &'static str,
+    columns: &'static [ColumnSpec],
+    unique_columns: Option<&'static [&'static str]>,
+    required_index: Option<&'static IndexSpec>,
+}
+
+const SYSTEM_META_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "id",
+        declaration: "INTEGER",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "system_id",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "core_version",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "protocol_version",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "revision",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("0"),
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "created_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "updated_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+];
+
+const AGGREGATE_REVISION_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "aggregate_type",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "aggregate_id",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 2,
+    },
+    ColumnSpec {
+        name: "revision",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("0"),
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "updated_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+];
+
+const GLOBAL_SEQUENCE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "id",
+        declaration: "INTEGER",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "next_global_sequence",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("1"),
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "updated_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+];
+
+const AGGREGATE_SEQUENCE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "aggregate_type",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "aggregate_id",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 2,
+    },
+    ColumnSpec {
+        name: "next_sequence",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("1"),
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "updated_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+];
+
+const COMMAND_IDEMPOTENCY_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "scope",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "idempotency_key",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 2,
+    },
+    ColumnSpec {
+        name: "command_identity",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "request_fingerprint",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "response_json",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "committed_revision",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "status",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "created_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "fingerprint_version",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("1"),
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "canonicalization_version",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("1"),
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "response_schema_version",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("1"),
+        primary_key_position: 0,
+    },
+];
+
+const SCHEMA_MIGRATION_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "version",
+        declaration: "INTEGER",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "name",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "checksum",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "checksum_version",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "applied_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+];
+
+const CORE_EPOCH_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "id",
+        declaration: "INTEGER",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "epoch",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "system_id",
+        declaration: "TEXT",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "updated_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+];
+
+const TASK_STATE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "task_id",
+        declaration: "TEXT",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "run_id",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "agent_id",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "title",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "status",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "provenance_json",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "created_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "updated_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+];
+
+const EVENT_JOURNAL_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "event_id",
+        declaration: "TEXT",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "aggregate_type",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "aggregate_id",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "aggregate_sequence",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "global_sequence",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "event_type",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "schema_version",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "payload_json",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "provenance_json",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "correlation_id",
+        declaration: "TEXT",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "causation_id",
+        declaration: "TEXT",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "created_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+];
+
+const EVENT_OUTBOX_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "outbox_id",
+        declaration: "INTEGER",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    ColumnSpec {
+        name: "event_id",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "destination",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "delivery_status",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "attempt_count",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("0"),
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "next_attempt_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("0"),
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "lease_owner",
+        declaration: "TEXT",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "lease_generation",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: Some("0"),
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "lease_expires_at_ms",
+        declaration: "INTEGER",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "delivery_started_at_ms",
+        declaration: "INTEGER",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "last_error_code",
+        declaration: "TEXT",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "created_at_ms",
+        declaration: "INTEGER",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    ColumnSpec {
+        name: "delivered_at_ms",
+        declaration: "INTEGER",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 0,
+    },
+];
+
+const SYSTEM_META_UNIQUE: &[&str] = &["system_id"];
+const COMMAND_IDEMPOTENCY_INDEX: IndexSpec = IndexSpec {
+    name: "command_idempotency_created_at_idx",
+    unique: false,
+    columns: &["created_at_ms"],
+};
+
+const SCHEMA_TABLES: &[TableSpec] = &[
+    TableSpec {
+        name: "system_meta",
+        columns: SYSTEM_META_COLUMNS,
+        unique_columns: Some(SYSTEM_META_UNIQUE),
+        required_index: None,
+    },
+    TableSpec {
+        name: "aggregate_revisions",
+        columns: AGGREGATE_REVISION_COLUMNS,
+        unique_columns: None,
+        required_index: None,
+    },
+    TableSpec {
+        name: "global_sequence",
+        columns: GLOBAL_SEQUENCE_COLUMNS,
+        unique_columns: None,
+        required_index: None,
+    },
+    TableSpec {
+        name: "aggregate_sequences",
+        columns: AGGREGATE_SEQUENCE_COLUMNS,
+        unique_columns: None,
+        required_index: None,
+    },
+    TableSpec {
+        name: "command_idempotency",
+        columns: COMMAND_IDEMPOTENCY_COLUMNS,
+        unique_columns: None,
+        required_index: Some(&COMMAND_IDEMPOTENCY_INDEX),
+    },
+    TableSpec {
+        name: "schema_migrations",
+        columns: SCHEMA_MIGRATION_COLUMNS,
+        unique_columns: None,
+        required_index: None,
+    },
+    TableSpec {
+        name: "core_epoch",
+        columns: CORE_EPOCH_COLUMNS,
+        unique_columns: None,
+        required_index: None,
+    },
+    TableSpec {
+        name: "task_state",
+        columns: TASK_STATE_COLUMNS,
+        unique_columns: None,
+        required_index: None,
+    },
+    TableSpec {
+        name: "event_journal",
+        columns: EVENT_JOURNAL_COLUMNS,
+        unique_columns: None,
+        required_index: None,
+    },
+    TableSpec {
+        name: "event_outbox",
+        columns: EVENT_OUTBOX_COLUMNS,
+        unique_columns: None,
+        required_index: None,
+    },
+];
+
+fn validate_schema_objects(connection: &Connection) -> Result<()> {
+    for table in SCHEMA_TABLES {
+        validate_table_schema(connection, table)?;
+    }
+    validate_event_schema(connection)?;
+    Ok(())
+}
+
+fn validate_event_schema(connection: &Connection) -> Result<()> {
+    if !has_unique_index(connection, "event_journal", &["global_sequence"])? {
+        return Err(schema_mismatch(
+            "event_journal",
+            "missing global_sequence unique index".to_owned(),
+        ));
+    }
+    if !has_unique_index(
+        connection,
+        "event_journal",
+        &["aggregate_type", "aggregate_id", "aggregate_sequence"],
+    )? {
+        return Err(schema_mismatch(
+            "event_journal",
+            "missing aggregate sequence unique index".to_owned(),
+        ));
+    }
+    if !has_unique_index(connection, "event_outbox", &["event_id"])? {
+        return Err(schema_mismatch(
+            "event_outbox",
+            "missing event_id unique index".to_owned(),
+        ));
+    }
+    for (table, spec) in [
+        (
+            "event_journal",
+            &IndexSpec {
+                name: "event_journal_created_at_idx",
+                unique: false,
+                columns: &["created_at_ms"],
+            },
+        ),
+        (
+            "event_journal",
+            &IndexSpec {
+                name: "event_journal_type_created_idx",
+                unique: false,
+                columns: &["event_type", "created_at_ms"],
+            },
+        ),
+        (
+            "event_outbox",
+            &IndexSpec {
+                name: "event_outbox_claim_idx",
+                unique: false,
+                columns: &["delivery_status", "next_attempt_at_ms", "outbox_id"],
+            },
+        ),
+        (
+            "event_outbox",
+            &IndexSpec {
+                name: "event_outbox_lease_idx",
+                unique: false,
+                columns: &["lease_expires_at_ms"],
+            },
+        ),
+        (
+            "event_outbox",
+            &IndexSpec {
+                name: "event_outbox_status_idx",
+                unique: false,
+                columns: &["delivery_status"],
+            },
+        ),
+    ] {
+        if !has_index(connection, table, spec)? {
+            return Err(schema_mismatch(
+                table,
+                format!("missing required index {:?}", spec.name),
+            ));
+        }
+    }
+    for trigger in ["event_journal_no_update", "event_journal_no_delete"] {
+        let exists: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'trigger' AND name = ?1",
+            params![trigger],
+            |row| row.get(0),
+        )?;
+        if exists != 1 {
+            return Err(schema_mismatch(
+                "event_journal",
+                format!("missing append-only trigger {trigger:?}"),
+            ));
+        }
+    }
+    let mut statement = connection.prepare("PRAGMA foreign_key_list(event_outbox)")?;
+    let mut rows = statement.query([])?;
+    let mut found = false;
+    while let Some(row) = rows.next()? {
+        let table: String = row.get(2)?;
+        let from: String = row.get(3)?;
+        let to: String = row.get(4)?;
+        if table == "event_journal" && from == "event_id" && to == "event_id" {
+            found = true;
+        } else {
+            return Err(schema_mismatch(
+                "event_outbox",
+                "unexpected foreign key definition".to_owned(),
+            ));
+        }
+    }
+    if !found {
+        return Err(schema_mismatch(
+            "event_outbox",
+            "missing event_journal(event_id) foreign key".to_owned(),
+        ));
+    }
+    validate_v3_sql_definition(connection)?;
+    Ok(())
+}
+
+/// Fail-closed exact normalized-DDL check for the two v3 tables and their
+/// append-only triggers.
+///
+/// This is intentionally stricter than semantic SQL equivalence: an equivalent
+/// schema written in different SQL text is rejected. The migration is owned by
+/// this repository and must remain byte-stable in structure; this check detects
+/// missing, added or weakened CHECK/UNIQUE/trigger clauses after normalization
+/// of comments and whitespace.
+fn validate_v3_sql_definition(connection: &Connection) -> Result<()> {
+    let expected = normalize_schema_sql(super::migrations::VERSION_THREE_SQL);
+    for (kind, name) in [
+        ("table", "event_journal"),
+        ("table", "event_outbox"),
+        ("trigger", "event_journal_no_update"),
+        ("trigger", "event_journal_no_delete"),
+    ] {
+        let actual: String = connection.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = ?1 AND name = ?2",
+            params![kind, name],
+            |row| row.get(0),
+        )?;
+        let normalized = normalize_schema_sql(&actual);
+        if !expected.contains(&normalized) {
+            return Err(schema_mismatch(
+                name,
+                "SQL definition does not match the required v3 contract".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_schema_sql(sql: &str) -> String {
+    let mut without_comments = String::new();
+    for line in sql.lines() {
+        let content = line.split("--").next().unwrap_or("");
+        without_comments.push_str(content);
+        without_comments.push(' ');
+    }
+    without_comments
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn validate_table_schema(connection: &Connection, table: &TableSpec) -> Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({})", table.name))?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    let actual = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    if actual.len() != table.columns.len() {
+        return Err(schema_mismatch(
+            table.name,
+            format!(
+                "expected {} columns, found {}",
+                table.columns.len(),
+                actual.len()
+            ),
+        ));
+    }
+    for (actual_column, expected) in actual.iter().zip(table.columns) {
+        let (name, declaration, not_null, default_value, primary_key_position) = actual_column;
+        if name != expected.name {
+            return Err(schema_mismatch(
+                table.name,
+                format!("expected column {:?}, found {:?}", expected.name, name),
+            ));
+        }
+        if !declaration.eq_ignore_ascii_case(expected.declaration) {
+            return Err(schema_mismatch(
+                table.name,
+                format!(
+                    "column {:?} has declaration {:?}, expected {:?}",
+                    expected.name, declaration, expected.declaration
+                ),
+            ));
+        }
+        if (*not_null == 1) != expected.not_null {
+            return Err(schema_mismatch(
+                table.name,
+                format!("column {:?} has wrong NOT NULL flag", expected.name),
+            ));
+        }
+        if default_value.as_deref() != expected.default_value {
+            return Err(schema_mismatch(
+                table.name,
+                format!(
+                    "column {:?} has default {:?}, expected {:?}",
+                    expected.name, default_value, expected.default_value
+                ),
+            ));
+        }
+        if *primary_key_position != expected.primary_key_position {
+            return Err(schema_mismatch(
+                table.name,
+                format!("column {:?} has wrong PRIMARY KEY position", expected.name),
+            ));
+        }
+    }
+
+    if let Some(unique_columns) = table.unique_columns {
+        if !has_unique_index(connection, table.name, unique_columns)? {
+            return Err(schema_mismatch(
+                table.name,
+                format!("missing UNIQUE constraint on {unique_columns:?}"),
+            ));
+        }
+    }
+    if let Some(index) = table.required_index {
+        if !has_index(connection, table.name, index)? {
+            return Err(schema_mismatch(
+                table.name,
+                format!("missing required index {:?}", index.name),
+            ));
+        }
+    }
+    if table.name != "event_outbox" && has_foreign_keys(connection, table.name)? {
+        return Err(schema_mismatch(
+            table.name,
+            "unexpected foreign key definition".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn schema_mismatch(table: &str, detail: String) -> PersistenceError {
+    PersistenceError::SchemaMismatch(format!("table {table:?}: {detail}"))
+}
+
+fn has_unique_index(connection: &Connection, table: &str, columns: &[&str]) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA index_list({table})"))?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+    })?;
+    for row in rows {
+        let (name, unique) = row?;
+        if unique == 1 && columns_match(&index_columns(connection, &name)?, columns) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_index(connection: &Connection, table: &str, spec: &IndexSpec) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA index_list({table})"))?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+    })?;
+    for row in rows {
+        let (name, unique) = row?;
+        if name == spec.name {
+            let actual_unique = unique == 1;
+            return Ok(actual_unique == spec.unique
+                && columns_match(&index_columns(connection, &name)?, spec.columns));
+        }
+    }
+    Ok(false)
+}
+
+fn index_columns(connection: &Connection, index_name: &str) -> Result<Vec<String>> {
+    let quoted = index_name.replace('"', "\"\"");
+    let mut statement = connection.prepare(&format!("PRAGMA index_info(\"{quoted}\")"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(2))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(PersistenceError::from)
+}
+
+fn columns_match(actual: &[String], expected: &[&str]) -> bool {
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(actual_column, expected_column)| actual_column == expected_column)
+}
+
+fn has_foreign_keys(connection: &Connection, table: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA foreign_key_list({table})"))?;
+    let mut rows = statement.query([])?;
+    Ok(rows.next()?.is_some())
+}
+
+fn read_outbox_by_id(connection: &Connection, outbox_id: i64) -> Result<OutboxRecord> {
+    let raw = connection.query_row(
+        "SELECT outbox_id, event_id, destination, delivery_status,
+                attempt_count, next_attempt_at_ms, lease_owner,
+                lease_generation, lease_expires_at_ms, delivery_started_at_ms,
+                last_error_code, created_at_ms, delivered_at_ms
+         FROM event_outbox WHERE outbox_id = ?1",
+        params![outbox_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, Option<i64>>(12)?,
+            ))
+        },
+    )?;
+    let (
+        outbox_id,
+        event_id,
+        destination,
+        delivery_status,
+        attempt_count,
+        next_attempt_at_ms,
+        lease_owner,
+        lease_generation,
+        lease_expires_at_ms,
+        delivery_started_at_ms,
+        last_error_code,
+        created_at_ms,
+        delivered_at_ms,
+    ) = raw;
+    Ok(OutboxRecord {
+        outbox_id,
+        event_id,
+        destination,
+        delivery_status,
+        attempt_count: to_u32(attempt_count)?,
+        next_attempt_at_ms: to_u64(next_attempt_at_ms)?,
+        lease_owner,
+        lease_generation: to_u64(lease_generation)?,
+        lease_expires_at_ms: lease_expires_at_ms.map(to_u64).transpose()?,
+        delivery_started_at_ms: delivery_started_at_ms.map(to_u64).transpose()?,
+        last_error_code,
+        created_at_ms: to_u64(created_at_ms)?,
+        delivered_at_ms: delivered_at_ms.map(to_u64).transpose()?,
+    })
+}
+
+/// Pure classification of a COMMIT observation. B2 tests exercise all four
+/// combinations without fabricating SQLite errors.
+pub(crate) fn classify_commit_observation(
+    commit_ok: bool,
+    autocommit: bool,
+) -> (TransactionState, CommitOutcome, bool) {
+    match (commit_ok, autocommit) {
+        (true, true) => (TransactionState::Finalized, CommitOutcome::Committed, false),
+        (true, false) => (
+            TransactionState::TerminationUnknown,
+            CommitOutcome::OutcomeUnknown,
+            true,
+        ),
+        (false, true) => (
+            TransactionState::Finalized,
+            CommitOutcome::OutcomeUnknown,
+            true,
+        ),
+        (false, false) => (
+            TransactionState::TerminationUnknown,
+            CommitOutcome::OutcomeUnknown,
+            true,
+        ),
+    }
+}
+
+fn check_epoch_fence(connection: &Connection, expected: Option<CoreEpoch>) -> Result<()> {
+    let Some(expected) = expected else {
+        #[cfg(test)]
+        {
+            return Ok(());
+        }
+        #[cfg(not(test))]
+        {
+            return Err(PersistenceError::CoreEpochMissing);
+        }
+    };
+    let raw: Option<i64> = connection
+        .query_row(
+            "SELECT epoch FROM core_epoch WHERE id = ?1",
+            params![SINGLETON_ID],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_epoch_row_error)?;
+    let raw = raw.ok_or(PersistenceError::CoreEpochMissing)?;
+    let persisted = u64::try_from(raw).map_err(|_| {
+        PersistenceError::CoreEpochMalformed("epoch is not a non-negative u64".to_owned())
+    })?;
+    if persisted != expected.value() {
+        return Err(PersistenceError::StaleWriter {
+            store_epoch: expected.value(),
+            persisted_epoch: persisted,
+        });
+    }
+    Ok(())
+}
+
+fn map_epoch_row_error(error: rusqlite::Error) -> PersistenceError {
+    match error {
+        rusqlite::Error::InvalidColumnType(..) => {
+            PersistenceError::CoreEpochMalformed("epoch column is not an integer".to_owned())
+        }
+        other => PersistenceError::from(other),
+    }
+}
+
+fn bind_core_epoch_system(connection: &Connection, system_id: &str) -> Result<()> {
+    let changed = connection.execute(
+        "UPDATE core_epoch
+         SET system_id = ?1
+         WHERE id = ?2 AND (system_id IS NULL OR system_id = ?1)",
+        params![system_id, SINGLETON_ID],
+    )?;
+    if changed != 1 {
+        return Err(PersistenceError::CoreEpochSystemMismatch);
+    }
+    Ok(())
+}
+
+fn now_unix_ms() -> u64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn is_test_database_marker(connection: &Connection) -> Result<bool> {
+    let application_id: i64 =
+        connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    Ok(application_id == i64::from(TEST_DATABASE_APPLICATION_ID))
+}
+
+fn reject_test_database(connection: &Connection) -> Result<()> {
+    if is_test_database_marker(connection)? {
+        return Err(PersistenceError::TestDatabaseRejected);
+    }
+    Ok(())
+}
+
+fn ensure_global_sequence(connection: &Connection) -> Result<()> {
+    let next: Option<i64> = connection
+        .query_row(
+            "SELECT next_global_sequence FROM global_sequence WHERE id = ?1",
+            params![SINGLETON_ID],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match next {
+        Some(value) if value > 0 => Ok(()),
+        Some(_) => Err(PersistenceError::IntegrityCheckFailed(
+            "global_sequence has a non-positive counter".to_owned(),
+        )),
+        None => Err(PersistenceError::IntegrityCheckFailed(
+            "global_sequence singleton is missing".to_owned(),
+        )),
+    }
+}
+
+fn quick_check_connection(connection: &Connection) -> Result<()> {
+    check_pragma(connection, "quick_check")
+}
+
+fn check_pragma(connection: &Connection, pragma: &str) -> Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA {pragma}"))?;
+    let mut rows = statement.query([])?;
+    let mut saw_row = false;
+    while let Some(row) = rows.next()? {
+        saw_row = true;
+        let value: String = row.get(0)?;
+        if !value.eq_ignore_ascii_case("ok") {
+            return Err(PersistenceError::IntegrityCheckFailed(value));
+        }
+    }
+    if !saw_row {
+        return Err(PersistenceError::IntegrityCheckFailed(
+            "PRAGMA returned no rows".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn path_for_sqlite(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+pub(super) fn to_i64(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| PersistenceError::NumericOverflow)
+}
+
+pub(super) fn to_u64(value: i64) -> Result<u64> {
+    u64::try_from(value).map_err(|_| PersistenceError::NumericOverflow)
+}
+
+fn to_u32(value: i64) -> Result<u32> {
+    u32::try_from(value).map_err(|_| PersistenceError::NumericOverflow)
+}

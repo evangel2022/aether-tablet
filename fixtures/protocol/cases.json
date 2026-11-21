@@ -1,0 +1,662 @@
+{
+  "provenance": [
+    {
+      "id": "simulated.valid",
+      "valid": true,
+      "value": { "kind": "simulated", "provider_id": "aether.sim" },
+      "expected": { "kind": "simulated", "provider_id": "aether.sim" }
+    },
+    {
+      "id": "simulated.normalized_whitespace",
+      "valid": true,
+      "value": { "kind": "simulated", "provider_id": "  aether.sim  " },
+      "expected": { "kind": "simulated", "provider_id": "aether.sim" }
+    },
+    {
+      "id": "simulated.with_model_id",
+      "valid": false,
+      "value": { "kind": "simulated", "provider_id": "aether.sim", "model_id": "forbidden" }
+    },
+    {
+      "id": "simulated.model_id_null",
+      "valid": false,
+      "value": { "kind": "simulated", "provider_id": "aether.sim", "model_id": null }
+    },
+    {
+      "id": "simulated.empty_provider",
+      "valid": false,
+      "value": { "kind": "simulated", "provider_id": "" }
+    },
+    {
+      "id": "simulated.whitespace_provider",
+      "valid": false,
+      "value": { "kind": "simulated", "provider_id": "   " }
+    },
+    {
+      "id": "simulated.unknown_field",
+      "valid": false,
+      "value": { "kind": "simulated", "provider_id": "aether.sim", "extra": true }
+    },
+    {
+      "id": "model.valid",
+      "valid": true,
+      "value": { "kind": "model", "provider_id": "deepseek", "model_id": "deepseek-chat" },
+      "expected": { "kind": "model", "provider_id": "deepseek", "model_id": "deepseek-chat" }
+    },
+    {
+      "id": "model.normalized_whitespace",
+      "valid": true,
+      "value": { "kind": "model", "provider_id": " deepseek ", "model_id": " deepseek-chat " },
+      "expected": { "kind": "model", "provider_id": "deepseek", "model_id": "deepseek-chat" }
+    },
+    {
+      "id": "model.missing_model_id",
+      "valid": false,
+      "value": { "kind": "model", "provider_id": "deepseek" }
+    },
+    {
+      "id": "model.model_id_null",
+      "valid": false,
+      "value": { "kind": "model", "provider_id": "deepseek", "model_id": null }
+    },
+    {
+      "id": "model.empty_model_id",
+      "valid": false,
+      "value": { "kind": "model", "provider_id": "deepseek", "model_id": "" }
+    },
+    {
+      "id": "model.whitespace_model_id",
+      "valid": false,
+      "value": { "kind": "model", "provider_id": "deepseek", "model_id": "   " }
+    },
+    {
+      "id": "model.empty_provider",
+      "valid": false,
+      "value": { "kind": "model", "provider_id": "", "model_id": "deepseek-chat" }
+    }
+  ],
+  "ids": [
+    { "kind": "TaskId", "id": "task.valid", "valid": true, "value": "task-1", "expected": "task-1" },
+    { "kind": "TaskId", "id": "task.normalized_whitespace", "valid": true, "value": "  task-2  ", "expected": "task-2" },
+    { "kind": "TaskId", "id": "task.empty", "valid": false, "value": "" },
+    { "kind": "TaskId", "id": "task.whitespace", "valid": false, "value": "   " },
+    { "kind": "AgentId", "id": "agent.valid", "valid": true, "value": "research", "expected": "research" },
+    { "kind": "AgentId", "id": "agent.empty", "valid": false, "value": "" },
+    { "kind": "AgentId", "id": "agent.whitespace", "valid": false, "value": "   " },
+    { "kind": "AppId", "id": "app.valid", "valid": true, "value": "files", "expected": "files" },
+    { "kind": "AppId", "id": "app.empty", "valid": false, "value": "" },
+    { "kind": "AppId", "id": "app.whitespace", "valid": false, "value": "   " },
+    { "kind": "RunId", "id": "run.valid", "valid": true, "value": "run-1", "expected": "run-1" },
+    { "kind": "RunId", "id": "run.empty", "valid": false, "value": "" },
+    { "kind": "RunId", "id": "run.whitespace", "valid": false, "value": "   " },
+    { "kind": "RequestId", "id": "request.valid", "valid": true, "value": "req-1", "expected": "req-1" },
+    { "kind": "RequestId", "id": "request.empty", "valid": false, "value": "" },
+    { "kind": "RequestId", "id": "request.whitespace", "valid": false, "value": "   " },
+    { "kind": "EventId", "id": "event.valid", "valid": true, "value": "evt-1", "expected": "evt-1" },
+    { "kind": "EventId", "id": "event.empty", "valid": false, "value": "" },
+    { "kind": "EventId", "id": "event.whitespace", "valid": false, "value": "   " }
+  ],
+  "numbers": [
+    {
+      "id": "u32.protocol_version.max",
+      "schema": "HelloRequest",
+      "valid": true,
+      "value": {
+        "request_id": "req-1",
+        "protocol_version": 4294967295,
+        "client_name": "aether-shell",
+        "client_version": "0.1.0"
+      }
+    },
+    {
+      "id": "u32.protocol_version.overflow",
+      "schema": "HelloRequest",
+      "valid": false,
+      "value": {
+        "request_id": "req-1",
+        "protocol_version": 4294967296,
+        "client_name": "aether-shell",
+        "client_version": "0.1.0"
+      }
+    },
+    {
+      "id": "u32.window_width.max",
+      "schema": "AppManifest",
+      "valid": true,
+      "value": {
+        "app_id": "files",
+        "name": "Files",
+        "icon_id": "files",
+        "window_width": 4294967295,
+        "window_height": 600,
+        "window_min_width": 320,
+        "window_min_height": 240
+      }
+    },
+    {
+      "id": "u32.window_width.overflow",
+      "schema": "AppManifest",
+      "valid": false,
+      "value": {
+        "app_id": "files",
+        "name": "Files",
+        "icon_id": "files",
+        "window_width": 4294967296,
+        "window_height": 600,
+        "window_min_width": 320,
+        "window_min_height": 240
+      }
+    },
+    {
+      "id": "u64.sent_at_ms.safe_max",
+      "schema": "PingRequest",
+      "valid": true,
+      "value": { "request_id": "req-1", "sent_at_ms": 9007199254740991 }
+    },
+    {
+      "id": "u64.sent_at_ms.safe_overflow",
+      "schema": "PingRequest",
+      "valid": false,
+      "value": { "request_id": "req-1", "sent_at_ms": 9007199254740992 }
+    }
+  ],
+  "free_text": [
+    {
+      "id": "hello.client_name.empty",
+      "dto": "HelloRequest",
+      "field": "client_name",
+      "valid": true,
+      "value": {
+        "request_id": "req-1",
+        "protocol_version": 1,
+        "client_name": "",
+        "client_version": "0.1.0"
+      }
+    },
+    {
+      "id": "hello.client_name.whitespace",
+      "dto": "HelloRequest",
+      "field": "client_name",
+      "valid": true,
+      "value": {
+        "request_id": "req-1",
+        "protocol_version": 1,
+        "client_name": "   ",
+        "client_version": "0.1.0"
+      }
+    },
+    {
+      "id": "hello.client_version.normal",
+      "dto": "HelloRequest",
+      "field": "client_version",
+      "valid": true,
+      "value": {
+        "request_id": "req-1",
+        "protocol_version": 1,
+        "client_name": "aether-shell",
+        "client_version": "0.1.0"
+      }
+    },
+    {
+      "id": "command.prompt.empty",
+      "dto": "CommandRequest",
+      "field": "prompt",
+      "valid": true,
+      "value": {
+        "request_id": "req-command",
+        "prompt": "",
+        "locale": "zh-CN",
+        "submitted_at_ms": 0
+      }
+    },
+    {
+      "id": "command.locale.whitespace",
+      "dto": "CommandRequest",
+      "field": "locale",
+      "valid": true,
+      "value": {
+        "request_id": "req-command",
+        "prompt": "Plan",
+        "locale": "   ",
+        "submitted_at_ms": 0
+      }
+    },
+    {
+      "id": "task.title.empty",
+      "dto": "TaskSnapshot",
+      "field": "title",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "research",
+        "title": "",
+        "status": "queued",
+        "provenance": { "kind": "simulated", "provider_id": "aether.sim" },
+        "created_at_ms": 0,
+        "updated_at_ms": 0
+      }
+    },
+    {
+      "id": "task.title.whitespace",
+      "dto": "TaskSnapshot",
+      "field": "title",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "research",
+        "title": "   ",
+        "status": "queued",
+        "provenance": { "kind": "simulated", "provider_id": "aether.sim" },
+        "created_at_ms": 0,
+        "updated_at_ms": 0
+      }
+    },
+    {
+      "id": "agent.name.empty",
+      "dto": "AgentSnapshot",
+      "field": "name",
+      "valid": true,
+      "value": {
+        "agent_id": "research",
+        "name": "",
+        "role": "Research",
+        "status": "idle",
+        "capability_ids": []
+      }
+    },
+    {
+      "id": "agent.role.whitespace",
+      "dto": "AgentSnapshot",
+      "field": "role",
+      "valid": true,
+      "value": {
+        "agent_id": "research",
+        "name": "Research",
+        "role": "   ",
+        "status": "idle",
+        "capability_ids": []
+      }
+    },
+    {
+      "id": "app.name.empty",
+      "dto": "AppManifest",
+      "field": "name",
+      "valid": true,
+      "value": {
+        "app_id": "files",
+        "name": "",
+        "icon_id": "files",
+        "window_width": 800,
+        "window_height": 600,
+        "window_min_width": 320,
+        "window_min_height": 240
+      }
+    },
+    {
+      "id": "app.icon_id.whitespace",
+      "dto": "AppManifest",
+      "field": "icon_id",
+      "valid": true,
+      "value": {
+        "app_id": "files",
+        "name": "Files",
+        "icon_id": "   ",
+        "window_width": 800,
+        "window_height": 600,
+        "window_min_width": 320,
+        "window_min_height": 240
+      }
+    },
+    {
+      "id": "capability.principal.empty",
+      "dto": "CapabilityRequest",
+      "field": "principal",
+      "valid": true,
+      "value": {
+        "request_id": "req-cap",
+        "principal": "",
+        "capability_id": "task.read"
+      }
+    },
+    {
+      "id": "capability.capability_id.whitespace",
+      "dto": "CapabilityRequest",
+      "field": "capability_id",
+      "valid": true,
+      "value": {
+        "request_id": "req-cap",
+        "principal": "shell",
+        "capability_id": "   "
+      }
+    },
+    {
+      "id": "run_event.stage_id.empty",
+      "dto": "RunEvent",
+      "field": "stage_id",
+      "valid": true,
+      "value": {
+        "type": "stage",
+        "event_id": "evt-1",
+        "run_id": "run-1",
+        "at_ms": 0,
+        "stage_id": "",
+        "provenance": { "kind": "simulated", "provider_id": "aether.sim" }
+      }
+    },
+    {
+      "id": "run_event.stage_id.whitespace",
+      "dto": "RunEvent",
+      "field": "stage_id",
+      "valid": true,
+      "value": {
+        "type": "stage",
+        "event_id": "evt-1",
+        "run_id": "run-1",
+        "at_ms": 0,
+        "stage_id": "   ",
+        "provenance": { "kind": "simulated", "provider_id": "aether.sim" }
+      }
+    },
+    {
+      "id": "core_error.message.empty",
+      "dto": "CoreError",
+      "field": "message",
+      "valid": true,
+      "value": {
+        "code": "internal",
+        "message": "",
+        "retryable": false
+      }
+    },
+    {
+      "id": "hello_response.core_version.empty",
+      "dto": "HelloResponse",
+      "field": "core_version",
+      "valid": true,
+      "value": {
+        "request_id": "req-1",
+        "accepted": true,
+        "protocol_version": 1,
+        "core_version": "",
+        "capabilities": [],
+        "server_time_ms": 0
+      }
+    },
+    {
+      "id": "ping_response.core_version.whitespace",
+      "dto": "PingResponse",
+      "field": "core_version",
+      "valid": true,
+      "value": {
+        "request_id": "req-1",
+        "received_at_ms": 0,
+        "core_version": "   "
+      }
+    },
+    {
+      "id": "snapshot_response.core_version.empty",
+      "dto": "SnapshotResponse",
+      "field": "core_version",
+      "valid": true,
+      "value": {
+        "request_id": "req-snapshot",
+        "protocol_version": 1,
+        "core_version": "",
+        "generated_at_ms": 0,
+        "agents": [],
+        "apps": [],
+        "tasks": []
+      }
+    },
+    {
+      "id": "hello.client_name.null",
+      "dto": "HelloRequest",
+      "field": "client_name",
+      "valid": false,
+      "value": {
+        "request_id": "req-1",
+        "protocol_version": 1,
+        "client_name": null,
+        "client_version": "0.1.0"
+      }
+    },
+    {
+      "id": "command.prompt.number",
+      "dto": "CommandRequest",
+      "field": "prompt",
+      "valid": false,
+      "value": {
+        "request_id": "req-command",
+        "prompt": 42,
+        "locale": "zh-CN",
+        "submitted_at_ms": 0
+      }
+    },
+    {
+      "id": "task.title.array",
+      "dto": "TaskSnapshot",
+      "field": "title",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "research",
+        "title": [],
+        "status": "queued",
+        "provenance": { "kind": "simulated", "provider_id": "aether.sim" },
+        "created_at_ms": 0,
+        "updated_at_ms": 0
+      }
+    },
+    {
+      "id": "agent.name.object",
+      "dto": "AgentSnapshot",
+      "field": "name",
+      "valid": false,
+      "value": {
+        "agent_id": "research",
+        "name": {},
+        "role": "Research",
+        "status": "idle",
+        "capability_ids": []
+      }
+    },
+    {
+      "id": "app.icon_id.null",
+      "dto": "AppManifest",
+      "field": "icon_id",
+      "valid": false,
+      "value": {
+        "app_id": "files",
+        "name": "Files",
+        "icon_id": null,
+        "window_width": 800,
+        "window_height": 600,
+        "window_min_width": 320,
+        "window_min_height": 240
+      }
+    },
+    {
+      "id": "capability.principal.array",
+      "dto": "CapabilityRequest",
+      "field": "principal",
+      "valid": false,
+      "value": {
+        "request_id": "req-cap",
+        "principal": [],
+        "capability_id": "task.read"
+      }
+    },
+    {
+      "id": "run_event.stage_id.number",
+      "dto": "RunEvent",
+      "field": "stage_id",
+      "valid": false,
+      "value": {
+        "type": "stage",
+        "event_id": "evt-1",
+        "run_id": "run-1",
+        "at_ms": 0,
+        "stage_id": 42,
+        "provenance": { "kind": "simulated", "provider_id": "aether.sim" }
+      }
+    },
+    {
+      "id": "core_error.message.object",
+      "dto": "CoreError",
+      "field": "message",
+      "valid": false,
+      "value": {
+        "code": "internal",
+        "message": {},
+        "retryable": false
+      }
+    }
+  ],
+  "versions": [
+    {
+      "id": "version.current",
+      "protocol_version": 1,
+      "structural_valid": true,
+      "handshake_valid": true
+    },
+    {
+      "id": "version.zero",
+      "protocol_version": 0,
+      "structural_valid": true,
+      "handshake_valid": false
+    },
+    {
+      "id": "version.two",
+      "protocol_version": 2,
+      "structural_valid": true,
+      "handshake_valid": false
+    },
+    {
+      "id": "version.max_u32",
+      "protocol_version": 4294967295,
+      "structural_valid": true,
+      "handshake_valid": false
+    },
+    {
+      "id": "version.negative",
+      "protocol_version": -1,
+      "structural_valid": false,
+      "handshake_valid": false
+    },
+    {
+      "id": "version.fractional",
+      "protocol_version": 1.5,
+      "structural_valid": false,
+      "handshake_valid": false
+    },
+    {
+      "id": "version.over_u32",
+      "protocol_version": 4294967296,
+      "structural_valid": false,
+      "handshake_valid": false
+    }
+  ],
+  "response_versions": [
+    {
+      "id": "hello_response.version.current",
+      "dto": "HelloResponse",
+      "protocol_version": 1,
+      "structural_valid": true,
+      "parser_valid": true
+    },
+    {
+      "id": "hello_response.version.zero",
+      "dto": "HelloResponse",
+      "protocol_version": 0,
+      "structural_valid": true,
+      "parser_valid": false
+    },
+    {
+      "id": "hello_response.version.two",
+      "dto": "HelloResponse",
+      "protocol_version": 2,
+      "structural_valid": true,
+      "parser_valid": false
+    },
+    {
+      "id": "hello_response.version.max_u32",
+      "dto": "HelloResponse",
+      "protocol_version": 4294967295,
+      "structural_valid": true,
+      "parser_valid": false
+    },
+    {
+      "id": "hello_response.version.negative",
+      "dto": "HelloResponse",
+      "protocol_version": -1,
+      "structural_valid": false,
+      "parser_valid": false
+    },
+    {
+      "id": "hello_response.version.fractional",
+      "dto": "HelloResponse",
+      "protocol_version": 1.5,
+      "structural_valid": false,
+      "parser_valid": false
+    },
+    {
+      "id": "hello_response.version.over_u32",
+      "dto": "HelloResponse",
+      "protocol_version": 4294967296,
+      "structural_valid": false,
+      "parser_valid": false
+    },
+    {
+      "id": "snapshot_response.version.current",
+      "dto": "SnapshotResponse",
+      "protocol_version": 1,
+      "structural_valid": true,
+      "parser_valid": true
+    },
+    {
+      "id": "snapshot_response.version.zero",
+      "dto": "SnapshotResponse",
+      "protocol_version": 0,
+      "structural_valid": true,
+      "parser_valid": false
+    },
+    {
+      "id": "snapshot_response.version.two",
+      "dto": "SnapshotResponse",
+      "protocol_version": 2,
+      "structural_valid": true,
+      "parser_valid": false
+    },
+    {
+      "id": "snapshot_response.version.max_u32",
+      "dto": "SnapshotResponse",
+      "protocol_version": 4294967295,
+      "structural_valid": true,
+      "parser_valid": false
+    },
+    {
+      "id": "snapshot_response.version.negative",
+      "dto": "SnapshotResponse",
+      "protocol_version": -1,
+      "structural_valid": false,
+      "parser_valid": false
+    },
+    {
+      "id": "snapshot_response.version.fractional",
+      "dto": "SnapshotResponse",
+      "protocol_version": 1.5,
+      "structural_valid": false,
+      "parser_valid": false
+    },
+    {
+      "id": "snapshot_response.version.over_u32",
+      "dto": "SnapshotResponse",
+      "protocol_version": 4294967296,
+      "structural_valid": false,
+      "parser_valid": false
+    }
+  ]
+}

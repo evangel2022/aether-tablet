@@ -16,10 +16,12 @@ const taskStatus: Record<
   TaskStatus,
   { labelKey: TranslationKey; tone: BadgeTone; dot: boolean }
 > = {
-  in_progress: { labelKey: 'status.inProgress', tone: 'accent', dot: true },
   queued: { labelKey: 'status.queued', tone: 'neutral', dot: true },
+  running: { labelKey: 'status.running', tone: 'accent', dot: true },
   review: { labelKey: 'status.review', tone: 'warning', dot: true },
   completed: { labelKey: 'status.completed', tone: 'positive', dot: true },
+  cancelled: { labelKey: 'status.cancelled', tone: 'neutral', dot: false },
+  failed: { labelKey: 'status.failed', tone: 'danger', dot: true },
 };
 
 const priorityKey: Record<TaskPriority, TranslationKey> = {

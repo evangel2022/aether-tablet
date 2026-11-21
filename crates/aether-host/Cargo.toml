@@ -1,0 +1,41 @@
+[package]
+name = "aether-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Aether OS production composition root and executable host."
+
+[lib]
+name = "aether_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aether-core"
+path = "src/main.rs"
+
+[features]
+# P2.2.3-R1: enables the test-only close-failure entry in the b4c-child
+# harness binary. Never enabled for the production host binary.
+test-close-failure = ["aether-core/test-close-failure"]
+
+[dependencies]
+aether-core = { path = "../aether-core" }
+aether-domain = { path = "../aether-domain" }
+aether-platform-api = { path = "../aether-platform-api" }
+aether-platform-windows = { path = "../aether-platform-windows" }
+aether-protocol = { path = "../aether-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+# CP2-B2 loopback HTTP transport.
+tiny_http.workspace = true
+# CP2-B2 session-token CSPRNG (OS entropy source).
+getrandom = "0.2"
+
+[dev-dependencies]
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+
+[lints]
+workspace = true

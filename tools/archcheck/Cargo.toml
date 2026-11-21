@@ -1,0 +1,12 @@
+[package]
+name = "aether-archcheck"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.0"
+publish = false
+description = "Standalone Rust AST architecture-boundary checker; not part of the Core runtime."
+
+[dependencies]
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = { version = "2.0.119", features = ["full", "visit"] }
