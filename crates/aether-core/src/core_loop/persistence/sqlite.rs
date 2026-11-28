@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aether_agent::AgentRun;
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
@@ -54,10 +55,15 @@ use super::schema::{
     payload_fingerprint, AppendedEvent, BackupReport, CommandOutcome, CommandRequest,
     ConfigurationReport, EventDraft, EventRecord, IdempotencyRecord, IdempotentCommand,
     MigrationReport, Mutation, MutationOutcome, MutationPlan, OutboxRecord, SequenceAllocation,
-    TaskState, TaskStateDraft, CANONICALIZATION_VERSION, CURRENT_SCHEMA_VERSION,
-    DEFAULT_BUSY_TIMEOUT_MS, FINGERPRINT_VERSION, FOREIGN_KEYS_ON, MAX_EVENT_PAYLOAD_BYTES,
+    AgentRunStateDraft, TaskState, TaskStateDraft, CANONICALIZATION_VERSION,
+    CURRENT_SCHEMA_VERSION,
+    AttemptDirective, RecoveryDecisionDraft, DEFAULT_BUSY_TIMEOUT_MS, FINGERPRINT_VERSION,
+    AgentResultDraft,
+    AgentResultRecord,
+    AgentRunRecoveryRow, RecoveryAuditRecord, RecoveryHistoryPage,
+    FOREIGN_KEYS_ON, MAX_EVENT_PAYLOAD_BYTES,
     RESPONSE_SCHEMA_VERSION, SINGLETON_ID, SYNCHRONOUS_FULL, TEST_DATABASE_APPLICATION_ID,
-    WAL_AUTOCHECKPOINT_PAGES,
+    WAL_AUTOCHECKPOINT_PAGES, RECOVERY_HISTORY_LIMIT,
 };
 
 #[cfg(test)]
@@ -75,6 +81,92 @@ pub(crate) enum PersistedSystemIdentity {
     Present(String),
     Missing,
     Corrupt(String),
+}
+
+/// P1-1B-R: the ownership facts a recovery convergence is fenced on.
+///
+/// Captured when the Coordinator reads a stranded row, and re-checked by
+/// [`Store::mark_outbox_recovered`] before anything is written. Every field must
+/// still match, otherwise the row moved and the convergence is abandoned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryFence {
+    pub outbox_id: i64,
+    /// The `delivery_status` observed when the row was read.
+    pub expected_status: String,
+    pub expected_generation: u64,
+    /// The observed lease owner. `None` represents SQL NULL and is compared with
+    /// `IS NULL` semantics — never coerced to an empty string.
+    pub expected_owner: Option<String>,
+}
+
+/// P1-1B-R: the only two statuses startup recovery may converge a row into.
+///
+/// Deliberately a closed enum rather than a `&str`: recovery can move work out of
+/// the retry path (`dead_letter`) or record that the outcome cannot be known
+/// (`outcome_unknown`). It must never be able to mark work delivered or
+/// re-schedulable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryTarget {
+    /// The row will never be delivered automatically.
+    DeadLetter,
+    /// The outcome is unknowable; automatic replay is forbidden.
+    OutcomeUnknown,
+}
+
+impl RecoveryTarget {
+    const fn as_status(self) -> &'static str {
+        match self {
+            Self::DeadLetter => "dead_letter",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+}
+
+/// P1-1B-R: result of a fenced recovery convergence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryCasOutcome {
+    /// The row matched the fence and was converged; the audit event is committed.
+    Converged,
+    /// The row no longer matched the fence. Nothing was written.
+    Fenced,
+}
+
+/// P1-1B-R: build the `recovery.reconciled` audit event for one convergence.
+///
+/// `EventDraft::new` leaves `outbox_destination` as `None`, and this function
+/// never calls `with_outbox`, so the audit record creates no delivery
+/// obligation. If it did, the Recovery Barrier would deadlock on its own audit
+/// trail.
+fn recovery_audit_event(
+    fence: &RecoveryFence,
+    target: RecoveryTarget,
+    reason: &str,
+    now_ms: u64,
+) -> Result<EventDraft> {
+    let payload = serde_json::json!({
+        "outbox_id": fence.outbox_id,
+        "from_status": fence.expected_status,
+        "to_status": target.as_status(),
+        "reason": reason,
+        "lease_generation": fence.expected_generation,
+        "observed_at_ms": now_ms,
+    });
+    let provenance = aether_domain::RuntimeProvenance::simulated("aether-recovery-coordinator")
+        .map_err(|error| {
+            PersistenceError::InvalidArgument(format!("recovery provenance: {error}"))
+        })?;
+    let provenance_json = serde_json::to_string(&provenance).map_err(|error| {
+        PersistenceError::InvalidArgument(format!("recovery provenance is not serializable: {error}"))
+    })?;
+    Ok(EventDraft::new(
+        "recovery",
+        fence.outbox_id.to_string(),
+        "recovery.reconciled",
+        1,
+        payload.to_string(),
+        provenance_json,
+        now_ms,
+    ))
 }
 
 /// Owns one SQLite connection and exposes only persistence primitives.
@@ -1020,6 +1112,16 @@ impl Store {
                 }
                 return Err(PersistenceError::AlreadyInitialized);
             }
+            // P0-4C-B2-A6-P1-R2: `system_meta` is empty. Before this fix the
+            // caller's `system_id` was inserted unconditionally, which silently
+            // attributed any surviving business data to whatever identity the
+            // caller happened to pass. That is unprovable, so require the
+            // database to be genuinely empty first.
+            //
+            // Runs inside the same BEGIN IMMEDIATE transaction as the INSERT, so
+            // a concurrent first initializer cannot interleave between the check
+            // and the write.
+            assert_unbound_identity_is_safe_to_bind(connection)?;
             connection.execute(
                 "INSERT INTO system_meta
                     (id, system_id, core_version, protocol_version, revision, created_at_ms, updated_at_ms)
@@ -1399,6 +1501,387 @@ impl Store {
             revision,
         }))
     }
+    /// P1-2A: read one AgentRun.
+    ///
+    /// The revision reported here is the mirrored `agent_runs.revision`, which
+    /// is written in the same transaction as the `aggregate_revisions` fence.
+    pub fn agent_run(&self, agent_run_id: &str) -> Result<Option<AgentRun>> {
+        self.ensure_readable()?;
+        self.query_agent_runs(
+            "SELECT agent_run_id, task_id, status, revision, cancel_requested,
+                    started_at_ms, finished_at_ms, failure_code, metadata_json,
+                    provenance_json, created_at_ms, updated_at_ms
+             FROM agent_runs WHERE agent_run_id = ?1",
+            params![agent_run_id],
+        )
+        .map(|mut rows| rows.pop())
+    }
+
+    /// P1-2E-B2-2: the live attempt identity of one AgentRun, if any.
+    ///
+    /// `AgentRun` deliberately does not carry the attempt columns: the agent
+    /// domain type is unchanged by the recovery work, so the two extra facts are
+    /// read here instead. Returns `(attempt_id, attempt_reserved_at_ms)`.
+    pub fn agent_run_attempt(&self, agent_run_id: &str) -> Result<(Option<String>, Option<u64>)> {
+        self.ensure_readable()?;
+        let (attempt_id, reserved): (Option<String>, Option<i64>) = self
+            .connection
+            .query_row(
+                "SELECT attempt_id, attempt_reserved_at_ms
+                   FROM agent_runs WHERE agent_run_id = ?1",
+                params![agent_run_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None));
+        Ok((attempt_id, reserved.map(|value| value.max(0) as u64)))
+    }
+    /// P1-3A-3-B1: the AgentResult a reader should show for one AgentRun.
+    ///
+    /// Selection is explicit rather than "whatever SQLite returns first": the
+    /// newest `verified` result wins, and only if there is none does an
+    /// `unverified` one, then the newest of any kind. A retry can leave several
+    /// rows behind, and a reader must never get an older attempt's text just
+    /// because it happened to be stored first.
+    pub fn agent_result_for_run(&self, agent_run_id: &str) -> Result<Option<AgentResultRecord>> {
+        self.ensure_readable()?;
+        let mut statement = self.connection.prepare(
+            "SELECT result_id, agent_run_id, task_id, attempt_id,
+                    result_status, content_kind, content, content_digest,
+                    verification, executor_kind, model_id, provenance_json,
+                    created_at_ms, schema_version
+               FROM agent_results
+              WHERE agent_run_id = ?1
+              ORDER BY CASE verification
+                         WHEN 'verified' THEN 0
+                         WHEN 'unverified' THEN 1
+                         ELSE 2
+                       END,
+                       created_at_ms DESC,
+                       result_id DESC
+              LIMIT 1",
+        )?;
+        let mut rows = statement.query([agent_run_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let created_at_ms: i64 = row.get(12)?;
+        let schema_version: i64 = row.get(13)?;
+        Ok(Some(AgentResultRecord {
+            result_id: row.get(0)?,
+            agent_run_id: row.get(1)?,
+            task_id: row.get(2)?,
+            attempt_id: row.get(3)?,
+            result_status: row.get(4)?,
+            content_kind: row.get(5)?,
+            content: row.get(6)?,
+            content_digest: row.get(7)?,
+            verification: row.get(8)?,
+            executor_kind: row.get(9)?,
+            model_id: row.get(10)?,
+            provenance_json: row.get(11)?,
+            created_at_ms: to_u64(created_at_ms)?,
+            schema_version: u32::try_from(schema_version).map_err(|_| {
+                PersistenceError::InvalidArgument("result schema_version out of range".to_owned())
+            })?,
+        }))
+    }
+
+    /// P1-3A-3-B1: one AgentRun row by id, whatever its status.
+    ///
+    /// The runtime needs the current row when it commits a delivery, because the
+    /// `agent_runs` upsert overwrites every column: building the write from a
+    /// fresh read is what stops a delivery from blanking the metadata or the
+    /// execution evidence it is supposed to sit beside.
+    pub fn agent_run_row(&self, agent_run_id: &str) -> Result<Option<AgentRunRecoveryRow>> {
+        self.ensure_readable()?;
+        let mut statement = self.connection.prepare(
+            "SELECT agent_run_id, task_id, status, revision, cancel_requested,
+                    started_at_ms, metadata_json, provenance_json, created_at_ms,
+                    attempt_id, result_json, recovery_state
+               FROM agent_runs
+              WHERE agent_run_id = ?1",
+        )?;
+        let mut rows = statement.query([agent_run_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let revision: i64 = row.get(3)?;
+        let cancel_requested: i64 = row.get(4)?;
+        let started_at_ms: Option<i64> = row.get(5)?;
+        let created_at_ms: i64 = row.get(8)?;
+        Ok(Some(AgentRunRecoveryRow {
+            agent_run_id: row.get(0)?,
+            task_id: row.get(1)?,
+            status: row.get(2)?,
+            revision: to_u64(revision)?,
+            cancel_requested: cancel_requested != 0,
+            started_at_ms: started_at_ms.map(|value| value.max(0) as u64),
+            metadata_json: row.get(6)?,
+            provenance_json: row.get(7)?,
+            created_at_ms: to_u64(created_at_ms)?,
+            attempt_id: row.get(9)?,
+            result_json: row.get(10)?,
+            recovery_state: row.get(11)?,
+        }))
+    }
+
+    /// P1-2E-B2-3: every unsettled AgentRun, oldest first.
+    ///
+    /// "Unsettled" is exactly the three statuses the scheduler will never pick up
+    /// again on its own: `running`, `verifying` and `paused`. `ready` is excluded
+    /// because the scheduler already owns it, and terminal statuses are excluded
+    /// because nothing is left to decide.
+    pub fn scan_unsettled_agent_runs(&self) -> Result<Vec<AgentRunRecoveryRow>> {
+        self.ensure_readable()?;
+        let mut statement = self.connection.prepare(
+            "SELECT agent_run_id, task_id, status, revision, cancel_requested,
+                    started_at_ms, metadata_json, provenance_json, created_at_ms,
+                    attempt_id, result_json, recovery_state
+               FROM agent_runs
+              WHERE status IN ('running', 'verifying', 'paused')
+              ORDER BY created_at_ms, agent_run_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        })?;
+        let mut collected = Vec::new();
+        for row in rows {
+            let (
+                agent_run_id,
+                task_id,
+                status,
+                revision,
+                cancel_requested,
+                started_at_ms,
+                metadata_json,
+                provenance_json,
+                created_at_ms,
+                attempt_id,
+                result_json,
+                recovery_state,
+            ) = row?;
+            collected.push(AgentRunRecoveryRow {
+                agent_run_id,
+                task_id,
+                status,
+                revision: to_u64(revision)?,
+                cancel_requested: cancel_requested != 0,
+                started_at_ms: started_at_ms.map(|value| value.max(0) as u64),
+                metadata_json,
+                provenance_json,
+                created_at_ms: to_u64(created_at_ms)?,
+                attempt_id,
+                result_json,
+                recovery_state,
+            });
+        }
+        Ok(collected)
+    }
+
+    /// P1-2E-B2-3: the automatic recovery decisions already recorded for one run.
+    ///
+    /// This is the audit-completeness fact, deliberately separate from
+    /// `recovery_state`: a run may already be `outcome_unknown` while its audit
+    /// row was never written (the B2-2-R1 "marker written, audit missing" case).
+    ///
+    /// P1-2E-B2-7: also the read-only decision-history projection. Returns every
+    /// column so the UI can show who decided, what they decided, why, and when.
+    /// Ordering is newest-first and, because `recovery_id` is the primary key,
+    /// total: two rows sharing a millisecond still come back in a stable order.
+    /// Reads only: no audit row is written and no run state is touched.
+    pub fn recovery_audits_for_run(&self, agent_run_id: &str) -> Result<Vec<RecoveryAuditRecord>> {
+        Ok(self.recovery_history_page(agent_run_id)?.records)
+    }
+
+    /// P1-2E-B2-7-CLOSE: the history page, with an honest truncation flag.
+    ///
+    /// Reads at most `RECOVERY_HISTORY_LIMIT + 1` rows. The extra row is never
+    /// returned; it exists only to answer "is there more?" without a second
+    /// query, and without the off-by-one that `len >= LIMIT` suffers from:
+    /// a run with exactly `RECOVERY_HISTORY_LIMIT` decisions is NOT truncated.
+    pub fn recovery_history_page(
+        &self,
+        agent_run_id: &str,
+    ) -> Result<RecoveryHistoryPage> {
+        self.ensure_readable()?;
+        let mut statement = self.connection.prepare(
+            "SELECT recovery_id, agent_run_id, attempt_id, from_status, to_status,
+                    actor, decision, reason, evidence_json, operator,
+                    from_revision, decided_at_ms
+               FROM agent_run_recovery
+              WHERE agent_run_id = ?1
+              ORDER BY decided_at_ms DESC, recovery_id DESC
+              LIMIT ?2",
+        )?;
+        let rows = statement.query_map(
+            params![agent_run_id, RECOVERY_HISTORY_LIMIT + 1],
+            |row| {
+                Ok(RecoveryAuditRecord {
+                    recovery_id: row.get(0)?,
+                    agent_run_id: row.get(1)?,
+                    attempt_id: row.get(2)?,
+                    from_status: row.get(3)?,
+                    to_status: row.get(4)?,
+                    actor: row.get(5)?,
+                    decision: row.get(6)?,
+                    reason: row.get(7)?,
+                    evidence_json: row.get(8)?,
+                    operator: row.get(9)?,
+                    from_revision: row.get::<_, i64>(10)?.max(0) as u64,
+                    decided_at_ms: row.get::<_, i64>(11)?.max(0) as u64,
+                })
+            },
+        )?;
+        let mut collected = Vec::new();
+        for row in rows {
+            collected.push(row?);
+        }
+        // Keep at most the documented page size; the extra row only proves there
+        // is more. `truncated` is therefore true exactly when the read filled
+        // the probe, never merely because the page is full.
+        let truncated = collected.len() > RECOVERY_HISTORY_LIMIT as usize;
+        if truncated {
+            collected.truncate(RECOVERY_HISTORY_LIMIT as usize);
+        }
+        Ok(RecoveryHistoryPage {
+            records: collected,
+            truncated,
+        })
+    }
+
+    /// P1-2E-B2-2: the recovery marker of one AgentRun, if any.
+    ///
+    /// Used by the runtime and by tests to observe `outcome_unknown` without
+    /// exposing the recovery columns on the domain `AgentRun` type.
+    pub fn agent_run_recovery_state(&self, agent_run_id: &str) -> Result<Option<String>> {
+        self.ensure_readable()?;
+        let state: Option<Option<String>> = self
+            .connection
+            .query_row(
+                "SELECT recovery_state FROM agent_runs WHERE agent_run_id = ?1",
+                params![agent_run_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(state.flatten())
+    }
+    /// P1-2A: every AgentRun belonging to one Task, oldest first.
+    pub fn agent_runs_for_task(&self, task_id: &str) -> Result<Vec<AgentRun>> {
+        self.ensure_readable()?;
+        self.query_agent_runs(
+            "SELECT agent_run_id, task_id, status, revision, cancel_requested,
+                    started_at_ms, finished_at_ms, failure_code, metadata_json,
+                    provenance_json, created_at_ms, updated_at_ms
+             FROM agent_runs WHERE task_id = ?1 ORDER BY created_at_ms, agent_run_id",
+            params![task_id],
+        )
+    }
+
+    /// P1-2B: every AgentRun in one status, oldest first.
+    ///
+    /// Used by the scheduler to find the next eligible `ready` run.
+    pub fn agent_runs_by_status(&self, status: &str) -> Result<Vec<AgentRun>> {
+        self.ensure_readable()?;
+        self.query_agent_runs(
+            "SELECT agent_run_id, task_id, status, revision, cancel_requested,
+                    started_at_ms, finished_at_ms, failure_code, metadata_json,
+                    provenance_json, created_at_ms, updated_at_ms
+             FROM agent_runs WHERE status = ?1
+             ORDER BY created_at_ms, agent_run_id",
+            params![status],
+        )
+    }
+
+    /// P1-2A: the id of the Task's single active AgentRun, if any.
+    ///
+    /// "Active" is every status that is not terminal, so `paused` counts: a
+    /// paused run still owns the Task's execution slot.
+    pub fn active_agent_run_id_for_task(&self, task_id: &str) -> Result<Option<String>> {
+        self.ensure_readable()?;
+        let found: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT agent_run_id FROM agent_runs
+                 WHERE task_id = ?1
+                   AND status NOT IN ('completed', 'failed', 'cancelled')
+                 LIMIT 1",
+                params![task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    fn query_agent_runs(&self, sql: &str, parameters: &[&dyn rusqlite::ToSql]) -> Result<Vec<AgentRun>> {
+        let mut statement = self.connection.prepare(sql)?;
+        let rows = statement.query_map(parameters, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                agent_run_id,
+                task_id,
+                status,
+                revision,
+                cancel_requested,
+                started_at_ms,
+                finished_at_ms,
+                failure_code,
+                metadata_json,
+                provenance_json,
+                created_at_ms,
+                updated_at_ms,
+            ) = row?;
+            let status = aether_agent::AgentRunStatus::parse(&status).ok_or_else(|| {
+                PersistenceError::InvalidArgument(format!(
+                    "unknown agent run status {status:?} for {agent_run_id}"
+                ))
+            })?;
+            out.push(AgentRun {
+                agent_run_id,
+                task_id,
+                status,
+                revision: to_u64(revision)?,
+                cancel_requested: cancel_requested != 0,
+                started_at_ms: started_at_ms.map(to_u64).transpose()?,
+                finished_at_ms: finished_at_ms.map(to_u64).transpose()?,
+                failure_code,
+                metadata_json,
+                provenance_json,
+                created_at_ms: to_u64(created_at_ms)?,
+                updated_at_ms: to_u64(updated_at_ms)?,
+            });
+        }
+        Ok(out)
+    }
 
     /// Read all outbox rows, for internal verification.
     pub fn outbox_entries(&self) -> Result<Vec<OutboxRecord>> {
@@ -1471,12 +1954,27 @@ impl Store {
         outcome: &super::execution_result::ExecutionResultOutcome,
         now_ms: u64,
     ) -> Result<super::execution_result::ExecutionCommit> {
+        self.commit_execution_result_with_steps(identity, outcome, now_ms, &[])
+    }
+
+    /// P0-6: commit an execution result together with its step trail.
+    ///
+    /// The terminal Task state, the terminal event and one event per executed
+    /// step are written in a single IMMEDIATE transaction, so steps and the
+    /// terminal state can never disagree after a crash.
+    pub fn commit_execution_result_with_steps(
+        &mut self,
+        identity: &super::execution_result::ExecutionResultIdentity,
+        outcome: &super::execution_result::ExecutionResultOutcome,
+        now_ms: u64,
+        steps: &[crate::core_loop::execution::ExecutionStepRecord],
+    ) -> Result<super::execution_result::ExecutionCommit> {
         self.ensure_writable()?;
         let mut committed = None;
         let mut rejected = None;
         self.with_write_transaction(|writable| {
-            let result = super::execution_result::commit_execution_result(
-                writable, identity, outcome, now_ms,
+            let result = super::execution_result::commit_execution_result_with_steps(
+                writable, identity, outcome, now_ms, steps,
             )?;
             match result {
                 Ok(commit) => committed = Some(commit),
@@ -1746,10 +2244,159 @@ impl Store {
         })
     }
 
+    /// P1-1B-R: converge one stranded Outbox row during startup recovery.
+    ///
+    /// Every other `mark_outbox_*` helper starts from
+    /// `delivery_status = 'delivery_started'` and requires a held lease. A crash
+    /// can strand a row in `pending`, `leased` or `retry_scheduled` where no
+    /// lease is held at all, so recovery needs its own fenced transition.
+    ///
+    /// # Fencing
+    ///
+    /// The row is updated only when **all** of these still match what the
+    /// Coordinator observed: `outbox_id`, `delivery_status`, `lease_generation`
+    /// and `lease_owner` (see [`RecoveryFence`]). A mismatch is reported as
+    /// [`RecoveryCasOutcome::Fenced`] and **nothing is written** — not the row
+    /// and not the audit event.
+    ///
+    /// # Atomicity
+    ///
+    /// The status update and the `recovery.reconciled` journal event are applied
+    /// inside single `BEGIN IMMEDIATE` transaction. If either write fails the
+    /// whole transaction rolls back, so there is no path where the Outbox moved
+    /// without a matching audit record.
+    ///
+    /// # Scope
+    ///
+    /// The target status is a closed enum: only `dead_letter` and
+    /// `outcome_unknown` can be produced. This is a recovery convergence
+    /// primitive, not a general purpose status setter.
+    pub fn mark_outbox_recovered(
+        &mut self,
+        fence: &RecoveryFence,
+        target: RecoveryTarget,
+        error_code: &str,
+        now_ms: u64,
+    ) -> Result<RecoveryCasOutcome> {
+        let event = recovery_audit_event(fence, target, error_code, now_ms)?;
+        let plan = MutationPlan::new().append_event(event);
+        let mut fenced = false;
+
+        self.with_write_transaction(|writable| {
+            // Fenced on identity + observed status + generation + owner. A
+            // NULL owner is matched as NULL (`IS ?`), never as an empty string.
+            //
+            // P1-1B-G: the final integrity gate. `pending` with a non-zero
+            // lease generation is the one combination the Recovery Barrier
+            // classifies as `Contradictory` (see
+            // `core_loop::recovery_evidence::outbox_integrity`). Converging such
+            // a row would rewrite it into a terminal state *before* admission
+            // inspects it, permanently hiding the anomaly — the Barrier would
+            // then observe `Ok` and admit a database it should have quarantined.
+            //
+            // The condition lives here, in the data layer, so it holds for every
+            // present and future caller of this method: no convergence path can
+            // launder an integrity-contradictory row. A row that fails this
+            // predicate matches zero rows like any other fence mismatch, so it
+            // is reported as `Fenced`, no audit event is written, and the row
+            // reaches the Barrier untouched.
+            let changed = writable.execute_raw(
+                "UPDATE event_outbox
+                 SET delivery_status = ?1,
+                     lease_owner = NULL,
+                     lease_expires_at_ms = NULL,
+                     last_error_code = ?2
+                 WHERE outbox_id = ?3
+                   AND delivery_status = ?4
+                   AND lease_generation = ?5
+                   AND lease_owner IS ?6
+                   AND NOT (delivery_status = 'pending' AND lease_generation > 0)",
+                params![
+                    target.as_status(),
+                    error_code,
+                    fence.outbox_id,
+                    fence.expected_status,
+                    to_i64(fence.expected_generation)?,
+                    fence.expected_owner.as_deref(),
+                ],
+            )?;
+            if changed != 1 {
+                // Row moved beneath us. Signal the caller and skip the audit
+                // event entirely: a fenced CAS must not claim success.
+                fenced = true;
+                return Ok(());
+            }
+            writable.execute_plan_internal(&plan)?;
+            Ok(())
+        })?;
+
+        Ok(if fenced {
+            RecoveryCasOutcome::Fenced
+        } else {
+            RecoveryCasOutcome::Converged
+        })
+    }
+
     /// Run SQLite `integrity_check`; every result row must be `ok`.
     pub fn integrity_check(&self) -> Result<()> {
         self.ensure_readable()?;
         check_pragma(&self.connection, "integrity_check")
+    }
+
+    /// P1-1B-R test-only: run a closure inside a write transaction.
+    ///
+    /// Lets `outbox_test_helpers` place rows into crash residue states that
+    /// production code cannot reach on demand.
+    #[cfg(test)]
+    pub(crate) fn with_immediate_transaction_for_test<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_immediate_transaction(operation)
+    }
+
+    /// P1-1B-R test-only: read one Outbox row's raw delivery columns.
+    #[cfg(test)]
+    pub(crate) fn query_raw_outbox_row_for_test(
+        &self,
+        outbox_id: i64,
+    ) -> Result<Option<crate::core_loop::outbox_test_helpers::RawOutboxRow>> {
+        use aether_agent::AgentRun;
+use rusqlite::OptionalExtension as _;
+        self.ensure_readable()?;
+        let row = self
+            .connection
+            .query_row(
+                "SELECT delivery_status, lease_owner, lease_generation,
+                        lease_expires_at_ms, last_error_code
+                 FROM event_outbox WHERE outbox_id = ?1",
+                [outbox_id],
+                |row| {
+                    Ok(crate::core_loop::outbox_test_helpers::RawOutboxRow {
+                        delivery_status: row.get(0)?,
+                        lease_owner: row.get(1)?,
+                        lease_generation: row.get::<_, i64>(2)?.max(0) as u64,
+                        lease_expires_at_ms: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+                        last_error_code: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// P1-1B-R test-only: single scalar aggregate.
+    #[cfg(test)]
+    pub(crate) fn scalar_for_test(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<i64> {
+        self.ensure_readable()?;
+        let value = self
+            .connection
+            .query_row(sql, params, |row| row.get::<_, i64>(0))?;
+        Ok(value)
     }
 
     /// Run SQLite `quick_check`; every result row must be `ok`.
@@ -1932,6 +2579,15 @@ impl<'a> WriteTransaction<'a> {
                 Mutation::UpsertTaskState { task } => {
                     self.upsert_task_state(task)?;
                 }
+                Mutation::UpsertAgentRun { agent_run } => {
+                    self.upsert_agent_run(agent_run)?;
+                }
+                Mutation::InsertRecoveryDecision { decision } => {
+                    self.insert_recovery_decision(decision)?;
+                }
+                 Mutation::InsertAgentResult { result } => {
+                     self.insert_agent_result(result)?;
+                 }
             }
         }
         Ok(outcome)
@@ -1973,6 +2629,286 @@ impl<'a> WriteTransaction<'a> {
                 task.provenance_json,
                 to_i64(task.created_at_ms)?,
                 to_i64(task.updated_at_ms)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// P1-2A: materialize one `agent_runs` row inside the enclosing write
+    /// transaction.
+    ///
+    /// Only the shape a row can express is validated here; the lifecycle rules
+    /// (which status may follow which) live in `aether_agent` and in the command
+    /// layer, and the Task relationship is enforced by the foreign key. This
+    /// function is the storage primitive, not a policy gate.
+    fn upsert_agent_run(&mut self, agent_run: &AgentRunStateDraft) -> Result<()> {
+        if agent_run.agent_run_id.trim().is_empty()
+            || agent_run.task_id.trim().is_empty()
+            || agent_run.status.trim().is_empty()
+            || agent_run.provenance_json.trim().is_empty()
+        {
+            return Err(PersistenceError::InvalidArgument(
+                "agent run fields must not be empty".to_owned(),
+            ));
+        }
+        if agent_run.updated_at_ms < agent_run.created_at_ms {
+            return Err(PersistenceError::InvalidArgument(
+                "agent run updated_at_ms must not precede created_at_ms".to_owned(),
+            ));
+        }
+        let terminal = matches!(
+            agent_run.status.as_str(),
+            "completed" | "failed" | "cancelled"
+        );
+        if terminal != agent_run.finished_at_ms.is_some() {
+            return Err(PersistenceError::InvalidArgument(
+                "agent run finished_at_ms must be present exactly for terminal statuses"
+                    .to_owned(),
+            ));
+        }
+        let failed = agent_run.status == "failed";
+        if failed != agent_run.failure_code.is_some() {
+            return Err(PersistenceError::InvalidArgument(
+                "agent run failure_code must be present exactly for failed status".to_owned(),
+            ));
+        }
+
+        // P1-2E-B: validate the attempt directive before touching the row.
+        let (attempt_id, attempt_reserved_at_ms) = match &agent_run.attempt {
+            AttemptDirective::Preserve => (None, None),
+            AttemptDirective::Set {
+                attempt_id,
+                reserved_at_ms,
+            } => {
+                if attempt_id.trim().is_empty() {
+                    return Err(PersistenceError::InvalidArgument(
+                        "attempt_id must not be empty when set".to_owned(),
+                    ));
+                }
+                (
+                    Some(attempt_id.clone()),
+                    Some(to_i64(*reserved_at_ms)?),
+                )
+            }
+            AttemptDirective::Clear | AttemptDirective::ClearIf(_) => (None, None),
+        };
+
+        // `Preserve` must OMIT the two attempt columns from the update list: the
+        // statement below reuses one SQL body for every directive, so the columns
+        // are only listed when the directive actually writes them.
+        let updates_attempt = matches!(
+            agent_run.attempt,
+            AttemptDirective::Set { .. } | AttemptDirective::Clear | AttemptDirective::ClearIf(_)
+        );
+        let attempt_update = if updates_attempt {
+            ", attempt_id = excluded.attempt_id,
+                attempt_reserved_at_ms = excluded.attempt_reserved_at_ms"
+        } else {
+            ""
+        };
+        // `ClearIf` only applies when the stored id still matches, so a late
+        // writer cannot clear an attempt it does not own.
+        let clear_guard = match &agent_run.attempt {
+            AttemptDirective::ClearIf(expected) => Some(expected.clone()),
+            _ => None,
+        };
+
+        let sql = format!(
+            "INSERT INTO agent_runs
+                (agent_run_id, task_id, status, revision, cancel_requested,
+                 started_at_ms, finished_at_ms, failure_code, metadata_json,
+                 provenance_json, created_at_ms, updated_at_ms,
+                 attempt_id, attempt_reserved_at_ms, result_json, recovery_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(agent_run_id) DO UPDATE SET
+                status = excluded.status,
+                revision = excluded.revision,
+                cancel_requested = excluded.cancel_requested,
+                started_at_ms = excluded.started_at_ms,
+                finished_at_ms = excluded.finished_at_ms,
+                failure_code = excluded.failure_code,
+                metadata_json = excluded.metadata_json,
+                provenance_json = excluded.provenance_json,
+                updated_at_ms = excluded.updated_at_ms,
+                result_json = excluded.result_json,
+                recovery_state = excluded.recovery_state{attempt_update}
+             WHERE {guard}",
+            guard = match clear_guard {
+                Some(_) => "?17 IS NOT NULL AND agent_runs.attempt_id = ?17",
+                None => "1",
+            }
+        );
+
+        // `ClearIf` binds one extra parameter (?17) for its WHERE guard; passing
+        // it unconditionally would make every other directive fail SQLite's
+        // parameter count check.
+        // P1-2E-B2-2: `ClearIf` is an UPDATE-only directive. The statement below
+        // is an upsert, so on a missing row it would take the INSERT branch and
+        // fabricate a run the caller never asked to create. A guarded clear is
+        // meaningless without a row, so it is refused before touching the table.
+        if matches!(agent_run.attempt, AttemptDirective::ClearIf(_)) {
+            let exists = self
+                .transaction
+                .query_row(
+                    "SELECT 1 FROM agent_runs WHERE agent_run_id = ?1",
+                    params![agent_run.agent_run_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !exists {
+                return Err(PersistenceError::InvalidArgument(
+                    "ClearIf requires an existing AgentRun".to_owned(),
+                ));
+            }
+        }
+
+        let changed = match &clear_guard {
+            Some(guard) => self.transaction.execute(
+                &sql,
+                params![
+                    agent_run.agent_run_id,
+                    agent_run.task_id,
+                    agent_run.status,
+                    to_i64(agent_run.revision)?,
+                    i64::from(agent_run.cancel_requested),
+                    agent_run.started_at_ms.map(to_i64).transpose()?,
+                    agent_run.finished_at_ms.map(to_i64).transpose()?,
+                    agent_run.failure_code,
+                    agent_run.metadata_json,
+                    agent_run.provenance_json,
+                    to_i64(agent_run.created_at_ms)?,
+                    to_i64(agent_run.updated_at_ms)?,
+                    attempt_id,
+                    attempt_reserved_at_ms,
+                    agent_run.result_json,
+                    agent_run.recovery_state,
+                    guard,
+                ],
+            )?,
+            None => self.transaction.execute(
+                &sql,
+                params![
+                    agent_run.agent_run_id,
+                    agent_run.task_id,
+                    agent_run.status,
+                    to_i64(agent_run.revision)?,
+                    i64::from(agent_run.cancel_requested),
+                    agent_run.started_at_ms.map(to_i64).transpose()?,
+                    agent_run.finished_at_ms.map(to_i64).transpose()?,
+                    agent_run.failure_code,
+                    agent_run.metadata_json,
+                    agent_run.provenance_json,
+                    to_i64(agent_run.created_at_ms)?,
+                    to_i64(agent_run.updated_at_ms)?,
+                    attempt_id,
+                    attempt_reserved_at_ms,
+                    agent_run.result_json,
+                    agent_run.recovery_state,
+                ],
+            )?,
+        };
+
+        // A guarded update that matched nothing must not pass silently as a
+        // successful write: the caller asked to clear a specific attempt and it
+        // was already replaced. The surrounding transaction rolls back.
+        if matches!(agent_run.attempt, AttemptDirective::ClearIf(_)) && changed == 0 {
+            return Err(PersistenceError::InvalidArgument(
+                "attempt identity changed before ClearIf could apply".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// P1-2E-B: append one recovery decision row inside the enclosing write
+    /// transaction.
+    fn insert_recovery_decision(&mut self, decision: &RecoveryDecisionDraft) -> Result<()> {
+        if decision.recovery_id.trim().is_empty()
+            || decision.agent_run_id.trim().is_empty()
+            || decision.from_status.trim().is_empty()
+            || decision.to_status.trim().is_empty()
+            || decision.actor.trim().is_empty()
+            || decision.decision.trim().is_empty()
+            || decision.reason.trim().is_empty()
+            || decision.operator.trim().is_empty()
+        {
+            return Err(PersistenceError::InvalidArgument(
+                "recovery decision fields must not be empty".to_owned(),
+            ));
+        }
+        if decision.from_revision == 0 {
+            return Err(PersistenceError::InvalidArgument(
+                "recovery from_revision must be >= 1".to_owned(),
+            ));
+        }
+        self.transaction.execute(
+            "INSERT INTO agent_run_recovery
+                (recovery_id, agent_run_id, attempt_id, from_status, to_status,
+                 actor, decision, reason, evidence_json, operator,
+                 from_revision, decided_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                decision.recovery_id,
+                decision.agent_run_id,
+                decision.attempt_id,
+                decision.from_status,
+                decision.to_status,
+                decision.actor,
+                decision.decision,
+                decision.reason,
+                decision.evidence_json,
+                decision.operator,
+                to_i64(decision.from_revision)?,
+                to_i64(decision.decided_at_ms)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// P1-3A-3-B1: insert one AgentResult delivery row.
+    ///
+    /// Deliberately a plain INSERT, never an upsert: the unique index on
+    /// `(agent_run_id, attempt_id)` is what makes a retry idempotent. Rewriting
+    /// an existing result would let a second attempt silently replace the text a
+    /// reader already saw, so a duplicate is an error the caller must handle, not
+    /// something to paper over.
+    fn insert_agent_result(&mut self, result: &AgentResultDraft) -> Result<()> {
+        if result.result_id.trim().is_empty()
+            || result.agent_run_id.trim().is_empty()
+            || result.task_id.trim().is_empty()
+            || result.attempt_id.trim().is_empty()
+        {
+            return Err(PersistenceError::InvalidArgument(
+                "agent result identity fields must not be empty".to_owned(),
+            ));
+        }
+        if result.content_digest.trim().is_empty() {
+            return Err(PersistenceError::InvalidArgument(
+                "agent result content_digest must not be empty".to_owned(),
+            ));
+        }
+        self.transaction.execute(
+            "INSERT INTO agent_results
+                (result_id, agent_run_id, task_id, attempt_id,
+                 result_status, content_kind, content, content_digest,
+                 verification, executor_kind, model_id, provenance_json,
+                 created_at_ms, schema_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                result.result_id,
+                result.agent_run_id,
+                result.task_id,
+                result.attempt_id,
+                result.result_status,
+                result.content_kind,
+                result.content,
+                result.content_digest,
+                result.verification,
+                result.executor_kind,
+                result.model_id,
+                result.provenance_json,
+                to_i64(result.created_at_ms)?,
+                i64::from(result.schema_version),
             ],
         )?;
         Ok(())
@@ -3456,6 +4392,63 @@ fn bind_core_epoch_system(connection: &Connection, system_id: &str) -> Result<()
         return Err(PersistenceError::CoreEpochSystemMismatch);
     }
     Ok(())
+}
+
+/// Tables that only hold rows because a *business* operation ran.
+///
+/// P0-4C-B2-A6-P1-R2: when `system_meta` has no identity row we must prove the
+/// database was never used before binding a caller-supplied identity. Every
+/// table below is written exclusively as a consequence of business activity, so
+/// a non-zero row count means data exists that this identity cannot be proven to
+/// own.
+///
+/// Deliberately excluded, with reasons:
+/// - `system_meta`      the table being decided (empty by premise).
+/// - `core_epoch`       holds only a provisioning row (`epoch = 0`) plus an
+///                      optional `system_id`; inspected separately below.
+/// - `schema_migrations` migration metadata, not business data.
+/// - `global_sequence`  seeded to exactly one row by migration 0001.
+const BUSINESS_TABLES: &[&str] = &[
+    "event_journal",
+    "event_outbox",
+    "task_state",
+    "aggregate_revisions",
+    "aggregate_sequences",
+    "command_idempotency",
+];
+
+/// Fail closed unless an unbound database is provably safe to initialize.
+///
+/// Returns `Ok(())` only when every business table is empty and `core_epoch`
+/// carries no system binding. Otherwise returns
+/// [`PersistenceError::IdentityUnbound`] naming the offending table.
+fn assert_unbound_identity_is_safe_to_bind(connection: &Connection) -> Result<()> {
+    for table in BUSINESS_TABLES {
+        // `table` comes from the const list above, never from user input.
+        let count: i64 =
+            connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))?;
+        if count != 0 {
+            return Err(PersistenceError::IdentityUnbound(format!(
+                "{table} already holds {count} row(s) but system_meta has no identity"
+            )));
+        }
+    }
+    // `core_epoch` may already be bound to an identity even when system_meta is
+    // empty (the two are written in different statements). A non-null binding is
+    // an existing claim we must not overwrite.
+    let bound: Option<Option<String>> = connection
+        .query_row(
+            "SELECT system_id FROM core_epoch WHERE id = ?1",
+            params![SINGLETON_ID],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match bound {
+        Some(Some(existing)) => Err(PersistenceError::IdentityUnbound(format!(
+            "core_epoch is bound to {existing:?} but system_meta has no identity"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 fn now_unix_ms() -> u64 {

@@ -31,7 +31,20 @@ pub const TASK_CREATED_EVENT: &str = "task.created";
 pub const TASK_TRANSITIONED_EVENT: &str = "task.transitioned";
 /// Event payload schema version.
 pub const TASK_EVENT_SCHEMA_VERSION: u32 = 1;
-/// Outbox destination for Task domain (audit) events. No delivery exists.
+/// Outbox destination once used for Task domain (audit) events.
+///
+/// **Historical — no longer produced.** Task domain events (`task.created`,
+/// `task.transitioned`) are non-dispatchable: the fact they record is already
+/// durably persisted by `event_journal` and can be read back through the Task
+/// event query API. Per the Event Journal/Outbox design ("one outbox row per
+/// dispatchable committed event … a non-dispatchable event has no outbox row"),
+/// those events must not create a delivery intent.
+///
+/// P0-4C-B1 removed the two `with_outbox(TASK_OUTBOX_DESTINATION)` calls from
+/// this module. The constant is retained because tests still refer to the
+/// destination name when describing *legacy* rows; nothing in the production
+/// write path emits it any more.
+#[allow(dead_code)] // Kept for tests that name legacy destinations; unused in production.
 pub const TASK_OUTBOX_DESTINATION: &str = "task.journal";
 /// Outbox destination for durable Task execution intent. Only a future
 /// ExecutionDispatcher may claim this destination; never the journal one.
@@ -500,8 +513,7 @@ impl TaskCommandProcessor {
                     .to_string(),
                     provenance_json,
                     now_ms,
-                )
-                .with_outbox(TASK_OUTBOX_DESTINATION),
+                ),
             );
 
         let response_json = build_response_json(
@@ -606,8 +618,7 @@ impl TaskCommandProcessor {
                     .to_string(),
                     provenance_json.clone(),
                     now_ms,
-                )
-                .with_outbox(TASK_OUTBOX_DESTINATION),
+                ),
             );
         // A Task becomes executable exactly at Queued -> Running. The intent is
         // appended to the same plan, so it commits atomically with the state

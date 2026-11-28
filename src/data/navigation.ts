@@ -7,6 +7,7 @@ import {
   ListChecks,
   Settings,
   Sparkles,
+  Wand2,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { PageId, LocalizedText } from '@/types';
@@ -31,6 +32,12 @@ export const NAVIGATION: NavigationItem[] = [
     label: localized('指挥中心', 'Command'),
     description: localized('向 Aether 提出任何需求', 'Ask Aether for anything'),
     icon: Sparkles,
+  },
+  {
+    id: 'assistant',
+    label: localized('助手', 'Assistant'),
+    description: localized('先看计划，确认后再执行', 'Plan first, confirm before anything runs'),
+    icon: Wand2,
   },
   {
     id: 'agents',

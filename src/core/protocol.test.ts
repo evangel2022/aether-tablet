@@ -23,6 +23,7 @@ import {
   parseTaskSnapshot,
 } from '@/core/protocol';
 import { validateProtocolPayload } from '@/core/schema-validator';
+import generatedSchema from '@/core/generated/protocol.schema.json';
 
 const provenance = { kind: 'simulated', provider_id: 'aether.sim' } as const;
 const modelProvenance = {
@@ -39,6 +40,7 @@ const validTask = {
   title: 'Plan',
   status: 'queued' as const,
   provenance,
+  revision: 1,
   created_at_ms: 1_700_000_000_000,
   updated_at_ms: 1_700_000_000_000,
 };
@@ -698,5 +700,162 @@ describe('runtime validation: HelloRequest', () => {
   it('rejects non-object input', () => {
     expect(() => parseHelloRequest('hello')).toThrow(ProtocolValidationError);
     expect(() => parseHelloRequest(null)).toThrow(ProtocolValidationError);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/*  P0-2: single authoritative Task contract (TypeScript side)                */
+/* -------------------------------------------------------------------------- */
+
+describe('Task contract: the single authoritative wire shape', () => {
+  const task = {
+    task_id: 'task-1',
+    run_id: 'run-1',
+    agent_id: 'agent-1',
+    title: 'Synthesize the ambient computing landscape',
+    status: 'running' as const,
+    provenance: { kind: 'simulated', provider_id: 'aether.sim' } as const,
+    revision: 1,
+    created_at_ms: 1000,
+    updated_at_ms: 2000,
+  };
+
+  it('parses a valid wire task field by field', () => {
+    const parsed = parseTaskSnapshot(task);
+    expect(parsed).toEqual(task);
+  });
+
+  it('exposes exactly the contract fields', () => {
+    const parsed = parseTaskSnapshot(task);
+    expect(Object.keys(parsed).sort()).toEqual(
+      [
+        'agent_id',
+        'created_at_ms',
+        'provenance',
+        'revision',
+        'run_id',
+        'status',
+        'task_id',
+        'title',
+        'updated_at_ms',
+      ].sort(),
+    );
+    // `status_wire` is a Core-internal diagnostic and is never on the wire.
+    expect(parsed).not.toHaveProperty('status_wire');
+  });
+
+  it('requires every field', () => {
+    for (const field of [
+      'task_id',
+      'run_id',
+      'agent_id',
+      'title',
+      'status',
+      'provenance',
+      'revision',
+      'created_at_ms',
+      'updated_at_ms',
+    ]) {
+      const copy: Record<string, unknown> = { ...task };
+      delete copy[field];
+      expect(
+        () => parseTaskSnapshot(copy),
+        `missing ${field} must be rejected`,
+      ).toThrow(ProtocolValidationError);
+    }
+  });
+
+  it('rejects null for required fields', () => {
+    for (const field of ['status', 'provenance', 'revision', 'created_at_ms', 'updated_at_ms']) {
+      expect(
+        () => parseTaskSnapshot({ ...task, [field]: null }),
+        `null ${field} must be rejected`,
+      ).toThrow(ProtocolValidationError);
+    }
+  });
+
+  it('accepts exactly the six status values and rejects others', () => {
+    for (const status of ['queued', 'running', 'review', 'completed', 'cancelled', 'failed']) {
+      expect(parseTaskSnapshot({ ...task, status }).status).toBe(status);
+    }
+    for (const status of ['in_progress', 'RUNNING', 'Running', 'archived']) {
+      expect(() => parseTaskSnapshot({ ...task, status })).toThrow(ProtocolValidationError);
+    }
+  });
+
+  it('keeps revision a bounded uint32 integer', () => {
+    expect(parseTaskSnapshot({ ...task, revision: 0 }).revision).toBe(0);
+    expect(parseTaskSnapshot({ ...task, revision: 4294967295 }).revision).toBe(4294967295);
+    for (const revision of [4294967296, -1, 1.5, '1']) {
+      expect(
+        () => parseTaskSnapshot({ ...task, revision }),
+        `revision ${String(revision)} must be rejected`,
+      ).toThrow(ProtocolValidationError);
+    }
+  });
+
+  it('treats provenance as a required product invariant', () => {
+    expect(parseTaskSnapshot(task).provenance.kind).toBe('simulated');
+    expect(
+      parseTaskSnapshot({
+        ...task,
+        provenance: { kind: 'model', provider_id: 'aether.sim', model_id: 'm-1' },
+      }).provenance.kind,
+    ).toBe('model');
+    expect(() =>
+      parseTaskSnapshot({
+        ...task,
+        provenance: { kind: 'simulated', provider_id: 'aether.sim', model_id: 'm-1' },
+      }),
+    ).toThrow(ProtocolValidationError);
+    expect(() =>
+      parseTaskSnapshot({ ...task, provenance: { kind: 'model', provider_id: 'aether.sim' } }),
+    ).toThrow(ProtocolValidationError);
+  });
+
+  it('validates every shared task fixture identically to Rust', () => {
+    const cases = (fixtures as unknown as {
+      task_snapshots?: Array<{ id: string; schema: string; valid: boolean; value: unknown }>;
+    }).task_snapshots;
+    expect(cases, 'the shared fixture must cover the Task contract').toBeDefined();
+    expect(cases!.length).toBeGreaterThan(0);
+
+    for (const testCase of cases!) {
+      expect(testCase.schema).toBe('TaskSnapshot');
+      if (testCase.valid) {
+        expect(
+          () => parseTaskSnapshot(testCase.value),
+          `shared task fixture ${testCase.id} must be accepted by TypeScript`,
+        ).not.toThrow();
+      } else {
+        expect(
+          () => parseTaskSnapshot(testCase.value),
+          `shared task fixture ${testCase.id} must be rejected by TypeScript`,
+        ).toThrow(ProtocolValidationError);
+      }
+    }
+  });
+
+  it('keeps the generated schema aligned with the TypeScript contract', () => {
+    const generated = generatedSchema as unknown as {
+      definitions: Record<string, { required?: string[]; properties?: Record<string, unknown> }>;
+    };
+    const taskSchema = generated.definitions.TaskSnapshot;
+    expect(taskSchema).toBeDefined();
+    expect([...taskSchema.required!].sort()).toEqual(
+      [
+        'agent_id',
+        'created_at_ms',
+        'provenance',
+        'revision',
+        'run_id',
+        'status',
+        'task_id',
+        'title',
+        'updated_at_ms',
+      ].sort(),
+    );
+    expect(taskSchema.properties).toHaveProperty('revision');
+    expect(taskSchema.properties).not.toHaveProperty('status_wire');
   });
 });

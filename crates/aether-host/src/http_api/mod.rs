@@ -54,7 +54,11 @@ impl std::error::Error for HttpStartError {}
 /// Shared, immutable configuration for every request.
 pub struct HttpContext {
     pub api: CoreTaskApi,
-    pub token: SessionToken,
+    /// P1-2E-B2-8.1-R1: the bearer credential, replaceable while running.
+    ///
+    /// Rotation happens on a successful bootstrap; authentication always reads
+    /// the CURRENT value, so a replaced token stops verifying immediately.
+    pub token: security::RotatingToken,
     /// The exact `Host` value clients must send, e.g. `127.0.0.1:48712`.
     pub bound_authority: String,
     pub limits: RequestLimits,
@@ -67,10 +71,19 @@ pub struct HttpContext {
     pub requests: AtomicU64,
     /// Sliding-window limiter for the credential bootstrap endpoint.
     pub bootstrap: Mutex<RateLimiter>,
+    /// P1-2E-B2-8.1: idle window for the bearer session.
+    ///
+    /// Holds only timestamps, never the token: expiring a session must not
+    /// require copying the secret anywhere new.
+    pub session: security::IdleSession,
 }
 
 impl HttpContext {
-    fn new(api: CoreTaskApi, token: SessionToken, bound_authority: String) -> Self {
+    fn new(
+        api: CoreTaskApi,
+        token: security::RotatingToken,
+        bound_authority: String,
+    ) -> Self {
         let limits = RequestLimits::default();
         Self {
             api,
@@ -85,6 +98,7 @@ impl HttpContext {
             admission_closed: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
+            session: security::IdleSession::new(security::DEFAULT_IDLE_TIMEOUT),
         }
     }
 
@@ -149,7 +163,7 @@ impl HttpServerBuilder {
     /// Binding is IPv4 loopback by construction; no other address is reachable
     /// from this code path.
     pub fn start(self) -> Result<HttpServer, HttpStartError> {
-        let Some(token) = SessionToken::generate() else {
+        let Some(token) = security::RotatingToken::generate() else {
             return Err(HttpStartError::NoEntropy);
         };
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
@@ -226,10 +240,16 @@ impl HttpServer {
         &self.context
     }
 
-    /// The session token. Never logged by the host.
+    /// The session token currently in force.
+    ///
+    /// Returns a copy: the live value must not be handed out by reference, or a
+    /// rotation could leave a caller holding a stale secret it still believes is
+    /// current. Never logged by the host.
+    ///
+    /// Returns `None` only when the lock is poisoned, which fails closed.
     #[must_use]
-    pub fn token(&self) -> &SessionToken {
-        &self.context.token
+    pub fn token(&self) -> Option<SessionToken> {
+        self.context.token.current()
     }
 
     /// Stop admitting new business requests. In-flight requests finish.
@@ -279,13 +299,22 @@ fn handle_request(mut request: Request, context: &HttpContext) {
     let path = url.split('?').next().unwrap_or("").to_owned();
     let is_health_path = method == Method::Get && path == "/api/v1/health";
 
-    // 4. Origin (exact allowlist).
-    if !security::origin_allowed(header(&request, "Origin")) {
+    // 4. Origin.
+    //
+    // A present Origin must match the allowlist exactly. An absent Origin is
+    // admitted only for GET/HEAD requests that independently prove
+    // `Sec-Fetch-Site: same-origin`, because a browser omits Origin on
+    // same-origin reads. This gate never authenticates: the bearer check below
+    // still runs on every business endpoint.
+    let fetch_site = header(&request, "Sec-Fetch-Site");
+    let fetch_mode = header(&request, "Sec-Fetch-Mode");
+    if matches!(
+        security::origin_gate(header(&request, "Origin"), method.as_str(), fetch_site),
+        security::OriginCheck::Rejected
+    ) {
         return respond_error(request, routes::ErrorKind::ForbiddenOrigin);
     }
     // 5. Fetch Metadata.
-    let fetch_site = header(&request, "Sec-Fetch-Site");
-    let fetch_mode = header(&request, "Sec-Fetch-Mode");
     if matches!(
         security::fetch_metadata(fetch_site, fetch_mode),
         security::FetchMetadata::Rejected
@@ -329,10 +358,38 @@ fn handle_request(mut request: Request, context: &HttpContext) {
         if !authenticated {
             return respond_error(request, routes::ErrorKind::Unauthorized);
         }
+        // P1-2E-B2-8.1: a valid token in an idle-expired session is refused.
+        // The check runs AFTER the token comparison so an unauthenticated caller
+        // can never probe how long the session has been idle, and only a request
+        // that actually authenticated refreshes the window.
+        if context.session.touch(Instant::now()) == security::SessionState::Expired {
+            return respond_error(request, routes::ErrorKind::Unauthorized);
+        }
     }
 
     // 10. Delegate to the router, which only calls CoreTaskApi.
-    match routes::dispatch(context, &method, &path, &url, &body) {
+    //
+    // P1-2E-B2-8.1: the optional operator display name is a LOCAL
+    // SELF-DESCRIPTION, cleaned here and forwarded only as an audit label. It is
+    // never used as a credential, never compared against anything, and its
+    // absence changes nothing about admission: the bearer check above already
+    // ran and is the only thing that authorises the request.
+    let operator = security::LocalOperator::from_display_name(
+        header(&request, "X-Operator-Name").as_deref(),
+    );
+    let operator_label = if operator.is_anonymous() {
+        None
+    } else {
+        Some(operator.audit_operator())
+    };
+    match routes::dispatch(
+        context,
+        &method,
+        &path,
+        &url,
+        &body,
+        operator_label.as_deref(),
+    ) {
         Ok(outcome) => write_outcome(request, outcome),
         Err(kind) => respond_error(request, kind),
     }

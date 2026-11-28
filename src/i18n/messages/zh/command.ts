@@ -23,7 +23,7 @@ const command = {
     '这些指令会走同一套本地规划流程，不会真的执行任何智能体任务。',
   'command.inspiration.stepOne': '描述目标',
   'command.inspiration.stepTwo': '观察计划生成',
-  'command.inspiration.stepThree': '由你亲自审核',
+  'command.inspiration.stepThree': '由你亲自确认',
 
   'command.suggestion.launch.title': '规划发布周',
   'command.suggestion.launch.prompt': '为 Aether OS 原型规划一个从容的三天发布节点。',
@@ -48,7 +48,7 @@ const command = {
   'command.plan.progressAria': '模拟计划进度',
   'command.plan.stages': '{completed}/{total} 个阶段',
   'command.plan.status.running': '本地模拟中',
-  'command.plan.status.ready': '可审核',
+  'command.plan.status.ready': '已提交',
   'command.plan.status.cancelled': '已停止',
   'command.plan.step.done': '已完成',
   'command.plan.step.now': '进行中',
@@ -69,8 +69,8 @@ const command = {
   'command.step.route.detail':
     '已选择{agent}。这是本地路由模拟，不是模型调用。',
   'command.step.draft.label': '起草计划',
-  'command.step.draft.detail': '已准备一份包含五个可见步骤的可审核大纲。',
-  'command.step.ready.label': '可审核',
+  'command.step.draft.detail': '已准备一份包含五个可见步骤的计划大纲。',
+  'command.step.ready.label': '已提交',
   'command.step.ready.detail': '演示计划已完成，模拟任务将加入任务列表。',
 
   'command.context.aria': '指令上下文',
@@ -84,7 +84,7 @@ const command = {
   'command.context.guardrailNoNetwork': '不发起网络请求',
   'command.context.guardrailNoModel': '不连接模型或智能体后端',
   'command.context.guardrailVisible': '每个阶段都保持可见',
-  'command.context.guardrailReview': '任何行动前都需人工审核',
+  'command.context.guardrailReview': '任何行动前都需你亲自确认',
   'command.context.localDemoOnly': '仅本地演示 · 无系统访问权限',
   'command.context.recentRequests': '最近的演示请求',
 
@@ -93,13 +93,13 @@ const command = {
   'command.context.run.cancelled': '已停止',
 
   'command.task.description':
-    '这是由指挥中心演示请求“{prompt}”生成的可审核计划。全部内容均在本地模拟，没有调用模型或智能体后端。',
-  'command.task.due': '待审核',
+    '这是由指挥中心请求“{prompt}”生成的执行计划。',
+  'command.task.due': '已提交',
   'command.task.tagCommandDemo': '指令演示',
   'command.task.tagSimulated': '模拟',
   'command.task.output':
     '确定性的演示输出。该计划由界面模拟层从本地模板拼装，不是由语言模型生成的。',
-  'command.notification.title': '演示计划已可审核',
+  'command.notification.title': '计划已提交',
   'command.notification.body': '{agent}模拟了一份计划：“{title}”。',
 } satisfies Record<keyof CommandMessages, string>;
 

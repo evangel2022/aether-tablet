@@ -1,5 +1,6 @@
 import { AgentsPage } from '@/pages/AgentsPage';
 import { AppsPage } from '@/pages/AppsPage';
+import { AssistantPage } from '@/pages/AssistantPage';
 import { CommandCenterPage } from '@/pages/CommandCenterPage';
 import { FilesPage } from '@/pages/FilesPage';
 import { MemoryPage } from '@/pages/MemoryPage';
@@ -13,6 +14,8 @@ export function WindowContent({ appId }: { appId: AppId }) {
   switch (appId) {
     case 'command':
       return <CommandCenterPage embedded />;
+    case 'assistant':
+      return <AssistantPage embedded />;
     case 'agents':
       return <AgentsPage embedded />;
     case 'tasks':

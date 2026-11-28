@@ -51,7 +51,9 @@ export function TaskRow({ task, onOpen, onStart, onCancel }: TaskRowProps) {
         </p>
 
         <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
-          <span className="text-[11px] font-medium text-ink-2">{tr(agent.name)}</span>
+          <span className="text-[11px] font-medium text-ink-2">
+            {agent ? tr(agent.name) : t('agents.unknown.name', { id: task.agentId })}
+          </span>
           <span className="text-muted/40" aria-hidden>
             ·
           </span>

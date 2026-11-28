@@ -195,6 +195,13 @@ fn run_command(
                 "startup_failed stage=recovery_admission error={}",
                 describe(&error)
             );
+            // P0-4C-B2-C0-A1: an additional, structured line describing which
+            // outbox rows block admission. Purely diagnostic — the exit code and
+            // the human-readable line above are unchanged, and nothing here can
+            // influence the refusal.
+            if let Some(diagnostics) = recovery_diagnostics_json(&error) {
+                eprintln!("recovery_diagnostics={diagnostics}");
+            }
             return ExitCode::from(EXIT_STARTUP_FAILED);
         }
     };
@@ -334,6 +341,12 @@ fn serve_command(
                 "startup_failed stage=recovery_admission error={}",
                 describe(&error)
             );
+            // P0-4C-B2-C0-A3: `serve` must report the same structured diagnostics
+            // as `run`. Purely diagnostic — the exit code and the human-readable
+            // line above are unchanged, and nothing here can influence the refusal.
+            if let Some(diagnostics) = recovery_diagnostics_json(&error) {
+                eprintln!("recovery_diagnostics={diagnostics}");
+            }
             return ExitCode::from(EXIT_STARTUP_FAILED);
         }
     };
@@ -347,6 +360,23 @@ fn serve_command(
     }
 
     let port = http_host::configured_port();
+    // P1-2E-B2-5: with the injection feature on, the runtime is built by the Core
+    // with a blocking agent executor installed before the worker starts. The HTTP
+    // host is then started around *that* runtime, so there is exactly one Core,
+    // one worker and one HTTP adapter — the same shapes production has, differing
+    // only in which agent strategy the worker holds.
+    #[cfg(feature = "agent-executor-injection")]
+    let host = match http_host::start_http_host(
+        aether_core::persistent_core::start_application_runtime_with_blocking_agent_executor(core),
+        port,
+    ) {
+        Ok(host) => host,
+        Err(error) => {
+            eprintln!("startup_failed stage=http_listener error={error}");
+            return ExitCode::from(EXIT_STARTUP_FAILED);
+        }
+    };
+    #[cfg(not(feature = "agent-executor-injection"))]
     let host = match http_host::start_http_host_from_core(core, port) {
         Ok(host) => host,
         Err(error) => {
@@ -409,6 +439,17 @@ fn serve_command(
 
 fn describe(error: &StartupError) -> String {
     error.to_string()
+}
+
+/// Extract the structured recovery diagnostics already attached to `error`.
+///
+/// Returns `None` for every other error kind and for a serialisation failure, so
+/// a diagnostic problem can never change how startup failure is reported.
+fn recovery_diagnostics_json(error: &StartupError) -> Option<String> {
+    match error {
+        StartupError::RecoveryUnresolvedWithDiagnostics { diagnostics, .. } => diagnostics.to_json(),
+        _ => None,
+    }
 }
 
 fn self_check_command() -> ExitCode {

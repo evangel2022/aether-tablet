@@ -1,289 +1,655 @@
 {
-  "policy_version": 1,
-  "platform_root": "aether-platform-windows",
-  "protected_roots": [
-    "aether-core",
-    "aether-domain",
-    "aether-protocol",
-    "aether-platform-api"
-  ],
-  "approved_packages": [
-    {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#tiny_http@0.12.0",
-      "name": "tiny_http",
-      "version": "0.12.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0",
-      "features": [],
-      "approval": "approved"
+    "policy_version":  1,
+    "platform_root":  "aether-platform-windows",
+    "protected_roots":  [
+        "aether-core",
+        "aether-domain",
+        "aether-protocol",
+        "aether-platform-api"
+    ],
+    "approved_packages":  [
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#tiny_http@0.12.0",
+            "name":  "tiny_http",
+            "version":  "0.12.0",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [
+                "default"
+            ],
+            "approval":  "approved",
+            "scope":  "composition"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#ascii@1.1.0",
+            "name":  "ascii",
+            "version":  "1.1.0",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "Apache-2.0 OR MIT",
+            "features":  [
+                "alloc",
+                "default",
+                "std"
+            ],
+            "approval":  "approved",
+            "scope":  "composition"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#chunked_transfer@1.5.0",
+            "name":  "chunked_transfer",
+            "version":  "1.5.0",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved",
+            "scope":  "composition"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#httpdate@1.0.3",
+            "name":  "httpdate",
+            "version":  "1.0.3",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved",
+            "scope":  "composition"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
+            "name":  "log",
+            "version":  "0.4.35",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved",
+            "scope":  "composition"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#getrandom@0.2.17",
+            "name":  "getrandom",
+            "version":  "0.2.17",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved",
+            "scope":  "composition"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#wasi@0.11.1+wasi-snapshot-preview1",
+            "name":  "wasi",
+            "version":  "0.11.1+wasi-snapshot-preview1",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+            "features":  [],
+            "approval":  "approved",
+            "scope":  "composition"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
+            "name":  "cfg-if",
+            "version":  "1.0.5",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved",
+            "scope":  "composition"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191",
+            "name":  "libc",
+            "version":  "0.2.191",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved",
+            "scope":  "composition"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows@0.62.2",
+            "name":  "windows",
+            "version":  "0.62.2",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [
+                "Win32",
+                "Win32_Foundation",
+                "Win32_Security",
+                "Win32_Security_Authorization",
+                "Win32_Storage",
+                "Win32_Storage_FileSystem",
+                "Win32_System",
+                "Win32_System_Threading",
+                "default",
+                "std"
+            ],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-collections@0.3.2",
+            "name":  "windows-collections",
+            "version":  "0.3.2",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [
+                "std"
+            ],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "name":  "windows-core",
+            "version":  "0.62.2",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [
+                "std"
+            ],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-future@0.3.2",
+            "name":  "windows-future",
+            "version":  "0.3.2",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [
+                "std"
+            ],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-numerics@0.3.1",
+            "name":  "windows-numerics",
+            "version":  "0.3.1",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [
+                "std"
+            ],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-result@0.4.1",
+            "name":  "windows-result",
+            "version":  "0.4.1",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [
+                "std"
+            ],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-strings@0.5.1",
+            "name":  "windows-strings",
+            "version":  "0.5.1",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [
+                "std"
+            ],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-threading@0.2.1",
+            "name":  "windows-threading",
+            "version":  "0.2.1",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-link@0.2.1",
+            "name":  "windows-link",
+            "version":  "0.2.1",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-implement@0.60.2",
+            "name":  "windows-implement",
+            "version":  "0.60.2",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved"
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#windows-interface@0.59.3",
+            "name":  "windows-interface",
+            "version":  "0.59.3",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "features":  [],
+            "approval":  "approved"
+        }
+    ],
+    "approved_edges":  [
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-collections@0.3.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "alias":  "windows_core",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-link@0.2.1",
+            "alias":  "windows_link",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-result@0.4.1",
+            "alias":  "windows_result",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-strings@0.5.1",
+            "alias":  "windows_strings",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-future@0.3.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "alias":  "windows_core",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-future@0.3.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-link@0.2.1",
+            "alias":  "windows_link",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-future@0.3.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-threading@0.2.1",
+            "alias":  "windows_threading",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-numerics@0.3.1",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "alias":  "windows_core",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-numerics@0.3.1",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-link@0.2.1",
+            "alias":  "windows_link",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-result@0.4.1",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-link@0.2.1",
+            "alias":  "windows_link",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-strings@0.5.1",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-link@0.2.1",
+            "alias":  "windows_link",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-threading@0.2.1",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-link@0.2.1",
+            "alias":  "windows_link",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows@0.62.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-collections@0.3.2",
+            "alias":  "windows_collections",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows@0.62.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "alias":  "windows_core",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows@0.62.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-future@0.3.2",
+            "alias":  "windows_future",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows@0.62.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-numerics@0.3.1",
+            "alias":  "windows_numerics",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        }
+    ],
+    "windows_gates":  [
+        "cfg(windows)",
+        "aarch64-pc-windows-gnullvm",
+        "i686-pc-windows-gnullvm",
+        "x86_64-pc-windows-gnullvm",
+        "aarch64-pc-windows-msvc",
+        "i686-pc-windows-msvc",
+        "x86_64-pc-windows-msvc",
+        "windows",
+        "win32"
+    ],
+    "composition_roots":  [
+        "aether-host"
+    ],
+    "platform_structural_packages":  [
+        "workspace:aether-platform-api@0.1.0"
+    ],
+    "workspace_edges":  [
+        {
+            "from":  "aether-domain",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#schemars@0.8.22",
+            "alias":  "schemars",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-domain",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
+            "alias":  "serde",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-protocol",
+            "to":  "workspace:aether-domain@0.1.0",
+            "alias":  "aether_domain",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-protocol",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#schemars@0.8.22",
+            "alias":  "schemars",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-protocol",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
+            "alias":  "serde",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-core",
+            "to":  "workspace:aether-domain@0.1.0",
+            "alias":  "aether_domain",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-core",
+            "to":  "workspace:aether-agent@0.1.0",
+            "alias":  "aether_agent",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-core",
+            "to":  "workspace:aether-platform-api@0.1.0",
+            "alias":  "aether_platform_api",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-core",
+            "to":  "workspace:aether-protocol@0.1.0",
+            "alias":  "aether_protocol",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-core",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#rusqlite@0.43.0",
+            "alias":  "rusqlite",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-core",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
+            "alias":  "serde",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-core",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
+            "alias":  "serde_json",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-platform-windows",
+            "to":  "workspace:aether-platform-api@0.1.0",
+            "alias":  "aether_platform_api",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "workspace:aether-core@0.1.0",
+            "alias":  "aether_core",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "workspace:aether-agent@0.1.0",
+            "alias":  "aether_agent",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "workspace:aether-domain@0.1.0",
+            "alias":  "aether_domain",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "workspace:aether-platform-api@0.1.0",
+            "alias":  "aether_platform_api",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "workspace:aether-platform-windows@0.1.0",
+            "alias":  "aether_platform_windows",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "workspace:aether-protocol@0.1.0",
+            "alias":  "aether_protocol",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
+            "alias":  "serde",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
+            "alias":  "serde_json",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#tiny_http@0.12.0",
+            "alias":  "tiny_http",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#getrandom@0.2.17",
+            "alias":  "getrandom",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-domain",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
+            "alias":  "serde_json",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-protocol",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
+            "alias":  "serde_json",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#rusqlite@0.43.0",
+            "alias":  "rusqlite",
+            "kind":  "dev",
+            "target":  null
+        },
+        {
+            "from":  "aether-platform-windows",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows@0.62.2",
+            "alias":  "windows",
+            "kind":  "normal",
+            "target":  "cfg(windows)"
+        }
+    ],
+    "workspace_features":  {
+        "aether-domain":  [],
+        "aether-protocol":  [],
+        "aether-platform-api":  [],
+        "aether-platform-windows":  [],
+        "aether-core":  [],
+        "aether-agent":  [],
+        "aether-host":  []
     },
-    {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#ascii@1.1.0",
-      "name": "ascii",
-      "version": "1.1.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "Apache-2.0 OR MIT",
-      "features": [],
-      "approval": "approved"
-    },
-    {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#chunked_transfer@1.5.0",
-      "name": "chunked_transfer",
-      "version": "1.5.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0",
-      "features": [],
-      "approval": "approved"
-    },
-    {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#httpdate@1.0.3",
-      "name": "httpdate",
-      "version": "1.0.3",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0",
-      "features": [],
-      "approval": "approved"
-    },
-    {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
-      "name": "log",
-      "version": "0.4.35",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0",
-      "features": [],
-      "approval": "approved"
-    },
-    {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#getrandom@0.2.17",
-      "name": "getrandom",
-      "version": "0.2.17",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0",
-      "features": [],
-      "approval": "approved"
-    },
-    {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#wasi@0.11.1+wasi-snapshot-preview1",
-      "name": "wasi",
-      "version": "0.11.1+wasi-snapshot-preview1",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
-      "features": [],
-      "approval": "approved"
-    },
-    {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
-      "name": "cfg-if",
-      "version": "1.0.5",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0",
-      "features": [],
-      "approval": "approved"
-    },
-    {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191",
-      "name": "libc",
-      "version": "0.2.191",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0",
-      "features": [],
-      "approval": "approved"
-    }
-  ],
-  "approved_edges": [],
-  "windows_gates": [
-    "cfg(windows)",
-    "aarch64-pc-windows-gnullvm",
-    "i686-pc-windows-gnullvm",
-    "x86_64-pc-windows-gnullvm",
-    "aarch64-pc-windows-msvc",
-    "i686-pc-windows-msvc",
-    "x86_64-pc-windows-msvc",
-    "windows",
-    "win32"
-  ],
-  "composition_roots": [
-    "aether-host"
-  ],
-  "platform_structural_packages": [
-    "path+file:///E:/opensource1/aether-os/crates/aether-platform-api#0.1.0"
-  ],
-  "workspace_edges": [
-    {
-      "from": "aether-domain",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#schemars@0.8.22",
-      "alias": "schemars",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-domain",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
-      "alias": "serde",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-protocol",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-domain#0.1.0",
-      "alias": "aether_domain",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-protocol",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#schemars@0.8.22",
-      "alias": "schemars",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-protocol",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
-      "alias": "serde",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-core",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-domain#0.1.0",
-      "alias": "aether_domain",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-core",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-platform-api#0.1.0",
-      "alias": "aether_platform_api",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-core",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-protocol#0.1.0",
-      "alias": "aether_protocol",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-core",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#rusqlite@0.43.0",
-      "alias": "rusqlite",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-core",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
-      "alias": "serde",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-core",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
-      "alias": "serde_json",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-platform-windows",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-platform-api#0.1.0",
-      "alias": "aether_platform_api",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-core#0.1.0",
-      "alias": "aether_core",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-domain#0.1.0",
-      "alias": "aether_domain",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-platform-api#0.1.0",
-      "alias": "aether_platform_api",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-platform-windows#0.1.0",
-      "alias": "aether_platform_windows",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "path+file:///E:/opensource1/aether-os/crates/aether-protocol#0.1.0",
-      "alias": "aether_protocol",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
-      "alias": "serde",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
-      "alias": "serde_json",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#tiny_http@0.12.0",
-      "alias": "tiny_http",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#getrandom@0.2.17",
-      "alias": "getrandom",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-domain",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
-      "alias": "serde_json",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-protocol",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
-      "alias": "serde_json",
-      "kind": "normal",
-      "target": null
-    },
-    {
-      "from": "aether-host",
-      "to": "registry+https://github.com/rust-lang/crates.io-index#rusqlite@0.43.0",
-      "alias": "rusqlite",
-      "kind": "dev",
-      "target": null
-    }
-  ],
-  "workspace_features": {
-    "aether-domain": [],
-    "aether-protocol": [],
-    "aether-platform-api": [],
-    "aether-platform-windows": [],
-    "aether-core": [],
-    "aether-host": []
-  }
+    "generic_build_dependencies":  [
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+            "name":  "proc-macro2",
+            "version":  "1.0.107",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "build_time_reason":  "proc-macro expansion runtime; reached only through proc-macro crates compiled for the host",
+            "parent_edge":  {
+                "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-implement@0.60.2",
+                "to":  "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+                "alias":  "proc_macro2",
+                "kind":  "normal",
+                "target":  null
+            }
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+            "name":  "quote",
+            "version":  "1.0.47",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "build_time_reason":  "proc-macro token generation; reached only through proc-macro crates compiled for the host",
+            "parent_edge":  {
+                "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-implement@0.60.2",
+                "to":  "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+                "alias":  "quote",
+                "kind":  "normal",
+                "target":  null
+            }
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#syn@2.0.119",
+            "name":  "syn",
+            "version":  "2.0.119",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "MIT OR Apache-2.0",
+            "build_time_reason":  "proc-macro parsing; reached only through windows-implement/windows-interface (host-compiled proc-macro crates)",
+            "parent_edge":  {
+                "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-implement@0.60.2",
+                "to":  "registry+https://github.com/rust-lang/crates.io-index#syn@2.0.119",
+                "alias":  "syn",
+                "kind":  "normal",
+                "target":  null
+            }
+        },
+        {
+            "id":  "registry+https://github.com/rust-lang/crates.io-index#unicode-ident@1.0.27",
+            "name":  "unicode-ident",
+            "version":  "1.0.27",
+            "source":  "registry+https://github.com/rust-lang/crates.io-index",
+            "license":  "(MIT OR Apache-2.0) AND Unicode-3.0",
+            "build_time_reason":  "proc-macro identifier handling; reached only through proc-macro2 on the host build path",
+            "parent_edge":  {
+                "from":  "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+                "to":  "registry+https://github.com/rust-lang/crates.io-index#unicode-ident@1.0.27",
+                "alias":  "unicode_ident",
+                "kind":  "normal",
+                "target":  null
+            }
+        }
+    ],
+    "build_time_entry_edges":  [
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-implement@0.60.2",
+            "alias":  "windows_implement",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-interface@0.59.3",
+            "alias":  "windows_interface",
+            "kind":  "normal",
+            "target":  null
+        }
+    ]
 }

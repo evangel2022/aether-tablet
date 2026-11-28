@@ -1,0 +1,33 @@
+[package]
+name = "aether-tablet-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90.0"
+description = "Aether Tablet Windows desktop shell (Tauri v2)"
+publish = false
+
+# P0-6.5-TAURI: standalone workspace.
+#
+# Deliberately separate from `crates/Cargo.toml`. The Core workspace's
+# `Cargo.lock` is a protected artifact (identity binding and recovery evidence
+# depend on exact dependency resolution), so the desktop shell resolves its own
+# dependencies into `src-tauri/Cargo.lock` and leaves the Core lock untouched.
+[workspace]
+
+[lib]
+name = "aether_tablet_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.7.6", features = [] }
+
+[dependencies]
+# Tauri v2 desktop shell. No optional features: the renderer gets no extra
+# capability surface (see capabilities/default.json).
+tauri = { version = "2.12.7", features = [] }
+# Loopback static server for the built UI. Same major version the Core already
+# uses, so the two crates stay behaviourally consistent.
+tiny_http = "0.12"
+
+[features]
+default = []

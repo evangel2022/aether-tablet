@@ -128,12 +128,58 @@ fn cp2b1_external_crate_uses_the_public_application_api() {
     );
 
     // 7. A second task's events never leak into the first task's history.
+    //
+    // P1-1G-R2: this used to assert `history_1.events.len() == history.events
+    // .len()`, i.e. "task-api-1's event count does not change". That only held
+    // while a queued Task never advanced on its own. The production runtime now
+    // executes on the worker thread, so `task-api-1` is scheduled, run and
+    // completed in the background and legitimately gains events.
+    //
+    // The intent of the check is *isolation*, not a stable count, so assert
+    // isolation directly:
+    //   * the page still describes task-api-1 (not the other task);
+    //   * no event from task-api-2 appears in it (disjoint event ids, and every
+    //     event still belongs to task-api-1's own contiguous aggregate stream);
+    //   * the read for task-api-2 describes task-api-2 only.
     let _ = create(&api, "task-api-2", "key-2");
     let history_1 = api.get_task_events("task-api-1", None).expect("events 1");
-    assert!(history_1.events.iter().all(|_| true));
     let history_2 = api.get_task_events("task-api-2", None).expect("events 2");
+
+    assert_eq!(
+        history_1.task_id, "task-api-1",
+        "the first page must describe task-api-1"
+    );
     assert_eq!(history_2.task_id, "task-api-2");
-    assert_eq!(history_1.events.len(), history.events.len());
+
+    assert!(
+        !history_1.events.is_empty(),
+        "task-api-1 must still have its own events"
+    );
+
+    // No event id is shared between the two tasks' histories.
+    let ids_1: std::collections::HashSet<&str> = history_1
+        .events
+        .iter()
+        .map(|event| event.event_id.as_str())
+        .collect();
+    assert!(
+        history_2
+            .events
+            .iter()
+            .all(|event| !ids_1.contains(event.event_id.as_str())),
+        "task-api-2 events must not leak into task-api-1's history"
+    );
+
+    // Every event in task-api-1's page belongs to task-api-1's own aggregate
+    // stream: per-task sequences start at 1 and stay contiguous.
+    let mut expected_sequence = 1_u64;
+    for event in &history_1.events {
+        assert_eq!(
+            event.aggregate_sequence, expected_sequence,
+            "task-api-1 history must be one contiguous per-task aggregate stream"
+        );
+        expected_sequence += 1;
+    }
 
     // 8. Revision conflicts are distinguishable while the Task is still queued.
     match api

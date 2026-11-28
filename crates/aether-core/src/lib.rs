@@ -19,6 +19,37 @@ pub mod persistent_core;
 
 /// Core runtime loop (P2.2.2).
 pub use persistent_core::start_admitted_runtime;
+
+/// # P1-1C-FIX: the external Executor extension point
+///
+/// These are deliberately the execution *contract* and nothing else:
+///
+/// * [`Executor`] — the trait a caller implements to supply an execution
+///   strategy.
+/// * [`ExecutionRequest`] — what the Runtime hands the executor.
+/// * [`ExecutionOutcome`] / [`ExecutionError`] — what the executor reports.
+/// * [`ExecutionRecord`] / [`ExecutionStepRecord`] — the step trail the Runtime
+///   persists on the executor's behalf.
+///
+/// # P1-1C-FIX-R1: sourced from the `app_runtime` facade
+///
+/// The crate root deliberately does **not** name `core_loop`. The seven
+/// execution types are re-exported out of [`app_runtime`], which is one of the
+/// two sanctioned windows onto the private `core_loop` tree. `core_loop` itself
+/// stays a private module (`mod core_loop;`).
+///
+/// What is deliberately **not** exported: `RuntimeLoop`, `Store`, the SQLite
+/// connection, the Outbox mutation API, `RecoveryCoordinator`,
+/// `RecoveryEvidenceCollector`, the Recovery Barrier internals, the read/write
+/// transaction types, or the `core_loop` / `persistence` modules themselves. The
+/// executor therefore has no path to commit Task state; it only returns a result
+/// that the Runtime commits on its behalf after lease and revision checks.
+///
+/// Pair with [`persistent_core::start_application_runtime_with_executor`].
+pub use app_runtime::{
+    ExecutionError, ExecutionOutcome, ExecutionRecord, ExecutionRequest, ExecutionStepRecord,
+    ExecutionStepStatus, Executor,
+};
 pub mod startup;
 
 use std::sync::Arc;

@@ -102,13 +102,18 @@ describe('CP1 customer demo flow', () => {
     expect(screen.getByTestId('task-create-submit')).toBeDisabled();
   });
 
-  it('offers all six status filters', async () => {
+  it('offers the status filters a user can actually need', async () => {
     const user = userEvent.setup();
     render(<App />);
     await goToTasks(user);
     const filters = screen.getByTestId('task-filters');
     const pills = filters.querySelectorAll('button');
-    // One "all" pill plus the six unified statuses.
-    expect(pills.length).toBe(7);
+    // One 'all' pill plus the five reachable statuses.
+    //
+    // P0-7.3: review is deliberately absent. Ordinary Tasks are never
+    // routed through human review, so offering that filter would advertise
+    // a step the product cannot perform.
+    expect(pills.length).toBe(6);
+    expect(filters.textContent ?? '').not.toMatch(/Needs review/);
   });
 });

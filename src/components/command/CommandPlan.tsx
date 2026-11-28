@@ -105,7 +105,9 @@ export function CommandPlan({
           <div className="flex min-w-0 items-center gap-2">
             <AgentAvatar agent={agent} size="sm" />
             <div className="min-w-0 text-[10px] leading-tight">
-              <p className="font-medium text-ink-2">{tr(agent.name)}</p>
+              <p className="font-medium text-ink-2">
+                {agent ? tr(agent.name) : t('agents.unknown.name', { id: run.agentId })}
+              </p>
               <p className="text-muted">{t('command.plan.agentRoute')}</p>
             </div>
           </div>

@@ -4,6 +4,9 @@
 //! Windows dependency closure. It is not reachable from `aether-core`; the
 //! composition root (`aether-host`) injects it through `aether-platform-api`.
 
+#[cfg(windows)]
+pub mod acl;
+
 use std::path::Path;
 
 use aether_platform_api::{

@@ -7,6 +7,7 @@ import {
   Settings,
   Sparkles,
   StickyNote,
+  Wand2,
 } from 'lucide-react';
 import { localized } from '@/i18n/localized';
 import type { AppDefinition, AppId, AppTone } from '@/types';
@@ -20,6 +21,15 @@ export const APP_DEFINITIONS: AppDefinition[] = [
     tone: 'azure',
     showInDock: true,
     defaultWindow: { width: 880, height: 640 },
+  },
+  {
+    id: 'assistant',
+    name: localized('助手', 'Assistant'),
+    tagline: localized('描述目标，审阅计划，确认后模拟执行。', 'Describe, review, confirm — then it simulates.'),
+    icon: Wand2,
+    tone: 'mint',
+    showInDock: true,
+    defaultWindow: { width: 920, height: 680 },
   },
   {
     id: 'agents',

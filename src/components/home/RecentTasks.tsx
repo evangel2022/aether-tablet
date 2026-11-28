@@ -58,7 +58,9 @@ export function RecentTasks() {
                   )}
                 </span>
                 <span className="mt-0.5 flex items-center gap-1.5 text-[9.5px] text-muted">
-                  <span className="truncate">{tr(agent.name)}</span>
+                  <span className="truncate">
+                    {agent ? tr(agent.name) : t('agents.unknown.name', { id: task.agentId })}
+                  </span>
                   <span aria-hidden>·</span>
                   <span className="shrink-0">{tr(task.updatedAt)}</span>
                 </span>

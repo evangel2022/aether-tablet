@@ -32,7 +32,7 @@ const SCENARIO_LABEL_KEYS: Record<TaskScenario, TranslationKey> = {
  */
 export function TaskCreateDialog({ open, onClose, onCreated }: TaskCreateDialogProps) {
   const { t, tr } = useI18n();
-  const { createTask } = useTaskEngine();
+  const { createTaskViaBackend } = useTaskEngine();
   const titleId = useId();
   const titleInputRef = useRef<HTMLInputElement>(null);
   const [title, setTitle] = useState('');
@@ -64,19 +64,24 @@ export function TaskCreateDialog({ open, onClose, onCreated }: TaskCreateDialogP
 
   if (typeof document === 'undefined') return null;
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (submitting) return;
     setErrorKey(null);
     setSubmitting(true);
-    const result = createTask({ title, description, agentId, scenario });
-    setSubmitting(false);
-    if (!result.ok) {
-      setErrorKey(result.errorKey);
-      return;
+    try {
+      // Go through the selected backend: demo keeps the deterministic path,
+      // core calls the Rust Host. A failure never leaves a phantom task.
+      const result = await createTaskViaBackend({ title, description, agentId, scenario });
+      if (!result.ok) {
+        setErrorKey(result.errorKey);
+        return;
+      }
+      onCreated?.(result.task.id);
+      onClose();
+    } finally {
+      setSubmitting(false);
     }
-    onCreated?.(result.task.id);
-    onClose();
   };
 
   const disabled = submitting || title.trim().length === 0 || agentId === '';

@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import type { ComponentType } from 'react';
 import { AgentsPage } from '@/pages/AgentsPage';
 import { AppsPage } from '@/pages/AppsPage';
+import { AssistantPage } from '@/pages/AssistantPage';
 import { CommandCenterPage } from '@/pages/CommandCenterPage';
 import { FilesPage } from '@/pages/FilesPage';
 import { HomePage } from '@/pages/HomePage';
@@ -15,6 +16,7 @@ import type { PageId } from '@/types';
 const PAGES: Record<PageId, ComponentType> = {
   home: HomePage,
   command: CommandCenterPage,
+  assistant: AssistantPage,
   agents: AgentsPage,
   tasks: TasksPage,
   apps: AppsPage,

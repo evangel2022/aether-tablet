@@ -17,6 +17,7 @@
 
 pub(super) mod core_epoch;
 pub(super) mod error;
+pub(super) mod hashing;
 pub(super) mod execution_result;
 pub(super) mod lifecycle;
 mod migrations;
@@ -33,7 +34,7 @@ pub(crate) use error::{PersistenceError, Result};
 #[allow(unused_imports)]
 pub(crate) use execution_result::{
     commit_execution_result, ExecutionCommit, ExecutionResultIdentity, ExecutionResultOutcome,
-    ExecutionResultRejection, TASK_EXECUTION_COMPLETED_EVENT,
+    ExecutionResultRejection, TASK_EXECUTION_COMPLETED_EVENT, TASK_EXECUTION_STEP_EVENT,
 };
 #[allow(unused_imports)]
 pub(crate) use lifecycle::{
@@ -46,8 +47,9 @@ pub(super) use migrations::{migrate, schema_version};
 pub(crate) use query::{decode_cursor, effective_page_size, encode_cursor, MAX_TASK_PAGE_SIZE};
 #[allow(unused_imports)]
 pub(crate) use schema::{
-    payload_fingerprint, AppendedEvent, BackupReport, CommandOutcome, CommandRequest,
-    ConfigurationReport, EventDraft, EventRecord, IdempotencyRecord, IdempotentCommand,
+    payload_fingerprint, AgentResultDraft, AgentResultRecord, AppendedEvent, BackupReport,
+    CommandOutcome, CommandRequest, ConfigurationReport, EventDraft, EventRecord,
+    IdempotencyRecord, IdempotentCommand,
     MigrationReport, Mutation, MutationOutcome, MutationPlan, OutboxRecord, SequenceAllocation,
     TaskEventPage, TaskPage, TaskPageQuery, TaskQueryItem, TaskState, TaskStateDraft,
     TaskStatusFilter, CANONICALIZATION_VERSION, CURRENT_SCHEMA_VERSION, DEFAULT_BUSY_TIMEOUT_MS,
@@ -74,8 +76,23 @@ mod fault_helper;
 #[cfg(test)]
 mod schema_acceptance_tests;
 #[cfg(test)]
+mod p12eb1_recovery_tests;
+#[cfg(test)]
+mod p12eb2_attempt_tests;
+#[cfg(test)]
+mod p12eb2r1_migration_tests;
+#[cfg(test)]
 mod store_marker_tests;
 #[cfg(test)]
 pub(crate) mod test_platform;
+#[cfg(test)]
+mod r2_identity_tests;
+
+#[cfg(test)]
+mod r2close_identity_tests;
+
+#[cfg(test)]
+mod p13a3b1_agent_result_tests;
+
 #[cfg(test)]
 mod tests;

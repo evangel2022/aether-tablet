@@ -10,14 +10,15 @@ const tasks = {
   'tasks.demoNote.simulated.one': ' {count} simulated plan in this list.',
   'tasks.demoNote.simulated.other': ' {count} simulated plans in this list.',
 
-  'tasks.embeddedSummary': '{tasks} · {active} in progress · {review} awaiting review',
+  'tasks.embeddedSummary': '{tasks} · {active} in progress · {completed} completed',
   'tasks.count.one': '{count} task',
   'tasks.count.other': '{count} tasks',
   'tasks.summary.search': '{tasks} matching “{query}”',
   'tasks.summary.searchInFilter': '{tasks} matching “{query}” · {filter}',
   'tasks.summary.filtered': '{filtered} of {total} tasks · {filter}',
+  'tasks.summary.refreshFailed': 'Refresh failed',
   'tasks.summary.all':
-    '{tasks} · {active} in progress · {review} awaiting review · {completed} completed',
+    '{tasks} · {active} in progress · {completed} completed',
 
   'tasks.search.placeholder': 'Search tasks, agents, tags',
   'tasks.search.aria': 'Search tasks',
@@ -123,6 +124,37 @@ const tasks = {
   'tasks.events.history.kindStatus': 'Status',
   'tasks.events.history.kindLog': 'Event',
   'tasks.events.history.reason': 'Reason: {reason}',
+
+    // P1-2E-B2-6: recovery projection. Read-only wording on purpose -- this
+    // build shows state, it does not decide anything.
+    'tasks.recovery.section.title': 'Agent runs needing attention',
+    'tasks.recovery.section.description':
+      'Live recovery state read from the Host. A run marked as needing a decision ended in a state the Core could not resolve.',
+    'tasks.recovery.section.refresh': 'Refresh',
+    'tasks.recovery.section.loading': 'Reading agent runs...',
+    'tasks.recovery.section.empty': 'No agent runs to show for the current tasks.',
+
+    'tasks.recovery.title': 'Recovery',
+    'tasks.recovery.state.outcomeUnknown': 'Needs a decision',
+    'tasks.recovery.state.retryAuthorized': 'Retry authorized',
+    'tasks.recovery.state.unrecognized': 'Unrecognized state',
+    'tasks.recovery.state.none': 'No recovery pending',
+    'tasks.recovery.explain.outcomeUnknown':
+      'The Core could not establish whether this run finished. Nothing will retry it automatically; a person has to decide what happened.',
+    'tasks.recovery.explain.retryAuthorized':
+      'A person authorized a retry. This records the authorization only: the run is not restarted automatically.',
+    'tasks.recovery.explain.unrecognized':
+      'This run carries a recovery state this build does not understand. It is shown as-is rather than treated as clear.',
+    'tasks.recovery.explain.none': 'No recovery decision is pending for this run.',
+    'tasks.recovery.field.status': 'Status',
+    'tasks.recovery.field.revision': 'Revision',
+    'tasks.recovery.field.attempt': 'Attempt',
+    'tasks.recovery.field.attemptNone': 'none',
+    'tasks.recovery.field.recoveryState': 'Recovery state',
+    'tasks.recovery.field.recoveryStateNone': 'none',
+    'tasks.recovery.field.failureCode': 'Failure code',
+    'tasks.recovery.readOnlyNote':
+      'Read-only view. Deciding what to do with an unresolved run is not available in this build.',
 } as const;
 
 export type TasksMessages = typeof tasks;

@@ -11,6 +11,75 @@ import type { AetherSettings } from '@/types';
 
 const STORAGE_KEY = 'aether-os-demo-settings-v1';
 
+/* -------------------------------------------------------------------------- */
+/*  P1-2E-B2-8.1: local operator self-description                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Storage key for the operator display name.
+ *
+ * Deliberately NOT part of `AetherSettings`: that object is persisted and
+ * validated as a whole, and bolting an audit label onto it would make the
+ * label look like any other cosmetic preference. It also keeps this value out
+ * of `resetSettings()`, which is about appearance, not attribution.
+ */
+const OPERATOR_NAME_KEY = 'aether-os-operator-name-v1';
+
+/** Longest display name the UI accepts, in Unicode scalar values. */
+export const MAX_OPERATOR_NAME_LENGTH = 64;
+
+/**
+ * Clean a display name the same way the Host does.
+ *
+ * Control characters are dropped, whitespace is collapsed, the value is capped,
+ * and an empty result becomes `''`. Exported so the settings UI and the backend
+ * agree on what "blank" means.
+ */
+export function normalizeOperatorName(raw: string): string {
+  const cleaned = Array.from(raw)
+    .filter((ch) => {
+      const code = ch.codePointAt(0) ?? 0;
+      // Match Rust's `char::is_control` closely enough for a display label:
+      // C0 and C1 controls, plus DEL.
+      return !(code < 0x20 || (code >= 0x7f && code <= 0x9f));
+    })
+    .join('');
+  const collapsed = cleaned.split(/\s+/).filter(Boolean).join(' ');
+  return Array.from(collapsed).slice(0, MAX_OPERATOR_NAME_LENGTH).join('').trim();
+}
+
+/**
+ * Read the stored display name, or `''` when unset.
+ *
+ * # This is a self-description, not an identity
+ *
+ * Nothing verifies the value. It is a label the person at this machine typed,
+ * used only so an audit row can say "the person here called themselves X". It
+ * is never a credential and must never be presented as an authenticated user.
+ */
+export function loadOperatorName(): string {
+  try {
+    const raw = window.localStorage.getItem(OPERATOR_NAME_KEY);
+    return raw === null ? '' : normalizeOperatorName(raw);
+  } catch {
+    return '';
+  }
+}
+
+/** Persist the display name. An empty value clears it. */
+export function saveOperatorName(raw: string): void {
+  try {
+    const cleaned = normalizeOperatorName(raw);
+    if (cleaned === '') {
+      window.localStorage.removeItem(OPERATOR_NAME_KEY);
+      return;
+    }
+    window.localStorage.setItem(OPERATOR_NAME_KEY, cleaned);
+  } catch {
+    // A storage failure must not break the app: the name is optional.
+  }
+}
+
 export const DEFAULT_SETTINGS: AetherSettings = {
   language: 'zh-CN',
   appearance: 'light',

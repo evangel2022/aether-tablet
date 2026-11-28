@@ -116,6 +116,17 @@ fn outbox_status(store: &Store, destination: &str) -> Vec<String> {
         .collect()
 }
 
+/// Number of journal events of one type. Used to prove a domain fact is durable
+/// even when it creates no outbox obligation.
+fn count_events(store: &Store, event_type: &str) -> usize {
+    store
+        .journal_events()
+        .expect("journal")
+        .into_iter()
+        .filter(|event| event.event_type == event_type)
+        .count()
+}
+
 // 1: full Queued -> Running -> Completed lifecycle.
 #[test]
 fn p252_full_lifecycle_completes() {
@@ -249,6 +260,7 @@ fn p252_executor_is_pure_and_deterministic() {
         event_id: "evt-1".to_owned(),
         lease_generation: 1,
         deadline: StdDuration::from_millis(2_000),
+        started_at_ms: 1_000,
     };
     let executor = DeterministicLocalExecutor;
     let first = executor.execute(&request).expect("exec");
@@ -263,7 +275,10 @@ fn p252_executor_is_pure_and_deterministic() {
         <DeterministicLocalExecutor as Executor>::execute;
 }
 
-// 7 & 8: dispatcher claims only task.execution, never task.journal.
+// 7 & 8: the dispatcher claims only task.execution. Since P0-4C-B1 the command
+// path emits no journal-destination rows at all (they are non-dispatchable), so
+// the correct assertion is "the journal destination is empty", not
+// "the journal rows stayed pending".
 #[test]
 fn p252_dispatcher_claims_only_execution_destination() {
     let (mut store, _platform, _path) = store_fixture("isolation");
@@ -285,6 +300,15 @@ fn p252_dispatcher_claims_only_execution_destination() {
         )
         .expect("running");
 
+    // The domain events are still durable…
+    assert_eq!(count_events(&store, "task.created"), 1);
+    assert_eq!(count_events(&store, "task.transitioned"), 1);
+    // …but no journal delivery obligation was created for them.
+    assert!(
+        outbox_status(&store, TASK_OUTBOX_DESTINATION).is_empty(),
+        "non-dispatchable task events must not create outbox rows"
+    );
+
     let report = dispatch_pending(
         &mut store,
         &DeterministicLocalExecutor,
@@ -292,11 +316,11 @@ fn p252_dispatcher_claims_only_execution_destination() {
         StdDuration::from_millis(2_000),
     )
     .expect("dispatch");
+    // Exactly the single execution intent, and nothing else.
     assert_eq!(report.claimed, 1);
-    // Journal rows are untouched (still pending).
-    assert_eq!(
-        outbox_status(&store, TASK_OUTBOX_DESTINATION),
-        vec!["pending".to_owned(), "pending".to_owned()]
+    assert!(
+        outbox_status(&store, TASK_OUTBOX_DESTINATION).is_empty(),
+        "dispatch must not create or consume journal-destination rows"
     );
 }
 

@@ -9,6 +9,22 @@
  * The policy does not implement Windows identity. It only decides whether a
  * reviewed platform-only dependency closure may remain reachable from
  * aether-platform while protected roots stay free of prohibited packages.
+ *
+ * Workspace-local path packages
+ * -----------------------------
+ * Cargo always renders workspace `path` dependencies as absolute
+ * `path+file:///<absolute>/...` package IDs. Absolute IDs cannot be committed
+ * into a portable policy manifest, so the manifest instead references a
+ * workspace member by name and version using the explicit
+ * `workspace:<package-name>@<version>` form.
+ *
+ * Resolution is purely lexical: `<package-name>@<version>` is mapped to the
+ * package ID that `cargo metadata` reports as a workspace member with that
+ * exact name and version. The absolute root of the checkout is therefore never
+ * written down; a different clone at a different path resolves identically.
+ *
+ * This is a path-expression change only. Every reviewed dependency edge,
+ * alias, kind and target is still validated with exactly the same strictness.
  */
 
 import { readFileSync } from 'node:fs';
@@ -18,6 +34,104 @@ export class PolicyError extends Error {
     super(message);
     this.name = 'PolicyError';
   }
+}
+
+/** Prefix marking a workspace-member reference instead of an absolute path ID. */
+export const WORKSPACE_REF_PREFIX = 'workspace:';
+
+/**
+ * Whether `value` is a workspace-member reference (`workspace:<name>@<version>`).
+ *
+ * @param {unknown} value candidate manifest string
+ * @returns {boolean} true when the value uses the workspace reference form
+ */
+export function isWorkspaceRef(value) {
+  return typeof value === 'string' && value.startsWith(WORKSPACE_REF_PREFIX);
+}
+
+/**
+ * Parse `workspace:<name>@<version>` into its parts.
+ *
+ * The package name never contains `@`, so the final `@` separates the version.
+ *
+ * @param {string} value reference string
+ * @returns {{name: string, version: string}} parsed parts
+ */
+export function parseWorkspaceRef(value) {
+  if (!isWorkspaceRef(value)) {
+    throw new PolicyError(`${JSON.stringify(value)} is not a workspace reference`);
+  }
+  const body = value.slice(WORKSPACE_REF_PREFIX.length);
+  const separator = body.lastIndexOf('@');
+  if (separator <= 0 || separator === body.length - 1) {
+    throw new PolicyError(
+      `workspace reference must be workspace:<name>@<version>, got ${JSON.stringify(value)}`,
+    );
+  }
+  const name = body.slice(0, separator);
+  const version = body.slice(separator + 1);
+  if (name.length === 0 || version.length === 0) {
+    throw new PolicyError(
+      `workspace reference must be workspace:<name>@<version>, got ${JSON.stringify(value)}`,
+    );
+  }
+  return { name, version };
+}
+
+/**
+ * Build a lookup from `name@version` to the workspace member package ID.
+ *
+ * Fails closed when two workspace members share a name and version, because
+ * such a reference would be ambiguous.
+ *
+ * @param {object} metadata cargo metadata JSON
+ * @returns {Map<string, string>} `name@version` -> package id
+ */
+export function buildWorkspaceMemberIndex(metadata) {
+  if (!metadata || !Array.isArray(metadata.packages)) {
+    throw new PolicyError('cargo metadata is missing packages');
+  }
+  if (!Array.isArray(metadata.workspace_members)) {
+    throw new PolicyError('cargo metadata is missing workspace_members');
+  }
+  const members = new Set(metadata.workspace_members);
+  const index = new Map();
+  for (const pkg of metadata.packages) {
+    if (!members.has(pkg.id)) continue;
+    const key = `${pkg.name}@${pkg.version}`;
+    if (index.has(key)) {
+      throw new PolicyError(`ambiguous workspace member reference: ${key}`);
+    }
+    index.set(key, pkg.id);
+  }
+  return index;
+}
+
+/**
+ * Resolve one manifest ID expression to a real package ID.
+ *
+ * Absolute/registry IDs pass through untouched. A `workspace:` reference must
+ * name a workspace member that `cargo metadata` actually reports; an unknown
+ * reference is a hard error, never a silent skip.
+ *
+ * @param {unknown} value manifest package-ID expression
+ * @param {Map<string, string>} workspaceIndex result of {@link buildWorkspaceMemberIndex}
+ * @returns {string} concrete package ID
+ */
+export function resolvePackageId(value, workspaceIndex) {
+  if (typeof value !== 'string') {
+    throw new PolicyError('package ID expression must be a string');
+  }
+  if (!isWorkspaceRef(value)) return value;
+  const { name, version } = parseWorkspaceRef(value);
+  const resolved = workspaceIndex.get(`${name}@${version}`);
+  if (resolved === undefined) {
+    throw new PolicyError(
+      `workspace reference ${value} does not match any workspace member; ` +
+        'the referenced crate must exist in this workspace',
+    );
+  }
+  return resolved;
 }
 
 const MANIFEST_KEYS = new Set([
@@ -31,6 +145,12 @@ const MANIFEST_KEYS = new Set([
   'approved_packages',
   'approved_edges',
   'windows_gates',
+  // P0-4C-B2-A6-P1-R4: host/build-time-only dependency category. Kept strictly
+  // separate from `approved_packages` so that approving a proc-macro build
+  // helper never grants anything in the Windows runtime closure.
+  'generic_build_dependencies',
+  // Edges entering an approved proc-macro crate: build-time only, never runtime.
+  'build_time_entry_edges',
 ]);
 const PACKAGE_KEYS = new Set([
   'id',
@@ -40,7 +160,12 @@ const PACKAGE_KEYS = new Set([
   'license',
   'features',
   'approval',
+  // P0-4C-B2-A6-P1-R4: which workspace root this approval belongs to. Absent
+  // means `platform`. Values are validated in `validateManifest`.
+  'scope',
 ]);
+/** Scopes an approved package may declare. */
+const PACKAGE_SCOPES = new Set(['platform', 'composition']);
 const EDGE_KEYS = new Set([
   'from',
   'to',
@@ -49,6 +174,23 @@ const EDGE_KEYS = new Set([
   'target',
   'optional',
 ]);
+/**
+ * P0-4C-B2-A6-P1-R4: keys for a `generic_build_dependencies` entry.
+ *
+ * `build_time_reason` records WHY the package is host/build-time, and
+ * `parent_edge` pins the exact edge that introduces it. Both are required so a
+ * reviewer can audit the classification without re-deriving it.
+ */
+const GENERIC_BUILD_KEYS = new Set([
+  'id',
+  'name',
+  'version',
+  'source',
+  'license',
+  'build_time_reason',
+  'parent_edge',
+]);
+const PARENT_EDGE_KEYS = new Set(['from', 'to', 'alias', 'kind', 'target']);
 const BANNED_NAME_PATTERNS = [
   /^tauri(?:-|$)/,
   /^@tauri-apps(?:\/|$)/,
@@ -155,6 +297,10 @@ export function validateManifest(manifest) {
     if (typeof id !== 'string' || id.length === 0) {
       fail('manifest.platform_structural_packages entries must be package IDs');
     }
+    // Structural entries accept the portable `workspace:<name>@<version>` form
+    // in addition to a literal absolute package ID. The reference is resolved
+    // against real cargo metadata in evaluateDependencyPolicy().
+    if (isWorkspaceRef(id)) parseWorkspaceRef(id);
     if (structuralPackages.has(id)) fail(`duplicate structural package: ${id}`);
     structuralPackages.add(id);
   }
@@ -167,6 +313,7 @@ export function validateManifest(manifest) {
     for (const key of ['from', 'to', 'alias', 'kind']) {
       requiredString(edge, key, 'workspace edge');
     }
+    if (isWorkspaceRef(edge.to)) parseWorkspaceRef(edge.to);
     if (edge.target !== null && typeof edge.target !== 'string') {
       fail('workspace edge target must be a string or null');
     }
@@ -209,6 +356,12 @@ export function validateManifest(manifest) {
     if (new Set(pkg.features).size !== pkg.features.length) {
       fail(`approved package ${pkg.id} has duplicate features`);
     }
+    // P0-4C-B2-A6-P1-R4: an explicit scope must be one of the known values, and a
+    // composition-scoped package may never also be reachable from the platform
+    // root (that would let a host dependency masquerade as platform-approved).
+    if (pkg.scope !== undefined && !PACKAGE_SCOPES.has(pkg.scope)) {
+      fail(`approved package ${pkg.id} has unknown scope ${JSON.stringify(pkg.scope)}`);
+    }
     if (packageIds.has(pkg.id)) fail(`duplicate approved package id: ${pkg.id}`);
     packageIds.add(pkg.id);
   }
@@ -237,6 +390,66 @@ export function validateManifest(manifest) {
     if (edgeKeys.has(key)) fail(`duplicate approved edge: ${key}`);
     edgeKeys.add(key);
   }
+  // P0-4C-B2-A6-P1-R4: host/build-time dependency category. Entries must be
+  // exact and must never duplicate a Windows platform approval.
+  const genericBuildDependencies = manifest.generic_build_dependencies ?? [];
+  if (!Array.isArray(genericBuildDependencies)) {
+    fail('manifest.generic_build_dependencies must be an array when present');
+  }
+  const genericBuildIds = new Set();
+  for (const pkg of genericBuildDependencies) {
+    exactKeys(pkg, GENERIC_BUILD_KEYS, 'generic build dependency');
+    for (const key of ['id', 'name', 'version', 'source', 'license', 'build_time_reason']) {
+      requiredString(pkg, key, 'generic build dependency');
+    }
+    if (packageIds.has(pkg.id)) {
+      fail(
+        `generic build dependency ${pkg.id} is also an approved platform package; ` +
+          'the two categories must stay disjoint',
+      );
+    }
+    if (genericBuildIds.has(pkg.id)) {
+      fail(`duplicate generic build dependency id: ${pkg.id}`);
+    }
+    const parent = pkg.parent_edge;
+    exactKeys(parent, PARENT_EDGE_KEYS, 'generic build dependency parent_edge');
+    for (const key of ['from', 'to', 'alias', 'kind']) {
+      requiredString(parent, key, 'generic build dependency parent_edge');
+    }
+    if (parent.target !== null && typeof parent.target !== 'string') {
+      fail('generic build dependency parent_edge target must be a string or null');
+    }
+    if (parent.to !== pkg.id) {
+      fail(
+        `generic build dependency ${pkg.id} parent_edge.to must be its own id, got ${parent.to}`,
+      );
+    }
+    genericBuildIds.add(pkg.id);
+  }
+  // Edges entering an approved proc-macro crate. They are build-time only: the
+  // crate is compiled and run on the host, so the edge never executes at
+  // runtime and must not be granted by a runtime approval.
+  const buildTimeEntryEdges = manifest.build_time_entry_edges ?? [];
+  if (!Array.isArray(buildTimeEntryEdges)) {
+    fail('manifest.build_time_entry_edges must be an array when present');
+  }
+  for (const edge of buildTimeEntryEdges) {
+    exactKeys(edge, PARENT_EDGE_KEYS, 'build_time_entry_edges entry');
+    for (const key of ['from', 'to', 'alias', 'kind']) {
+      requiredString(edge, key, 'build_time_entry_edges entry');
+    }
+    if (edge.target !== null && typeof edge.target !== 'string') {
+      fail('build_time_entry_edges entry target must be a string or null');
+    }
+    // The target must already be reviewed in one of the two approved
+    // namespaces; a dangling entry edge would otherwise be able to approve an
+    // unknown package by the back door.
+    if (!packageIds.has(edge.to) && !genericBuildIds.has(edge.to)) {
+      fail(
+        `build_time_entry_edges target ${edge.to} is not an approved proc-macro package`,
+      );
+    }
+  }
   return {
     platformRoot: platform,
     protectedRoots,
@@ -247,6 +460,8 @@ export function validateManifest(manifest) {
     gates,
     approvedPackages: manifest.approved_packages,
     approvedEdges: manifest.approved_edges,
+    genericBuildDependencies,
+    buildTimeEntryEdges,
   };
 }
 
@@ -324,6 +539,73 @@ function collectReachability(startId, edges) {
   return { reached, pathById, edgesByFrom };
 }
 
+/**
+ * P0-4C-B2-A6-P1-R4: decide whether an edge executes at host/build time rather
+ * than in the target runtime closure.
+ *
+ * A crate with a `proc-macro` target is ALWAYS compiled and executed on the
+ * host, even when it is listed as a `normal` dependency of a Windows crate.
+ * Everything such a crate depends on therefore also runs at build time. This is
+ * derived purely from `cargo metadata` target kinds plus graph propagation —
+ * never from package names.
+ *
+ * Returns a Map keyed by `edgeKey(edge)` -> boolean (true = host/build time).
+ */
+function classifyEdgeExecution(metadata, packagesById, edges, platformId) {
+  const isProcMacroCrate = (packageId) => {
+    const pkg = packagesById.get(packageId);
+    if (!pkg) return false;
+    return (pkg.targets ?? []).some((target) =>
+      (target.kind ?? []).includes('proc-macro'),
+    );
+  };
+
+  const edgesByFrom = new Map();
+  for (const edge of edges) {
+    if (!edgesByFrom.has(edge.from)) edgesByFrom.set(edge.from, []);
+    edgesByFrom.get(edge.from).push(edge);
+  }
+
+  const hostBuildEdge = new Map();
+  // State is (package, inProcMacroContext): a package can be reached both ways,
+  // and the two paths must be classified independently (task §5 invariant 3).
+  const queue = [{ id: platformId, inProcMacroContext: false }];
+  const visited = new Set();
+  while (queue.length > 0) {
+    const state = queue.shift();
+    const stateKey = `${state.id}|${state.inProcMacroContext}`;
+    if (visited.has(stateKey)) continue;
+    visited.add(stateKey);
+    const selfIsProcMacro = isProcMacroCrate(state.id);
+    for (const edge of edgesByFrom.get(state.id) ?? []) {
+      if (normalizeKind(edge.kind) === 'dev') continue;
+      // A proc-macro crate is compiled and executed on the HOST, so BOTH the
+      // edge that ENTERS it and every edge leaving it run at build time.
+      // Classifying only by the source's context would mis-file the entering
+      // edge (`windows-core -> windows-implement`) as runtime.
+      const targetIsProcMacro = isProcMacroCrate(edge.to);
+      const hostBuildTime =
+        state.inProcMacroContext || selfIsProcMacro || targetIsProcMacro;
+      const key = edgeKey(edge);
+      const existing = hostBuildEdge.get(key);
+      // An edge is host/build-time only if EVERY observed path that can execute
+      // it is a build-time path. If any runtime path reaches the same edge, it
+      // must be treated as runtime (fail closed).
+      hostBuildEdge.set(key, existing === undefined ? hostBuildTime : existing && hostBuildTime);
+      queue.push({
+        id: edge.to,
+        inProcMacroContext:
+          state.inProcMacroContext || selfIsProcMacro || targetIsProcMacro,
+      });
+    }
+  }
+  return hostBuildEdge;
+}
+
+function edgeKey(edge) {
+  return JSON.stringify([edge.from, edge.to, edge.alias, edge.kind, edge.target]);
+}
+
 function rootId(metadata, packagesById, name) {
   const matches = metadata.workspace_members
     .map((id) => packagesById.get(id))
@@ -342,9 +624,26 @@ function approvedEdgeKey(edge) {
   return JSON.stringify([edge.from, edge.to, edge.alias, edge.kind, edge.target]);
 }
 
-function manifestEdgeKey(manifestEdge, platformId, platformRoot) {
+/**
+ * Build the comparison key for a manifest edge.
+ *
+ * `from` may be written three ways, each resolved to the package ID that
+ * `cargo metadata` would report:
+ * - the platform root name, which maps to the platform package ID;
+ * - a workspace member name (resolved by the caller's real IDs);
+ * - an approved package name, for edges *inside* the approved closure.
+ *
+ * `resolveName` maps a declared name to its concrete package ID, or returns
+ * `undefined` when the name is not a known package (then the raw value is kept
+ * so the mismatch is reported rather than silently matched).
+ */
+function manifestEdgeKey(manifestEdge, platformId, platformRoot, resolveName) {
+  const resolvedFrom =
+    manifestEdge.from === platformRoot
+      ? platformId
+      : (resolveName(manifestEdge.from) ?? manifestEdge.from);
   return JSON.stringify([
-    manifestEdge.from === platformRoot ? platformId : manifestEdge.from,
+    resolvedFrom,
     manifestEdge.to,
     manifestEdge.alias,
     manifestEdge.kind,
@@ -469,18 +768,73 @@ function verifyPlatformException(
     return violations;
   }
 
+  const approvedNameToId = new Map(
+    manifest.approvedPackages.map((pkg) => [pkg.name, pkg.id]),
+  );
+  const resolveManifestEdgeSource = (name) =>
+    rootIds.get(name) ?? approvedNameToId.get(name);
   const allowedEdges = new Set(
     manifest.approvedEdges.map((edge) =>
-      manifestEdgeKey(edge, platformId, manifest.platformRoot),
+      manifestEdgeKey(edge, platformId, manifest.platformRoot, resolveManifestEdgeSource),
     ),
   );
   for (const edge of manifest.workspaceEdges) {
     const fromId = rootIds.get(edge.from);
     if (fromId) allowedEdges.add(workspaceEdgeKey(edge, fromId));
   }
+
+  // P0-4C-B2-A6-P1-R4: host/build-time approvals are a SEPARATE, narrower
+  // namespace. An edge listed there is accepted only when the dependency graph
+  // independently proves it executes at build time.
+  const hostBuildEdge = classifyEdgeExecution(metadata, packagesById, edges, platformId);
+  const genericBuildById = new Map(
+    (manifest.genericBuildDependencies ?? []).map((pkg) => [pkg.id, pkg]),
+  );
+  const buildTimeEntryKeys = new Set(
+    (manifest.buildTimeEntryEdges ?? []).map((edge) =>
+      JSON.stringify([edge.from, edge.to, edge.alias, edge.kind, edge.target]),
+    ),
+  );
+  const genericBuildEdgeKeys = new Set();
+  for (const pkg of manifest.genericBuildDependencies ?? []) {
+    const parent = pkg.parent_edge;
+    const key = JSON.stringify([parent.from, parent.to, parent.alias, parent.kind, parent.target]);
+    genericBuildEdgeKeys.add(key);
+  }
+
   const observedEdges = edges.filter((edge) => reachability.reached.has(edge.from));
   for (const edge of observedEdges) {
-    if (!allowedEdges.has(approvedEdgeKey(edge))) {
+    const key = approvedEdgeKey(edge);
+    const isHostBuild = hostBuildEdge.get(edgeKey(edge)) === true;
+    const platformApproved = allowedEdges.has(key);
+    // P0-4C-B2-A6-P1-R4: an edge is covered by the generic build category when
+    // the graph proves the edge itself executes at build time, and its target is
+    // either an approved build-only package or a proc-macro crate. The second
+    // case is what covers the ENTRY edge into e.g. `windows-implement`: that
+    // crate is an approved platform package, but the edge into it never runs at
+    // runtime, so it must not need a runtime approval.
+    const targetIsProcMacro = (packagesById.get(edge.to)?.targets ?? []).some(
+      (target) => (target.kind ?? []).includes('proc-macro'),
+    );
+    const declaredBuildEntry = buildTimeEntryKeys.has(
+      JSON.stringify([edge.from, edge.to, edge.alias, edge.kind, edge.target]),
+    );
+    const genericApproved =
+      isHostBuild &&
+      (genericBuildById.has(edge.to) || targetIsProcMacro || declaredBuildEntry);
+
+    if (platformApproved) {
+      // Covered by the platform runtime approval.
+    } else if (genericApproved) {
+      // Covered by the narrow build-time category.
+    } else if (genericBuildById.has(edge.to) && !isHostBuild) {
+      addViolation(
+        violations,
+        `generic build dependency approved for a runtime edge: ` +
+          `${edge.from} -> ${edge.to} alias=${edge.alias} kind=${edge.kind}; ` +
+          'host/build-time approvals never apply to the runtime closure',
+      );
+    } else {
       addViolation(
         violations,
         `unapproved platform dependency edge: ${edge.from} -> ${edge.to} ` +
@@ -496,8 +850,77 @@ function verifyPlatformException(
     }
   }
 
+  // Every declared generic build dependency must be present, provably
+  // host/build-time, and must not leak into the runtime closure.
+  for (const pkg of manifest.genericBuildDependencies ?? []) {
+    if (!reachability.reached.has(pkg.id)) {
+      addViolation(
+        violations,
+        `generic build dependency not reachable from platform: ${pkg.id}`,
+      );
+      continue;
+    }
+    const parent = pkg.parent_edge;
+    const parentKey = JSON.stringify([
+      parent.from,
+      parent.to,
+      parent.alias,
+      parent.kind,
+      parent.target,
+    ]);
+    const observedParent = edges.find(
+      (edge) => JSON.stringify([edge.from, edge.to, edge.alias, edge.kind, edge.target]) === parentKey,
+    );
+    if (!observedParent) {
+      addViolation(
+        violations,
+        `generic build dependency ${pkg.id} declares a parent edge that does not exist: ` +
+          `${pkg.id} via ${parent.from} -> ${parent.to}`,
+      );
+      continue;
+    }
+    if (hostBuildEdge.get(edgeKey(observedParent)) !== true) {
+      addViolation(
+        violations,
+        `generic build dependency ${pkg.id} is reachable on a runtime path; ` +
+          'build-time classification is not provable',
+      );
+    }
+    // Version/source are pinned exactly, like platform approvals.
+    verifyPackageRecord(violations, packagesById.get(pkg.id), pkg);
+  }
+  // Build-time approvals must never widen the runtime allow-list.
+  //
+  // A build-time edge may still target an approved platform package when that
+  // package is a proc-macro crate (e.g. `windows-core -> windows-implement`):
+  // the crate holds a platform approval for its own metadata, while the edge
+  // that enters it exists only during the build. What must never happen is a
+  // build-only package being used to justify a runtime edge — that is already
+  // covered by the per-edge `genericApproved` decision above.
+  for (const edge of observedEdges) {
+    const targetIsProcMacroPkg = (packagesById.get(edge.to)?.targets ?? []).some(
+      (target) => (target.kind ?? []).includes('proc-macro'),
+    );
+    if (
+      hostBuildEdge.get(edgeKey(edge)) === true &&
+      approvedById.has(edge.to) &&
+      !targetIsProcMacroPkg
+    ) {
+      addViolation(
+        violations,
+        `approved platform package ${edge.to} is reachable on a build-time path ` +
+          `from ${edge.from}; runtime approvals must not cover build-only edges`,
+      );
+    }
+  }
+
   for (const approved of manifest.approvedPackages) {
-    if (!reachability.reached.has(approved.id)) {
+    // P0-4C-B2-A6-P1-R4: `approved_packages` covers BOTH the platform closure and
+    // the composition root's own dependency set (e.g. tiny_http for aether-host).
+    // The reachability requirement therefore applies only to entries declared as
+    // platform-scoped. Scope is never inferred from the package name.
+    const platformScoped = (approved.scope ?? 'platform') === 'platform';
+    if (platformScoped && !reachability.reached.has(approved.id)) {
       addViolation(
         violations,
         `approved package not reachable from platform: ${approved.id}`,
@@ -512,6 +935,7 @@ function verifyPlatformException(
     if (
       id === platformId ||
       approvedById.has(id) ||
+      genericBuildById.has(id) ||
       manifest.structuralPackages.has(id)
     ) {
       continue;
@@ -557,6 +981,22 @@ export function evaluateDependencyPolicy(metadata, rawManifest) {
     if (rootIds.has(member.name)) fail(`duplicate workspace root name: ${member.name}`);
     rootIds.set(member.name, memberId);
   }
+
+  // Translate portable `workspace:<name>@<version>` references into the
+  // absolute package IDs cargo actually reported. Only path expressions change
+  // here; every edge constraint is verified afterwards exactly as before.
+  const workspaceIndex = buildWorkspaceMemberIndex(metadata);
+  const resolvedManifest = {
+    ...manifest,
+    structuralPackages: new Set(
+      [...manifest.structuralPackages].map((id) => resolvePackageId(id, workspaceIndex)),
+    ),
+    workspaceEdges: manifest.workspaceEdges.map((edge) => ({
+      ...edge,
+      to: resolvePackageId(edge.to, workspaceIndex),
+    })),
+  };
+
   const platformId = rootId(metadata, packagesById, manifest.platformRoot);
   const protectedIds = [...manifest.protectedRoots].map((name) =>
     rootId(metadata, packagesById, name),
@@ -568,7 +1008,7 @@ export function evaluateDependencyPolicy(metadata, rawManifest) {
   const violations = [];
 
   violations.push(
-    ...verifyWorkspaceEdges(metadata, packagesById, edges, manifest, rootIds),
+    ...verifyWorkspaceEdges(metadata, packagesById, edges, resolvedManifest, rootIds),
   );
   violations.push(...verifyWorkspaceFeatures(metadata, manifest, rootIds));
 
@@ -638,7 +1078,7 @@ export function evaluateDependencyPolicy(metadata, rawManifest) {
       metadata,
       packagesById,
       edges,
-      manifest,
+      resolvedManifest,
       platformId,
       rootIds,
     ),

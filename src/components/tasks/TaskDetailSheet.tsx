@@ -173,9 +173,13 @@ function TaskDetailContent({ task }: { task: TaskRecord }) {
       <div className="mt-4 flex items-center gap-3 rounded-[17px] border border-line/[0.07] bg-surface/50 px-3.5 py-3">
         <AgentAvatar agent={agent} size="md" showStatus />
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[12px] font-semibold text-ink">{tr(agent.name)}</p>
+          <p className="truncate text-[12px] font-semibold text-ink">
+            {agent ? tr(agent.name) : t('agents.unknown.name', { id: task.agentId })}
+          </p>
           <p className="truncate text-[10.5px] text-muted">
-            {t('tasks.detail.roleSuffix', { role: tr(agent.role) })}
+            {agent
+              ? t('tasks.detail.roleSuffix', { role: tr(agent.role) })
+              : t('agents.unknown.shortName')}
           </p>
         </div>
         <span className="shrink-0 rounded-full border border-line/10 px-2 py-[3px] text-[9.5px] font-medium uppercase tracking-[0.06em] text-muted">
@@ -247,7 +251,9 @@ function TaskDetailContent({ task }: { task: TaskRecord }) {
         <SectionLabel>{t('tasks.detail.details')}</SectionLabel>
         <dl className="mt-2 divide-y divide-line/[0.06] px-1">
           <MetaRow label={t('tasks.detail.origin')}>{originLabel}</MetaRow>
-          <MetaRow label={t('tasks.detail.agent')}>{tr(agent.name)}</MetaRow>
+          <MetaRow label={t('tasks.detail.agent')}>
+            {agent ? tr(agent.name) : t('agents.unknown.name', { id: task.agentId })}
+          </MetaRow>
           <MetaRow label={t('tasks.detail.created')}>{tr(task.createdAt)}</MetaRow>
           <MetaRow label={t('tasks.detail.updated')}>{tr(task.updatedAt)}</MetaRow>
           <MetaRow label={t('tasks.detail.due')}>{tr(task.dueLabel)}</MetaRow>
@@ -280,8 +286,12 @@ function TaskDetailContent({ task }: { task: TaskRecord }) {
   );
 }
 
-export function TaskDetailSheet({ task, open, onClose }: TaskDetailSheetProps) {
+export function TaskDetailSheet({ task, open, onClose, onStart, onCancel }: TaskDetailSheetProps) {
   const { t, tr } = useI18n();
+  // P0-7.4: same rule the list row uses for its action buttons.
+  const canStart = task?.status === 'queued';
+  const canCancel =
+    task?.status === 'queued' || task?.status === 'running' || task?.status === 'review';
   const agent = task ? getAgent(task.agentId) : null;
   const originLabel =
     task?.origin === 'simulated'
@@ -301,9 +311,39 @@ export function TaskDetailSheet({ task, open, onClose }: TaskDetailSheetProps) {
             <p className="text-[10px] leading-relaxed text-muted">
               {t('tasks.detail.footerNote')}
             </p>
-            <Button variant="secondary" size="sm" data-testid="task-close" onClick={onClose}>
-              {t('common.close')}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {/*
+                P0-7.4: the sheet received `onStart`/`onCancel` but never
+                rendered them, so a Task could only be acted on from the list.
+                The Core scheduler finishes a Task within milliseconds, which
+                makes the list-row button effectively unreachable; surfacing the
+                same actions here — and showing WHY they are unavailable once a
+                Task is terminal — is what makes stop discoverable.
+              */}
+              {canStart && onStart ? (
+                <Button
+                  variant="soft"
+                  size="sm"
+                  data-testid="task-detail-start"
+                  onClick={() => onStart(task.id)}
+                >
+                  {t('tasks.start.action')}
+                </Button>
+              ) : null}
+              {canCancel && onCancel ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="task-detail-cancel"
+                  onClick={() => onCancel(task.id)}
+                >
+                  {t('tasks.cancel.action')}
+                </Button>
+              ) : null}
+              <Button variant="secondary" size="sm" data-testid="task-close" onClick={onClose}>
+                {t('common.close')}
+              </Button>
+            </div>
           </div>
         ) : null
       }

@@ -114,3 +114,58 @@ impl fmt::Debug for WriterLeaseView {
             .finish()
     }
 }
+
+/// P1-1F-R3: keeps the process writer lock alive for as long as it is held.
+///
+/// # Why this exists
+///
+/// `RuntimeLoop` has no custom `Drop`, so Rust destroys its fields in
+/// declaration order. `core: PersistentCore` is declared first and owns the last
+/// `Arc<ProcessWriterOwner>`, so the OS writer lock would be released *before*
+/// the `worker` field is touched. A worker thread still executing an external
+/// request would then outlive its own write authority, and a second Host could
+/// acquire the lock during that window (proved by the P1-1F-R2 test
+/// `r2a_owner_release_versus_running_worker`).
+///
+/// The fix is that the worker thread itself holds a guard. The OS lock is only
+/// released when the last strong `Arc` drops, so while the worker thread is alive
+/// the lock stays held — regardless of when the `RuntimeLoop` was destroyed.
+///
+/// # What it is not
+///
+/// * **Not a second owner.** [`ProcessWriterOwner::acquire`] still fails while a
+///   guard lives, because the OS lock is still held. The guard never calls
+///   `acquire`; it holds the *same* owner the Core already took.
+/// * **Not a database permission.** No `Store`, no `Connection`, no write API,
+///   no lease is exposed or granted.
+/// * **No release method.** Only dropping it releases the reference; there is no
+///   way to force-release early.
+///
+/// It is `Send` (it holds only an `Arc`), so it can be moved into the worker
+/// thread closure, which is exactly where it must live.
+pub(crate) struct ProcessWriterOwnerGuard {
+    /// The single responsibility of this type: keep the owner (and therefore the
+    /// OS lock) alive. Dropped naturally when the holding thread exits.
+    owner: Arc<ProcessWriterOwner>,
+}
+
+impl ProcessWriterOwnerGuard {
+    /// Take a guard over an already-acquired owner.
+    ///
+    /// Construction is crate-internal and takes the *existing* `Arc`; it never
+    /// acquires a new lock.
+    pub(crate) fn new(owner: Arc<ProcessWriterOwner>) -> Self {
+        Self { owner }
+    }
+}
+
+impl fmt::Debug for ProcessWriterOwnerGuard {
+    /// Deliberately reports only the owner identity. The `Arc` is an
+    /// implementation detail and the guard grants no capability to print.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProcessWriterOwnerGuard")
+            .field("owner_id", &self.owner.owner_id())
+            .finish_non_exhaustive()
+    }
+}

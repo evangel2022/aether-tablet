@@ -37,6 +37,90 @@ function check(condition, message) {
 const coreLoopPrefix = 'crates/aether-core/src/core_loop/';
 
 /**
+ * TD-02: every workspace crate whose Rust sources are subject to the AST
+ * boundary checker. This list is explicit and exhaustive on purpose: a crate
+ * must never become exempt from the architecture rules merely because it was
+ * added to the Cargo workspace and forgotten here.
+ *
+ * The list is cross-checked against real `cargo metadata` below, so dropping an
+ * entry or adding an unclassified crate fails the check instead of silently
+ * reducing coverage.
+ */
+export const CONSTRAINED_CRATES = Object.freeze([
+  'aether-domain',
+  'aether-protocol',
+  'aether-platform-api',
+  'aether-platform-windows',
+  'aether-core',
+  'aether-agent',
+  'aether-host',
+]);
+
+/**
+ * Crates that are intentionally outside the AST rule set, each with the reason
+ * it is exempt. Reviewed explicitly rather than left implicit.
+ *
+ * `tools/archcheck` is a separate Cargo workspace (its own Cargo.toml/lock) and
+ * is the checker itself; it is not part of `crates/Cargo.toml`.
+ */
+export const UNCONSTRAINED_CRATES = Object.freeze({
+  'aether-archcheck': 'standalone checker crate in tools/archcheck; not a Core runtime crate',
+});
+
+/**
+ * Layered I/O authority per crate, mirroring `IoRole` in tools/archcheck.
+ *
+ * The four Core crates keep the original strict posture: no filesystem,
+ * network, process or Windows-conditional code. The two boundary crates are
+ * granted exactly the I/O their role requires and nothing else.
+ *
+ * This is not a relaxation of an existing boundary: before TD-02,
+ * `aether-host` and `aether-platform-windows` were not analyzed by the AST
+ * checker at all, so they had no rules. They now have explicit, enforced ones.
+ */
+export const CRATE_IO_ROLES = Object.freeze({
+  'aether-domain': 'core',
+  'aether-protocol': 'core',
+  'aether-platform-api': 'core',
+  'aether-core': 'core',
+  // P1-2A: AgentRun domain crate. core role: it may not touch SQLite,
+  // the Store or any platform capability.
+  'aether-agent': 'core',
+  'aether-platform-windows': 'platform-adapter',
+  'aether-host': 'composition-root',
+});
+
+/**
+ * AST exemptions applied per file. Each entry grants a single reviewed
+ * capability to a single exact file; there is no crate-wide or pattern-wide
+ * exemption.
+ */
+export const AST_FILE_EXEMPTIONS = Object.freeze([
+  {
+    pathSuffix: '/bin/aether-core.rs',
+    flag: '--allow-exit-code',
+    reason: 'host binary defines the process exit-code contract',
+  },
+  {
+    pathSuffix: '/bin/export-schema.rs',
+    flag: '--allow-fs',
+    reason: 'protocol schema exporter is the only development tool allowed to write files',
+  },
+  {
+    pathSuffix: '/core_loop/persistence/store_marker_tests.rs',
+    flag: '--allow-fs',
+    reason: 'store-marker fault test must create the marker file on disk',
+  },
+]);
+
+/** Flags for one file, in stable order. */
+function astExemptionsFor(relPath) {
+  return AST_FILE_EXEMPTIONS.filter((entry) => relPath.endsWith(entry.pathSuffix)).map(
+    (entry) => entry.flag,
+  );
+}
+
+/**
  * CP2-B1: the only two files allowed to re-export application-level items
  * from the private `core_loop` module tree are the public facade
  * (`host_api/mod.rs`) and the opaque runtime owner module (`app_runtime.rs`).
@@ -72,6 +156,22 @@ const FACADE_ALLOWED_ITEMS = new Set([
   'CoreRuntime',
   'RuntimeReportView',
   'ShutdownRejected',
+  // P1-1C-FIX-R1: the Execution contract that may cross the facade.
+  //
+  // These seven names are the whole public execution surface an external
+  // `Executor` implementation needs. They are listed individually on purpose:
+  // no wildcard, no `Execution*` prefix rule, and no relaxation of the other
+  // entries. None of them carries database capability — an executor is only
+  // invoked, and the Runtime commits its result through
+  // `Store::commit_execution_result_with_steps`. `Store`, `RuntimeLoop`,
+  // `WriteTransaction` and `ReadTransaction` remain in FORBIDDEN_PUBLIC_TYPES.
+  'Executor',
+  'ExecutionRequest',
+  'ExecutionOutcome',
+  'ExecutionError',
+  'ExecutionRecord',
+  'ExecutionStepRecord',
+  'ExecutionStepStatus',
 ]);
 
 /** Type names that must never appear in a public Core API signature. */
@@ -126,8 +226,26 @@ function publicApiLeakViolation(relPath, source) {
   return null;
 }
 
+/**
+ * Remove string/char literal contents so text inside a literal can never be
+ * mistaken for real code.
+ *
+ * This matters for the public-exposure rule: a test that *enforces* the
+ * boundary does so with `assert!(!lib.contains("pub mod core_loop"))`, and the
+ * literal must not be read as an actual `pub mod` declaration.
+ *
+ * Only the literal bodies are blanked; line structure is preserved so reported
+ * line numbers stay correct.
+ */
+function stripStringLiterals(source) {
+  return source
+    .replace(/(?<!["\\])(?:"(?:[^"\\\n]|\\.)*")/g, '""')
+    .replace(/(?<!['\\])'(?:[^'\\\n]|\\.)+'/g, "''");
+}
+
 function persistenceAccessViolation(rel, text) {
   if (rel.startsWith(coreLoopPrefix)) return null;
+  const code = stripStringLiterals(text);
   const patterns = [
     {
       pattern: /\b(?:crate|aether_core)::core_loop::persistence\b/,
@@ -148,8 +266,8 @@ function persistenceAccessViolation(rel, text) {
     },
   ];
   for (const candidate of patterns) {
-    if (!candidate.pattern.test(text)) continue;
-    if (candidate.allowWhen && candidate.allowWhen(rel, text)) continue;
+    if (!candidate.pattern.test(code)) continue;
+    if (candidate.allowWhen && candidate.allowWhen(rel, code)) continue;
     return candidate.label;
   }
   return null;
@@ -345,6 +463,107 @@ if (process.argv.includes('--self-test-test-principal-boundary')) {
   process.exit(0);
 }
 
+/**
+ * P0-4C-B2-A6-P1-R1: the controlled `unsafe` boundary.
+ *
+ * The workspace lint is `unsafe_code = "deny"` (relaxed from `forbid` because
+ * `forbid` cannot be overridden by any `allow`, and Win32 security APIs are
+ * `unsafe fn`). That means the boundary is now a *convention* unless something
+ * enforces it mechanically — this is that something.
+ *
+ * Exactly one file may contain an `unsafe_code` allow:
+ *   crates/aether-platform-windows/src/acl.rs
+ *
+ * The check covers Rust sources (`src`, `tests`, `examples`, `benches`,
+ * `build.rs`) across every crate, plus a Cargo manifest check so the exception
+ * cannot be smuggled in via `[lints]` in a Cargo.toml.
+ */
+export const UNSAFE_ALLOW_MODULE = 'crates/aether-platform-windows/src/acl.rs';
+
+/**
+ * Directories scanned for `unsafe_code` overrides, on top of `src`/`tests`.
+ */
+const UNSAFE_SCAN_SUBDIRS = ['src', 'tests', 'examples', 'benches', 'test'];
+
+/**
+ * Returns a violation message when `rel` is not allowed to relax `unsafe_code`
+ * but its source still does, otherwise `null`.
+ *
+ * Matches any of: `#[allow(unsafe_code)]`, `#![allow(unsafe_code)]`,
+ * `allow(unsafe_code)` with arbitrary inner spacing, and the
+ * `cfg_attr(..., allow(unsafe_code))` form.
+ */
+export function unsafeAllowViolation(rel, source) {
+  if (rel === UNSAFE_ALLOW_MODULE) return null;
+  // Deliberately loose: any mention of `allow(... unsafe_code ...)` in any
+  // spelling counts as a violation, including bare mentions in comments. A
+  // false positive here is cheap (rename a comment); a false negative would
+  // silently defeat the single-module boundary.
+  const pattern = /allow\s*\([^)]*\bunsafe_code\b/;
+  if (!pattern.test(source)) return null;
+  return `${rel} may not relax unsafe_code (only ${UNSAFE_ALLOW_MODULE} may)`;
+}
+
+/**
+ * Returns a violation message when a Cargo.toml relaxes `unsafe_code` above
+ * `deny` outside the workspace root manifest.
+ */
+export function unsafeCargoViolation(rel, text) {
+  // The workspace root manifest is the single place allowed to state the policy.
+  if (rel === 'crates/Cargo.toml') return null;
+  const pattern = /unsafe_code\s*=\s*["'](?:allow|warn|forbid)["']/;
+  if (!pattern.test(text)) return null;
+  return `${rel} may not override the workspace unsafe_code policy`;
+}
+
+/**
+ * Self-test: proves the unsafe guard actually rejects unauthorized overrides.
+ * Run with `--self-test-unsafe-boundary`.
+ */
+function runUnsafeBoundarySelfTest() {
+  const unapproved = 'crates/aether-core/src/lib.rs';
+  const cases = [
+    ['#[allow(unsafe_code)]\nfn f() {}', true],
+    ['#![allow(unsafe_code)]', true],
+    ['# [ allow ( unsafe_code ) ]\nfn f() {}', true],
+    ['#[cfg_attr(test, allow(unsafe_code))]\nmod m;', true],
+    ['#[allow(unsafe_code, clippy::all)]\nfn f() {}', true],
+    ['// allow(unsafe_code) mentioned in a comment', true],
+    ['fn safe() {}', false],
+    ['#[allow(dead_code)]\nfn f() {}', false],
+  ];
+  let failures = 0;
+  for (const [src, shouldViolate] of cases) {
+    const violation = unsafeAllowViolation(unapproved, src) !== null;
+    if (violation !== shouldViolate) {
+      failures += 1;
+      console.error(
+        `unsafe self-test FAILED: expected violation=${shouldViolate} for ${JSON.stringify(src)}`,
+      );
+    }
+  }
+  // The approved module must never be flagged.
+  if (unsafeAllowViolation(UNSAFE_ALLOW_MODULE, '#![allow(unsafe_code)]') !== null) {
+    failures += 1;
+    console.error('unsafe self-test FAILED: approved module was flagged');
+  }
+  // Cargo-level overrides outside the root manifest must be rejected.
+  if (unsafeCargoViolation('crates/aether-core/Cargo.toml', '[lints.rust]\nunsafe_code = "allow"') === null) {
+    failures += 1;
+    console.error('unsafe self-test FAILED: crate Cargo override was accepted');
+  }
+  if (unsafeCargoViolation('crates/Cargo.toml', 'unsafe_code = "deny"') !== null) {
+    failures += 1;
+    console.error('unsafe self-test FAILED: workspace manifest was flagged');
+  }
+  console.log(`unsafe boundary self-test ${failures === 0 ? 'PASS' : `FAIL (${failures})`}`);
+  process.exit(failures === 0 ? 0 : 1);
+}
+
+if (process.argv.includes('--self-test-unsafe-boundary')) {
+  runUnsafeBoundarySelfTest();
+}
+
 function walk(dir, results = []) {
   if (!existsSync(dir)) return results;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -429,6 +648,28 @@ if (cargoMetadata) {
     check(workspacePackageNames.has(required), `workspace is missing ${required}`);
   }
 
+  // TD-02: the AST crate list must match the real Cargo workspace exactly.
+  // Any crate present in the workspace but missing from CONSTRAINED_CRATES (and
+  // not explicitly reviewed in UNCONSTRAINED_CRATES) would silently escape the
+  // AST rules, so it fails closed here instead.
+  const classifiedCrates = new Set([
+    ...CONSTRAINED_CRATES,
+    ...Object.keys(UNCONSTRAINED_CRATES),
+  ]);
+  for (const name of workspacePackageNames) {
+    check(
+      classifiedCrates.has(name),
+      `workspace crate ${name} is not classified for AST boundary checking; ` +
+        'add it to CONSTRAINED_CRATES or record it in UNCONSTRAINED_CRATES with a reason',
+    );
+  }
+  for (const name of CONSTRAINED_CRATES) {
+    check(
+      workspacePackageNames.has(name),
+      `CONSTRAINED_CRATES lists ${name} but it is not a workspace crate`,
+    );
+  }
+
   let policy = null;
   try {
     policy = loadPolicyManifest(
@@ -482,7 +723,7 @@ if (cargoMetadata) {
   failures.push('dependency graph could not be inspected');
 }
 
-function checkAstBoundaries(file) {
+function checkAstBoundaries(file, crateName) {
   const rel = relative(file);
   const argumentsList = [
     'run',
@@ -493,14 +734,17 @@ function checkAstBoundaries(file) {
     archcheckManifest,
     '--',
   ];
-  if (rel.endsWith('/bin/aether-core.rs')) {
-    argumentsList.push('--allow-exit-code', file);
+  // TD-02: the crate's reviewed I/O role selects which capabilities are legal.
+  const role = CRATE_IO_ROLES[crateName];
+  if (role === undefined) {
+    check(false, `${rel}: no I/O role declared for crate ${crateName}`);
+    return;
   }
-  if (rel.endsWith('/bin/export-schema.rs')) {
-    argumentsList.push('--allow-fs', file);
-  }
-  if (rel.endsWith('/core_loop/persistence/store_marker_tests.rs')) {
-    argumentsList.push('--allow-fs', file);
+  argumentsList.push('--role', role);
+  // TD-02: exemptions come from the declarative table so the host and Windows
+  // platform files are checked with the same mechanism as everything else.
+  for (const flag of astExemptionsFor(rel)) {
+    argumentsList.push(flag, file);
   }
   argumentsList.push(file);
 
@@ -527,9 +771,9 @@ for (const file of walkRustFiles('aether-platform-api')) {
   );
 }
 
-for (const crate of ['aether-domain', 'aether-protocol', 'aether-platform-api', 'aether-core']) {
+for (const crate of CONSTRAINED_CRATES) {
   for (const file of walkRustFiles(crate)) {
-    rustSourceFiles.push(file);
+    rustSourceFiles.push({ file, crate });
     const text = readFileSync(file, 'utf8');
     const rel = relative(file);
     check(
@@ -565,8 +809,49 @@ check(
   'a0 must never be a public module',
 );
 
-for (const file of rustSourceFiles) {
-  checkAstBoundaries(file);
+for (const { file, crate } of rustSourceFiles) {
+  checkAstBoundaries(file, crate);
+}
+
+// P0-4C-B2-A6-P1-R1: enforce the controlled unsafe boundary across every crate,
+// including directories the AST walker does not cover.
+for (const crate of [...CONSTRAINED_CRATES, ...Object.keys(UNCONSTRAINED_CRATES ?? {})]) {
+  for (const sub of UNSAFE_SCAN_SUBDIRS) {
+    for (const file of walk(path.join(cratesDir, crate, sub))) {
+      if (!file.endsWith('.rs')) continue;
+      const rel = relative(file);
+      const violation = unsafeAllowViolation(rel, readFileSync(file, 'utf8'));
+      check(!violation, violation ?? 'unauthorized unsafe_code override');
+    }
+  }
+  const buildScript = path.join(cratesDir, crate, 'build.rs');
+  if (existsSync(buildScript)) {
+    const rel = relative(buildScript);
+    const violation = unsafeAllowViolation(rel, readFileSync(buildScript, 'utf8'));
+    check(!violation, violation ?? 'unauthorized unsafe_code override');
+  }
+  const manifest = path.join(cratesDir, crate, 'Cargo.toml');
+  if (existsSync(manifest)) {
+    const rel = relative(manifest);
+    const violation = unsafeCargoViolation(rel, readFileSync(manifest, 'utf8'));
+    check(!violation, violation ?? 'unauthorized unsafe_code policy override');
+  }
+}
+
+// The workspace manifest must state `deny`, and the one approved module must
+// still carry its allow (so the boundary cannot silently disappear).
+{
+  const workspaceManifest = readFileSync(path.join(cratesDir, 'Cargo.toml'), 'utf8');
+  check(
+    /unsafe_code\s*=\s*"deny"/.test(workspaceManifest),
+    'crates/Cargo.toml must set unsafe_code = "deny"',
+  );
+  const approvedPath = path.join(root, UNSAFE_ALLOW_MODULE);
+  check(
+    existsSync(approvedPath) &&
+      /allow\s*\(\s*unsafe_code\s*\)/.test(readFileSync(approvedPath, 'utf8')),
+    `${UNSAFE_ALLOW_MODULE} must remain the single approved unsafe boundary`,
+  );
 }
 
 const tsCoreFiles = walk(path.join(root, 'src', 'core'));

@@ -12,13 +12,14 @@ const tasks = {
   'tasks.demoNote.simulated.one': '列表中有 {count} 个模拟计划。',
   'tasks.demoNote.simulated.other': '列表中有 {count} 个模拟计划。',
 
-  'tasks.embeddedSummary': '{tasks} · {active} 个进行中 · {review} 个待审核',
+  'tasks.embeddedSummary': '{tasks} · {active} 个进行中 · {completed} 个已完成',
   'tasks.count.one': '{count} 个任务',
   'tasks.count.other': '{count} 个任务',
   'tasks.summary.search': '{tasks}匹配“{query}”',
   'tasks.summary.searchInFilter': '{filter} · {tasks}匹配“{query}”',
   'tasks.summary.filtered': '{filter}任务 · {filtered}/{total}',
-  'tasks.summary.all': '{tasks} · {active} 个进行中 · {review} 个待审核 · {completed} 个已完成',
+  'tasks.summary.refreshFailed': '刷新失败',
+  'tasks.summary.all': '{tasks} · {active} 个进行中 · {completed} 个已完成',
 
   'tasks.search.placeholder': '搜索任务、智能体或标签',
   'tasks.search.aria': '搜索任务',
@@ -120,6 +121,35 @@ const tasks = {
   'tasks.events.history.kindStatus': '状态',
   'tasks.events.history.kindLog': '事件',
   'tasks.events.history.reason': '原因：{reason}',
+
+    // P1-2E-B2-6: recovery projection (read-only)
+    'tasks.recovery.section.title': '需要关注的执行',
+    'tasks.recovery.section.description':
+      '从 Core 实时读取的恢复状态。标记为需要人工判定的运行，表示 Core 无法确认其结果。',
+    'tasks.recovery.section.refresh': '刷新',
+    'tasks.recovery.section.loading': '正在读取执行记录...',
+    'tasks.recovery.section.empty': '当前任务没有可展示的执行记录。',
+
+    'tasks.recovery.title': '恢复',
+    'tasks.recovery.state.outcomeUnknown': '需要人工判定',
+    'tasks.recovery.state.retryAuthorized': '已授权重试',
+    'tasks.recovery.state.unrecognized': '未知恢复状态',
+    'tasks.recovery.state.none': '无待处理的恢复',
+    'tasks.recovery.explain.outcomeUnknown':
+      'Core 无法确认该运行的最终结果。系统不会自动重试，需要人工判定发生了什么。',
+    'tasks.recovery.explain.retryAuthorized':
+      '人工已授权重试。此处仅记录授权，运行不会被自动重新启动。',
+    'tasks.recovery.explain.unrecognized':
+      '该运行携带本版本无法识别的恢复状态，此处原样展示，不视为正常。',
+    'tasks.recovery.explain.none': '该运行没有待处理的恢复决策。',
+    'tasks.recovery.field.status': '状态',
+    'tasks.recovery.field.revision': '版本号',
+    'tasks.recovery.field.attempt': '执行尝试',
+    'tasks.recovery.field.attemptNone': '无',
+    'tasks.recovery.field.recoveryState': '恢复状态',
+    'tasks.recovery.field.recoveryStateNone': '无',
+    'tasks.recovery.field.failureCode': '失败码',
+    'tasks.recovery.readOnlyNote': '只读视图。本版本不提供对未决运行做出决策的操作。',
 } satisfies Record<keyof TasksMessages, string>;
 
 export default tasks;

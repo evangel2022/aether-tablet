@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion';
 import { FlaskConical, RotateCcw, SearchX, Sparkles } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TaskDetailSheet } from '@/components/tasks/TaskDetailSheet';
 import { TaskRow } from '@/components/tasks/TaskRow';
 import { TaskToolbar, type TaskFilter } from '@/components/tasks/TaskToolbar';
@@ -55,14 +55,28 @@ function matchesQuery(
   return [
     tr(task.title),
     tr(task.description),
-    tr(agent.name),
-    tr(agent.shortName),
+    // An unknown agent contributes its raw id, so searching for `b26u-agent`
+    // still finds the task even though no display name exists for it.
+    agent ? tr(agent.name) : task.agentId,
+    agent ? tr(agent.shortName) : '',
     ...task.tags.map((tag) => tr(tag)),
   ].some((value) => value.toLowerCase().includes(needle));
 }
 
 export function TasksPage({ embedded = false }: { embedded?: boolean }) {
-  const { tasks, startTask, cancelTask } = useTaskEngine();
+  const {
+    tasks,
+    startTask,
+    cancelTask,
+    cancelTaskViaBackend,
+    refresh,
+    getTaskViaBackend,
+    loading,
+    backendError,
+    actionError: backendActionError,
+    clearActionError,
+    backendKind,
+  } = useTaskEngine();
   const { t, tr } = useI18n();
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [query, setQuery] = useState('');
@@ -70,6 +84,17 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  /**
+   * Detail-read sequencing (independent of the engine's list `requestSeq`).
+   *
+   * Opening A then B issues two reads. The browser may resolve them in any
+   * order, so every read carries a ticket and only the newest ticket may
+   * update the sheet. Invalidating the ticket (close, unmount, or a new open)
+   * makes any still-pending response a no-op.
+   */
+  const detailSeq = useRef(0);
+  const detailTicket = useRef(0);
 
   const counts = useMemo<Record<TaskFilter, number>>(() => {
     const next: Record<TaskFilter, number> = {
@@ -87,8 +112,9 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
     return next;
   }, [tasks]);
 
-  /* Keep source order — the demo library is pre-grouped, and the Command Center
-     prepends new simulated plans so they surface at the top of the list. */
+  /* P0-7.7: in core mode the engine already holds Tasks newest-first (see
+     `refresh` in task-engine), so the source order is the display order. Demo
+     fixtures keep their authored order, which the Command Center prepends to. */
   const filteredTasks = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return tasks
@@ -137,12 +163,58 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
   /* The primary creation entry point opens the task dialog. */
   const openNewPlan = () => setCreateOpen(true);
 
+  /**
+   * Invalidate every in-flight detail read.
+   *
+   * Called when the sheet closes, when a different task is opened, and on
+   * unmount. Any response that is still pending afterwards is ignored, so it
+   * can neither reopen the sheet nor overwrite a newer selection.
+   */
+  const invalidateDetailReads = useCallback(() => {
+    detailTicket.current = ++detailSeq.current;
+  }, []);
+
+  /** Drop in-flight reads when the page goes away. */
+  useEffect(() => invalidateDetailReads, [invalidateDetailReads]);
+
+  /**
+   * Open the detail sheet for a task and refresh it from the selected backend.
+   *
+   * The row we already have is shown immediately; the backend response replaces
+   * it only if that read is still the newest one. A stale response — because a
+   * newer task was opened, the sheet was closed, or the page unmounted — is
+   * discarded and changes nothing.
+   */
   const openTask = (task: TaskRecord) => {
     setSelectedTask(task);
     setSheetOpen(true);
+    // A new open supersedes every earlier read.
+    const ticket = ++detailSeq.current;
+    detailTicket.current = ticket;
+    // P0-7.1: a locally-simulated Task has no counterpart in the Core Host, so
+    // re-reading it from the backend can only fail with `TASK_NOT_FOUND`. The
+    // sheet already holds the full record, so skip the read rather than
+    // surfacing an error the user cannot act on. Host-backed Tasks still
+    // refresh as before.
+    if (task.hostBacked !== true) return;
+    // `isCurrent` makes the engine itself reject a stale success or failure, so
+    // a superseded read cannot publish an error banner either.
+    void getTaskViaBackend(task.id, () => ticket === detailTicket.current).then((fresh) => {
+      if (ticket !== detailTicket.current) return;
+      if (fresh) setSelectedTask(fresh);
+    });
   };
 
-  const closeSheet = () => setSheetOpen(false);
+  /**
+   * Close the sheet and discard any in-flight detail read.
+   *
+   * Without the invalidation a slow response could re-populate `selectedTask`
+   * after the user closed the sheet.
+   */
+  const closeSheet = () => {
+    invalidateDetailReads();
+    setSheetOpen(false);
+  };
 
   /* The detail sheet must show live state from the authoritative store. */
   const liveSelectedTask = selectedTask
@@ -150,17 +222,48 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
     : null;
 
   const handleStart = (taskId: string) => {
+    clearActionError();
     setActionError(null);
     if (!startTask(taskId)) {
+      // In core mode `startTask` refuses and sets a backend action error; do not
+      // overwrite it with a generic message.
+      if (backendKind === 'demo') setActionError(t('tasks.events.failed'));
+    }
+  };
+
+  /**
+   * Stop a Task.
+   *
+   * P0-7.4: in core mode the stop must reach the Rust Host, which records a
+   * real cancelled terminal state. The local cancelTask is the demo
+   * executor and is only correct when the demo backend owns the Task.
+   */
+  const handleCancel = (taskId: string) => {
+    clearActionError();
+    setActionError(null);
+    if (backendKind === 'core') {
+      void cancelTaskViaBackend(taskId).then((record) => {
+        if (record === null) setActionError(t('tasks.events.failed'));
+      });
+      return;
+    }
+    if (!cancelTask(taskId)) {
       setActionError(t('tasks.events.failed'));
     }
   };
 
-  const handleCancel = (taskId: string) => {
+  /**
+   * Refresh entry: re-read the list from the selected backend.
+   *
+   * On failure the already-displayed tasks are retained; `refresh` reports the
+   * error and the banner above shows it.
+   */
+  const handleRefresh = () => {
+    clearActionError();
     setActionError(null);
-    if (!cancelTask(taskId)) {
-      setActionError(t('tasks.events.failed'));
-    }
+    void refresh().catch(() => {
+      /* error already surfaced through backendError */
+    });
   };
 
   const closeCreate = () => setCreateOpen(false);
@@ -189,7 +292,7 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
         {embedded ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <DemoBadge />
+              {backendKind === 'demo' ? <DemoBadge /> : null}
               <span className="text-[10.5px] font-medium text-muted">
                 {t('tasks.embeddedSummary', {
                   tasks: formatTaskCount(t, counts.all),
@@ -214,7 +317,16 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
               description={t('tasks.description')}
               actions={
                 <>
-                  <DemoBadge />
+                  {backendKind === 'demo' ? <DemoBadge /> : null}
+                  <Button
+                    variant="secondary"
+                    data-testid="tasks-refresh"
+                    onClick={handleRefresh}
+                    disabled={loading}
+                    leadingIcon={<RotateCcw className={cn('size-3.5', loading && 'animate-spin')} />}
+                  >
+                    {t('common.retry')}
+                  </Button>
                   <Button
                     data-testid="tasks-new-plan"
                     leadingIcon={<Sparkles className="size-3.5" />}
@@ -226,6 +338,23 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
               }
             />
 
+            {/* Backend read/action failures are surfaced, never masked. */}
+            {backendError || backendActionError ? (
+              <p
+                role="alert"
+                data-testid="tasks-backend-error"
+                className="mt-3 rounded-[12px] border border-danger/25 bg-danger/[0.04] px-3 py-2 text-[11px] leading-relaxed text-danger"
+              >
+                {backendError
+                  ? `${t('tasks.summary.refreshFailed')}: ${backendError}`
+                  : backendActionError}
+              </p>
+            ) : null}
+
+            {/* P0-7.3: the demo/simulation note only applies when the demo
+                dataset is the source of truth. In core mode the list is real
+                Host data, so showing it would misreport the product. */}
+            {backendKind === 'demo' ? (
             <div className="mt-4 flex items-start gap-2 rounded-[14px] border border-line/[0.06] bg-line/[0.02] px-3 py-2 text-[10.5px] leading-relaxed text-muted">
               <FlaskConical
                 className="mt-0.5 size-3 shrink-0"
@@ -244,6 +373,7 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
                   : null}
               </p>
             </div>
+            ) : null}
           </>
         )}
 

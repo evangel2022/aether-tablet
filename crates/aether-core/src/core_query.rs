@@ -8,6 +8,58 @@ use std::fmt;
 
 use crate::core_loop::{TaskEventPage, TaskPage, TaskPageQuery, TaskQueryItem};
 
+/// P1-2E-B2-6: the recovery projection of one AgentRun.
+///
+/// These are the columns a reader needs to tell "this run finished" from
+/// "this run is waiting for a person". They live beside the domain `AgentRun`
+/// rather than inside it: the domain type models the lifecycle, and nothing in
+/// the lifecycle depends on the recovery marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunRecoverySnapshot {
+    pub agent_run_id: String,
+    /// The stored marker: `outcome_unknown`, `retry_authorized`, or `None`.
+    pub recovery_state: Option<String>,
+    /// The attempt this run currently names, if any.
+    pub attempt_id: Option<String>,
+}
+
+/// P1-2E-B2-7: one recorded recovery decision, as the history reader sees it.
+///
+/// Mirrors the `agent_run_recovery` row one-for-one. `evidence_json` is passed
+/// through untouched: the Core does not interpret it, and neither should any
+/// consumer treat its contents as verified fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryDecisionSnapshot {
+    pub recovery_id: String,
+    pub attempt_id: Option<String>,
+    pub from_status: String,
+    pub to_status: String,
+    /// `automatic` or `human`.
+    pub actor: String,
+    pub decision: String,
+    pub reason: String,
+    /// Raw evidence JSON, if the decision recorded any.
+    pub evidence_json: Option<String>,
+    /// The stored operator string. Never a user identity: see
+    /// [`crate::core_loop::agent_run_recovery::LOCAL_OPERATOR`].
+    pub operator: String,
+    pub from_revision: u64,
+    pub decided_at_ms: u64,
+}
+
+/// P1-2E-B2-7: the read-only decision history of one AgentRun.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunRecoveryHistorySnapshot {
+    pub agent_run_id: String,
+    pub task_id: String,
+    /// Newest first, at most `RECOVERY_HISTORY_LIMIT` entries. May be empty: a
+    /// run under recovery can legitimately have no decision recorded yet.
+    pub decisions: Vec<RecoveryDecisionSnapshot>,
+    /// True when the read returned exactly the cap, so the caller must not
+    /// present the list as complete.
+    pub truncated: bool,
+}
+
 /// Read-only runtime query request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryRequest {
@@ -19,6 +71,29 @@ pub enum QueryRequest {
     Snapshot { page_size: Option<u32> },
     /// Fetch the persisted event history of one Task.
     TaskEvents { task_id: String, limit: Option<u32> },
+    /// P1-2C: fetch one AgentRun by id.
+    AgentRun { agent_run_id: String },
+    /// P1-2C: fetch every AgentRun of one Task, oldest first.
+    AgentRunsForTask { task_id: String },
+    /// P1-2C: fetch every AgentRun in one status, oldest first.
+    AgentRunsByStatus { status: aether_agent::AgentRunStatus },
+    /// P1-2E-B2-4B: is this AgentRun currently held by the execution worker?
+    ///
+    /// The answer lives in the runtime loop's in-memory single-flight slot, not
+    /// in the database, so a human recovery decision cannot infer it from a
+    /// revision alone.
+    AgentRunInFlight { agent_run_id: String },
+    /// P1-2E-B2-6: the recovery columns of one AgentRun.
+    ///
+    /// The domain `AgentRun` type deliberately does not carry `recovery_state`
+    /// or `attempt_id`, so a reader that needs to show whether a run is waiting
+    /// for a human asks for them here instead of widening the domain model.
+    AgentRunRecovery { agent_run_id: String },
+    /// P1-2E-B2-7: the recorded recovery decisions of one AgentRun, newest first.
+    ///
+    /// Read-only. Serving this never writes an audit row and never changes run
+    /// state.
+    AgentRunRecoveryHistory { agent_run_id: String },
 }
 
 /// Typed result of a read-only runtime query.
@@ -28,7 +103,25 @@ pub enum QueryResponse {
     Tasks(TaskPage),
     Snapshot(TaskPage),
     TaskEvents(TaskEventPage),
+    /// P1-2C: one AgentRun, or `None` when it does not exist.
+    AgentRun(Option<aether_agent::AgentRun>),
+    /// P1-2C: every AgentRun of one Task, oldest first.
+    AgentRuns(Vec<aether_agent::AgentRun>),
+    /// P1-2E-B2-4B: whether the worker currently holds that AgentRun.
+    AgentRunInFlight(bool),
+    /// P1-2E-B2-6: the recovery columns of one AgentRun.
+    ///
+    /// `None` when the run does not exist. `recovery_state` is the stored
+    /// marker (for example `outcome_unknown`); `attempt_id` is the attempt the
+    /// run currently names, if any.
+    AgentRunRecovery(Option<AgentRunRecoverySnapshot>),
+    /// P1-2E-B2-7: the recorded recovery decisions of one AgentRun.
+    ///
+    /// `None` when the run does not exist. An existing run with no decisions
+    /// yields `Some` with an empty `decisions` list.
+    AgentRunRecoveryHistory(Option<AgentRunRecoveryHistorySnapshot>),
 }
+
 use crate::persistent_core::PersistentCore;
 
 /// Typed failure of a read-only Core query.

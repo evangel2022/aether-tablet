@@ -2,6 +2,7 @@ import common from './common';
 import shell from './shell';
 import home from './home';
 import command from './command';
+import assistant from './assistant';
 import agents from './agents';
 import tasks from './tasks';
 import apps from './apps';
@@ -16,6 +17,7 @@ export const enUS = {
   ...shell,
   ...home,
   ...command,
+  ...assistant,
   ...agents,
   ...tasks,
   ...apps,

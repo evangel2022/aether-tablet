@@ -35,6 +35,13 @@ pub enum PersistenceError {
     NotInitialized,
     /// The system was already initialized with different immutable values.
     AlreadyInitialized,
+    /// The database carries business data but no durable identity record, so a
+    /// caller-supplied `system_id` cannot be proven to be the historical one.
+    ///
+    /// P0-4C-B2-A6-P1-R2: this state is never auto-repaired. Binding the caller's
+    /// identity here would silently attribute existing data to a system that may
+    /// not own it, so initialization fails closed instead.
+    IdentityUnbound(String),
     /// A backup failed or could not be verified.
     BackupFailed(String),
     /// The SQLite COMMIT result could not be established. The Store is
@@ -120,6 +127,10 @@ impl fmt::Display for PersistenceError {
             Self::AlreadyInitialized => {
                 write!(formatter, "persistence system is already initialized")
             }
+            Self::IdentityUnbound(reason) => write!(
+                formatter,
+                "persistence system identity cannot be established: {reason}"
+            ),
             Self::BackupFailed(message) => write!(formatter, "backup failed: {message}"),
             Self::CommitOutcomeUnknown(message) => {
                 write!(formatter, "commit outcome is unknown: {message}")

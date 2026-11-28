@@ -20,10 +20,17 @@ path = "src/main.rs"
 # P2.2.3-R1: enables the test-only close-failure entry in the b4c-child
 # harness binary. Never enabled for the production host binary.
 test-close-failure = ["aether-core/test-close-failure"]
+# P1-2E-B2-5: forwards the blocking-agent-executor injection to the Core so the
+# B2-5 harness binaries can hold an attempt in flight. Never enabled for the
+# production host binary.
+agent-executor-injection = ["aether-core/agent-executor-injection"]
 
 [dependencies]
 aether-core = { path = "../aether-core" }
 aether-domain = { path = "../aether-domain" }
+# P1-2C: AgentRun status parsing for the HTTP DTO layer. The Host still has no
+# persistence or execution access: it only names the lifecycle enum.
+aether-agent = { path = "../aether-agent" }
 aether-platform-api = { path = "../aether-platform-api" }
 aether-platform-windows = { path = "../aether-platform-windows" }
 aether-protocol = { path = "../aether-protocol" }

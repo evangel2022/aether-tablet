@@ -10,6 +10,7 @@ use super::persistence::test_platform::TestPlatform;
 use super::persistence::{Store, TaskState};
 use super::task_command::{
     is_valid_transition, CommandOrigin, TaskCommand, TaskCommandError, TaskCommandProcessor,
+    TASK_OUTBOX_DESTINATION,
 };
 use crate::core_gate::CoreQuarantineGate;
 use crate::core_loop::persistence::process_owner::ProcessWriterOwner;
@@ -107,19 +108,23 @@ fn p23_creation_succeeds_and_is_readable() {
 }
 
 #[test]
-fn p23_creation_emits_one_event_and_one_outbox_row() {
+fn p23_creation_emits_one_event_and_no_outbox_row() {
     let (mut store, processor, _platform) = fixture("create-event");
     processor
         .execute(&mut store, &create_command("task-1", "k1"), 1_000)
         .expect("create");
+    // The domain fact is persisted…
     let events = store.journal_events().expect("events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_type, "task.created");
     assert_eq!(events[0].aggregate_type, "task");
     assert_eq!(events[0].aggregate_id, "task-1");
+    // …but it is NOT dispatchable, so it creates no delivery obligation.
     let outbox = store.outbox_entries().expect("outbox");
-    assert_eq!(outbox.len(), 1);
-    assert_eq!(outbox[0].delivery_status, "pending");
+    assert!(
+        outbox.is_empty(),
+        "a non-dispatchable task.created event must not create an outbox row, got {outbox:?}"
+    );
 }
 
 #[test]
@@ -163,7 +168,7 @@ fn p23_invalid_transition_rejected_without_mutation() {
     assert_eq!(task.status, "queued");
     assert_eq!(task.revision, 1);
     assert_eq!(store.journal_events().expect("events").len(), 1);
-    assert_eq!(store.outbox_entries().expect("outbox").len(), 1);
+    assert!(store.outbox_entries().expect("outbox").is_empty());
     assert!(store
         .lookup_idempotency("aether.task", "k2")
         .expect("lookup")
@@ -238,7 +243,10 @@ fn p23_identical_create_replay_returns_original_response() {
     assert_eq!(second.response_json, first.response_json);
     assert_eq!(second.revision, first.revision);
     assert_eq!(store.journal_events().expect("events").len(), 1);
-    assert_eq!(store.outbox_entries().expect("outbox").len(), 1);
+    assert!(
+        store.outbox_entries().expect("outbox").is_empty(),
+        "replay must not create a delivery intent either"
+    );
 }
 
 #[test]
@@ -258,7 +266,15 @@ fn p23_identical_transition_replay_returns_original_response() {
     assert_eq!(second.response_json, first.response_json);
     // create + transitioned + execution_requested must not grow on replay.
     assert_eq!(store.journal_events().expect("events").len(), 3);
-    assert_eq!(store.outbox_entries().expect("outbox").len(), 3);
+    // Only the execution intent carries an obligation; the two journal-only
+    // events (created, transitioned) must not.
+    let outbox = store.outbox_entries().expect("outbox");
+    assert_eq!(
+        outbox.len(),
+        1,
+        "only task.execution should be dispatchable, got {outbox:?}"
+    );
+    assert!(outbox.iter().all(|row| row.destination != TASK_OUTBOX_DESTINATION));
 }
 
 #[test]

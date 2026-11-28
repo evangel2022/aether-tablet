@@ -1,4 +1,4 @@
-import { Code2, PenLine, Search } from 'lucide-react';
+import { Code2, PenLine, Search, UserRound } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useI18n } from '@/i18n';
 import { cn } from '@/lib/cn';
@@ -40,7 +40,13 @@ const dotSize = {
 };
 
 interface AgentAvatarProps {
-  agent: Agent;
+  /**
+   * The agent to depict, or `undefined` when the id is not in this app's static
+   * registry (a task created by a real Host carries whatever `agent_id` the Host
+   * assigned). An absent agent renders a neutral "unknown" avatar: no name, no
+   * tone, no status is invented for it.
+   */
+  agent: Agent | undefined;
   size?: keyof typeof sizes;
   showStatus?: boolean;
   className?: string;
@@ -53,7 +59,33 @@ export function AgentAvatar({
   className,
 }: AgentAvatarProps) {
   const { t } = useI18n();
-  const Icon = iconById[agent.id];
+
+  // Unknown agent: a neutral placeholder. It deliberately shows no glyph that
+  // would imply a capability and no status dot, because neither is known.
+  if (!agent) {
+    return (
+      <span
+        className={cn('relative inline-flex shrink-0', className)}
+        data-unknown-agent="true"
+        aria-hidden
+      >
+        <span
+          className={cn(
+            'inline-flex items-center justify-center bg-gradient-to-br from-[#e9edf3] via-[#dde3ec] to-[#cdd6e2] shadow-[0_1px_0_rgb(255_255_255/0.5)_inset,0_5px_12px_-8px_rgb(15_30_55/0.45)] ring-1 ring-inset ring-white/45 dark:from-[#333b47] dark:via-[#2b323d] dark:to-[#232932]',
+            sizes[size],
+          )}
+        >
+          <UserRound
+            className="text-[#8d9aae] dark:text-[#9aa7ba]"
+            strokeWidth={1.7}
+            aria-hidden
+          />
+        </span>
+      </span>
+    );
+  }
+
+  const Icon = iconById[agent.id] ?? UserRound;
   const tone = toneStyles[agent.tone];
   const statusLabel =
     agent.status === 'working'

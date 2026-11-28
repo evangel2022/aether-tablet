@@ -59,10 +59,22 @@ export function DemoDataProvider({
   children,
   tasks,
   appendTask,
+  backendKind = 'demo',
+  createHostTask,
 }: {
   children: ReactNode;
   tasks: TaskRecord[];
   appendTask: (task: TaskRecord) => void;
+  /**
+   * P0-7.1: the Command Center produces a purely local simulation. In core
+   * mode that simulation has no counterpart in the Rust Host, so appending it
+   * to the Task list would put a task on screen whose id the Host has never
+   * heard of — opening it then fails with TASK_NOT_FOUND. The append is
+   * therefore limited to demo mode.
+   */
+  backendKind?: 'demo' | 'core';
+  /** P0-7.3: submit a confirmed plan to the active backend. */
+  createHostTask?: (input: { title: string; description: string }) => Promise<boolean>;
 }) {
   const [memories, setMemories] = useState<MemoryItem[]>(() =>
     cloneMemories(INITIAL_MEMORIES),
@@ -101,6 +113,8 @@ export function DemoDataProvider({
   /* A completed simulation appends an explicitly-labelled demo task. */
   useEffect(() => {
     if (!activeRun || activeRun.status !== 'ready') return;
+    // P0-7.1: never fabricate a Task while the Host is the source of truth.
+    if (backendKind === 'core') return;
     if (finalizedRuns.current.has(activeRun.id)) return;
     finalizedRuns.current.add(activeRun.id);
 
@@ -119,7 +133,13 @@ export function DemoDataProvider({
       title: activeRun.resultTitle,
       description: translateAll('command.task.description', { prompt: shortPrompt }),
       agentId: activeRun.agentId,
-      status: 'review',
+      // P0-7.2: this Task is the *finished* record of a Command Center
+      // simulation — its progress is 100 and every step is already `done`. It
+      // used to be labelled `review`, which implied a human approval step that
+      // does not exist for ordinary Tasks and made the list show a misleading
+      // "needs review" badge. It is a completed simulation, so it is recorded
+      // as one.
+      status: 'completed',
       priority: 'medium',
       progress: 100,
       updatedAt: translateAll('common.justNow'),
@@ -144,13 +164,18 @@ export function DemoDataProvider({
     };
 
     const notificationTitle = translateAll('command.notification.title');
+    // Demo runs use the static agents, but guard anyway: an unknown id must not
+    // crash the demo data pipeline. The raw id is shown instead of a fake name.
+    const agentName = agent
+      ? agent.name
+      : { 'zh-CN': activeRun.agentId, 'en-US': activeRun.agentId };
     const notificationBody = {
       'zh-CN': translate('zh-CN', 'command.notification.body', {
-        agent: agent.name['zh-CN'],
+        agent: agentName['zh-CN'],
         title: shortTitle['zh-CN'],
       }),
       'en-US': translate('en-US', 'command.notification.body', {
-        agent: agent.name['en-US'],
+        agent: agentName['en-US'],
         title: shortTitle['en-US'],
       }),
     };
@@ -167,24 +192,39 @@ export function DemoDataProvider({
       },
       ...current,
     ]);
-  }, [activeRun, appendTask]);
+  }, [activeRun, appendTask, backendKind]);
 
-  const runCommand = useCallback((prompt: string): CommandRun | null => {
-    const trimmed = prompt.trim();
-    if (!trimmed) return null;
+  const runCommand = useCallback(
+    (prompt: string): CommandRun | null => {
+      const trimmed = prompt.trim();
+      if (!trimmed) return null;
 
-    setActiveRun((current) => {
-      if (!current || current.status !== 'running') return current;
-      return { ...current, status: 'cancelled' };
-    });
+      setActiveRun((current) => {
+        if (!current || current.status !== 'running') return current;
+        return { ...current, status: 'cancelled' };
+      });
 
-    const run = buildCommandRun(trimmed);
-    setCommandHistory((current) =>
-      [run, ...current.filter((item) => item.id !== run.id)].slice(0, 4),
-    );
-    setActiveRun(run);
-    return run;
-  }, []);
+      const run = buildCommandRun(trimmed);
+      setCommandHistory((current) =>
+        [run, ...current.filter((item) => item.id !== run.id)].slice(0, 4),
+      );
+      setActiveRun(run);
+
+      // P0-7.3: in `core` mode the Task must be created by the Rust Host, so it
+      // enters the real execution queue and shows up in the Task list. The
+      // local `run` above is only the immediate UI feedback for the narrative
+      // steps; it is never mistaken for a Task.
+      if (backendKind === 'core' && createHostTask) {
+        void createHostTask({
+          title: run.resultTitle['en-US'] || run.resultTitle['zh-CN'],
+          description: trimmed,
+        });
+      }
+
+      return run;
+    },
+    [backendKind, createHostTask],
+  );
 
   const cancelActiveRun = useCallback(() => {
     setActiveRun((current) =>

@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use crate::core_loop::persistence::execution_result::{
-    ExecutionCommit, ExecutionResultIdentity, ExecutionResultOutcome,
+    ExecutionCommit, ExecutionResultIdentity, ExecutionResultOutcome, ExecutionResultRejection,
 };
 use crate::core_loop::persistence::{PersistenceError, Store};
 use crate::core_loop::task_command::{TASK_EXECUTION_DESTINATION, TASK_EXECUTION_REQUESTED_EVENT};
@@ -34,6 +34,9 @@ pub struct ExecutionRequest {
     pub lease_generation: u64,
     /// Bounded wall-clock budget for this attempt.
     pub deadline: Duration,
+    /// Wall-clock start of this attempt, used as the step timestamp base so
+    /// persisted step times are stable and attributable to the dispatch.
+    pub started_at_ms: u64,
 }
 
 /// Typed execution result.
@@ -45,6 +48,102 @@ pub enum ExecutionOutcome {
     },
     /// The deterministic workload exceeded its own bounded budget.
     TimedOut,
+}
+
+/// Status of one executed step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionStepStatus {
+    /// Recorded before the step's work runs.
+    Started,
+    Succeeded,
+    Failed,
+}
+
+impl ExecutionStepStatus {
+    /// Stable wire label. Kept lowercase to match the existing event vocabulary.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One durable record of a single execution step.
+///
+/// P0-6: this is the unit the Runtime persists. It is produced by the executor
+/// so that the *executor* decides what happened, and only the Store commits it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionStepRecord {
+    pub step_id: String,
+    pub task_id: String,
+    /// 1-based position within the plan.
+    pub step_order: u32,
+    pub step_name: String,
+    pub status: ExecutionStepStatus,
+    pub input_summary: String,
+    pub output_summary: String,
+    pub started_at_ms: u64,
+    pub completed_at_ms: Option<u64>,
+    /// Diagnostic reason, present only for a failed step.
+    pub error: Option<String>,
+}
+
+impl ExecutionStepRecord {
+    /// Serialise as the `payload_json` of a step event.
+    ///
+    /// Hand-assembled so the Core crate keeps no serde dependency for this
+    /// module and the shape stays byte-stable for tests.
+    #[must_use]
+    pub fn to_payload_json(&self) -> String {
+        let escape = |value: &str| {
+            let mut out = String::with_capacity(value.len() + 2);
+            for ch in value.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push(' '),
+                    c => out.push(c),
+                }
+            }
+            out
+        };
+        let completed = match self.completed_at_ms {
+            Some(value) => value.to_string(),
+            None => "null".to_owned(),
+        };
+        let error = match &self.error {
+            Some(value) => format!("\"{}\"", escape(value)),
+            None => "null".to_owned(),
+        };
+        format!(
+            "{{\"step_id\":\"{}\",\"task_id\":\"{}\",\"step_order\":{},\"step_name\":\"{}\",\
+             \"input_summary\":\"{}\",\"status\":\"{}\",\"started_at_ms\":{},\
+             \"completed_at_ms\":{completed},\"output_summary\":\"{}\",\"error\":{error}}}",
+            escape(&self.step_id),
+            escape(&self.task_id),
+            self.step_order,
+            escape(&self.step_name),
+            escape(&self.input_summary),
+            self.status.label(),
+            self.started_at_ms,
+            escape(&self.output_summary),
+        )
+    }
+}
+
+/// Full result of one execution attempt, including its step trail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionRecord {
+    pub outcome: ExecutionOutcome,
+    pub steps: Vec<ExecutionStepRecord>,
+    /// Deterministic digest of the whole attempt, e.g. `3/3:succeeded`.
+    pub result_summary: String,
 }
 
 /// Typed executor failure (never a business-state mutation).
@@ -62,8 +161,48 @@ impl std::fmt::Display for ExecutionError {
 impl std::error::Error for ExecutionError {}
 
 /// The executor boundary.
-pub trait Executor {
+///
+/// # P1-1C-FIX: this is the supported external extension point
+///
+/// `aether-core` owns Task state. An `Executor` only *performs* work and returns
+/// what happened; the Runtime decides whether that becomes a committed Task
+/// transition. An implementor receives [`ExecutionRequest`] and returns
+/// [`ExecutionOutcome`] / [`ExecutionRecord`] — never a `Store`, a SQLite
+/// connection, an Outbox row, or a Task revision.
+///
+/// `Send + Sync + 'static` is required because the owning `RuntimeLoop` is moved
+/// onto the Core loop thread (`http_host` spawns it) and the executor travels
+/// with it. No `Debug` bound is imposed so existing implementors keep compiling
+/// unchanged; `RuntimeLoop`'s `Debug` is written by hand instead.
+///
+/// The result still flows through the existing dispatch path:
+/// `dispatch_pending` → `execute_with_steps` → lease/revision checks →
+/// `Store::commit_execution_result_with_steps`. Nothing here lets an executor
+/// commit Task state itself.
+pub trait Executor: Send + Sync + 'static {
     fn execute(&self, request: &ExecutionRequest) -> Result<ExecutionOutcome, ExecutionError>;
+
+    /// Execute and return the full step trail.
+    ///
+    /// P0-6: the Runtime persists what this returns. The default implementation
+    /// wraps a single-step execution so every existing executor keeps working;
+    /// `DeterministicLocalExecutor` overrides it with a real multi-step plan.
+    fn execute_with_steps(
+        &self,
+        request: &ExecutionRequest,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        let outcome = self.execute(request)?;
+        let summary = match &outcome {
+            ExecutionOutcome::Succeeded => "1/1:succeeded".to_owned(),
+            ExecutionOutcome::Failed { .. } => "1/1:failed".to_owned(),
+            ExecutionOutcome::TimedOut => "1/1:timed_out".to_owned(),
+        };
+        Ok(ExecutionRecord {
+            outcome,
+            steps: Vec::new(),
+            result_summary: summary,
+        })
+    }
 }
 
 /// Deterministic in-process workload.
@@ -78,26 +217,139 @@ pub struct DeterministicLocalExecutor;
 
 impl Executor for DeterministicLocalExecutor {
     fn execute(&self, request: &ExecutionRequest) -> Result<ExecutionOutcome, ExecutionError> {
+        Ok(self.execute_with_steps(request)?.outcome)
+    }
+
+    /// Deterministic multi-step plan.
+    ///
+    /// The plan has a fixed shape so tests and the UI can assert on it exactly:
+    ///
+    /// | # | step              | input_summary       | output_summary        |
+    /// |---|-------------------|---------------------|-----------------------|
+    /// | 1 | `validate_input`  | task id + revision  | `validated`           |
+    /// | 2 | `compute_plan`    | expected revision   | `plan:<n> steps`      |
+    /// | 3 | `apply_result`    | plan digest         | `applied`             |
+    ///
+    /// Failure injection is deterministic and derived from the Task id, exactly
+    /// like the single-step version:
+    /// - id contains `"fail"`  → step 2 fails (`deterministic failure fixture`)
+    /// - id contains `"slow"`  → step 3 reports the budget was exceeded
+    ///
+    /// No host process, file, network or clock beyond the bounded budget is
+    /// touched; the work is integer arithmetic.
+    fn execute_with_steps(
+        &self,
+        request: &ExecutionRequest,
+    ) -> Result<ExecutionRecord, ExecutionError> {
         let started = Instant::now();
-        // Deterministic, side-effect free workload bounded by the request budget.
-        let mut checksum: u64 = 0;
-        for index in 0..1_000_u64 {
-            checksum = checksum.wrapping_add(index ^ request.expected_task_revision);
-            if started.elapsed() > request.deadline {
-                return Ok(ExecutionOutcome::TimedOut);
+        let hint = request.task_id.to_ascii_lowercase();
+        let now_ms = |offset: u64| request.started_at_ms.saturating_add(offset);
+
+        let plan: [(&str, &str, &str); 3] = [
+            ("validate_input", "task id + expected revision", "validated"),
+            ("compute_plan", "expected revision", "plan:3 steps"),
+            ("apply_result", "plan digest", "applied"),
+        ];
+
+        let mut steps = Vec::with_capacity(plan.len());
+        let mut outcome = ExecutionOutcome::Succeeded;
+        let mut completed_count: u32 = 0;
+
+        for (index, (name, input_summary, output_summary)) in plan.iter().enumerate() {
+            let order = index as u32 + 1;
+            let step_id = format!("{}-step-{}", request.task_id, order);
+
+            // Bounded deterministic work per step.
+            let mut checksum: u64 = 0;
+            for tick in 0..1_000_u64 {
+                checksum = checksum.wrapping_add(tick ^ request.expected_task_revision);
+                if started.elapsed() > request.deadline {
+                    let record = ExecutionStepRecord {
+                        step_id,
+                        task_id: request.task_id.clone(),
+                        step_order: order,
+                        step_name: (*name).to_owned(),
+                        status: ExecutionStepStatus::Failed,
+                        input_summary: (*input_summary).to_owned(),
+                        output_summary: "budget exceeded".to_owned(),
+                        started_at_ms: now_ms(order as u64),
+                        completed_at_ms: Some(now_ms(order as u64)),
+                        error: Some("execution budget exceeded".to_owned()),
+                    };
+                    steps.push(record);
+                    outcome = ExecutionOutcome::TimedOut;
+                    return Ok(ExecutionRecord {
+                        outcome,
+                        result_summary: format!("{completed_count}/3:timed_out"),
+                        steps,
+                    });
+                }
+            }
+            let _ = checksum;
+
+            // Deterministic failure injection.
+            let failure = if hint.contains("fail") && order == 2 {
+                Some("deterministic failure fixture".to_owned())
+            } else if hint.contains("slow") && order == 3 {
+                Some("execution budget exceeded".to_owned())
+            } else {
+                None
+            };
+
+            match failure {
+                Some(reason) => {
+                    steps.push(ExecutionStepRecord {
+                        step_id,
+                        task_id: request.task_id.clone(),
+                        step_order: order,
+                        step_name: (*name).to_owned(),
+                        status: ExecutionStepStatus::Failed,
+                        input_summary: (*input_summary).to_owned(),
+                        output_summary: "aborted".to_owned(),
+                        started_at_ms: now_ms(order as u64),
+                        completed_at_ms: Some(now_ms(order as u64)),
+                        error: Some(reason.clone()),
+                    });
+                    outcome = if hint.contains("slow") {
+                        ExecutionOutcome::TimedOut
+                    } else {
+                        ExecutionOutcome::Failed { reason }
+                    };
+                    // Later steps do not run after a failure.
+                    return Ok(ExecutionRecord {
+                        outcome,
+                        result_summary: format!("{completed_count}/3:failed"),
+                        steps,
+                    });
+                }
+                None => {
+                    steps.push(ExecutionStepRecord {
+                        step_id,
+                        task_id: request.task_id.clone(),
+                        step_order: order,
+                        step_name: (*name).to_owned(),
+                        status: ExecutionStepStatus::Succeeded,
+                        input_summary: (*input_summary).to_owned(),
+                        output_summary: (*output_summary).to_owned(),
+                        started_at_ms: now_ms(order as u64),
+                        completed_at_ms: Some(now_ms(order as u64)),
+                        error: None,
+                    });
+                    completed_count += 1;
+                }
             }
         }
-        let hint = request.task_id.to_ascii_lowercase();
-        if hint.contains("fail") {
-            return Ok(ExecutionOutcome::Failed {
-                reason: "deterministic failure fixture".to_owned(),
-            });
-        }
-        if hint.contains("slow") {
-            return Ok(ExecutionOutcome::TimedOut);
-        }
-        let _ = checksum;
-        Ok(ExecutionOutcome::Succeeded)
+
+        let label = match outcome {
+            ExecutionOutcome::Succeeded => "succeeded",
+            ExecutionOutcome::Failed { .. } => "failed",
+            ExecutionOutcome::TimedOut => "timed_out",
+        };
+        Ok(ExecutionRecord {
+            outcome,
+            result_summary: format!("{completed_count}/3:{label}"),
+            steps,
+        })
     }
 }
 
@@ -121,28 +373,70 @@ pub struct DispatchReport {
     pub errors: usize,
 }
 
+/// P1-1B-R: stable `last_error_code` for a rejected execution result.
+///
+/// Written to the Outbox row when a rejection is converged to
+/// `outcome_unknown`, so an operator can tell afterwards why the result was not
+/// accepted.
+fn rejection_reason_code(rejection: &ExecutionResultRejection) -> &'static str {
+    match rejection {
+        ExecutionResultRejection::LeaseFenced => "execution.lease_fenced",
+        ExecutionResultRejection::StaleRevision { .. } => "execution.stale_revision",
+        ExecutionResultRejection::InvalidState { .. } => "execution.invalid_state",
+        ExecutionResultRejection::IdentityMismatch { .. } => "execution.identity_mismatch",
+    }
+}
+
 /// Execute all currently claimable intents, bounded by `EXECUTION_CLAIM_LIMIT`.
 ///
 /// Runs on the Runtime Loop thread and uses the loop's own Store; the executor
 /// receives only immutable request data.
-pub(crate) fn dispatch_pending(
+/// One claimed execution intent, ready to hand to an executor.
+///
+/// P1-1F: produced by [`claim_execution_intents`] and consumed either by the
+/// synchronous dispatch loop or by the single execution worker. It carries the
+/// full identity needed to fence the result later, and holds no Store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedExecution {
+    /// Immutable request handed to the executor.
+    pub request: ExecutionRequest,
+    /// Outbox row this attempt owns.
+    pub outbox_id: i64,
+    /// Lease generation held by this attempt.
+    pub lease_generation: u64,
+    /// Task revision expected at commit time.
+    pub expected_task_revision: u64,
+    /// Event that requested this execution.
+    pub event_id: String,
+}
+
+/// Claim phase: own the next due execution intents and mark them
+/// `delivery_started`.
+///
+/// This is the only place the dispatcher touches the Store before the executor
+/// runs. Everything after it is either pure computation or the commit phase.
+///
+/// Rows whose intent event cannot be resolved are counted in
+/// [`DispatchCounters::errors`] and skipped, exactly as before.
+pub(crate) fn claim_execution_intents(
     store: &mut Store,
-    executor: &dyn Executor,
     now_ms: u64,
+    limit: u32,
     deadline: Duration,
-) -> Result<DispatchReport, DispatchError> {
-    let mut report = DispatchReport::default();
+) -> Result<(Vec<ClaimedExecution>, DispatchReport), DispatchError> {
+    let mut counters = DispatchReport::default();
     let claimed = store
         .claim_outbox_destination(
             EXECUTION_OWNER,
             TASK_EXECUTION_DESTINATION,
             now_ms,
             EXECUTION_LEASE_MS,
-            EXECUTION_CLAIM_LIMIT,
+            limit,
         )
         .map_err(|error| DispatchError::Persistence(error.to_string()))?;
-    report.claimed = claimed.len();
+    counters.claimed = claimed.len();
 
+    let mut work = Vec::with_capacity(claimed.len());
     for record in claimed {
         // Resolve the intent event through the same Store connection.
         let events = store
@@ -152,20 +446,19 @@ pub(crate) fn dispatch_pending(
             .iter()
             .find(|event| event.event_id == record.event_id)
         else {
-            report.errors += 1;
+            counters.errors += 1;
             continue;
         };
         if event.event_type != TASK_EXECUTION_REQUESTED_EVENT
             || record.destination != TASK_EXECUTION_DESTINATION
         {
-            report.errors += 1;
+            counters.errors += 1;
             continue;
         }
         let payload: serde_json::Value = match serde_json::from_str(&event.payload_json) {
             Ok(payload) => payload,
-            Err(error) => {
-                report.errors += 1;
-                let _ = error;
+            Err(_error) => {
+                counters.errors += 1;
                 continue;
             }
         };
@@ -175,7 +468,7 @@ pub(crate) fn dispatch_pending(
             payload["agent_id"].as_str(),
             payload["revision"].as_u64(),
         ) else {
-            report.errors += 1;
+            counters.errors += 1;
             continue;
         };
 
@@ -189,53 +482,394 @@ pub(crate) fn dispatch_pending(
             )
             .is_err()
         {
-            report.errors += 1;
+            counters.errors += 1;
             continue;
         }
 
-        let request = ExecutionRequest {
-            task_id: task_id.to_owned(),
-            run_id: run_id.to_owned(),
-            agent_id: agent_id.to_owned(),
-            expected_task_revision: revision,
+        work.push(ClaimedExecution {
+            request: ExecutionRequest {
+                task_id: task_id.to_owned(),
+                run_id: run_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                expected_task_revision: revision,
+                outbox_id: record.outbox_id,
+                event_id: record.event_id.clone(),
+                lease_generation: record.lease_generation,
+                deadline,
+                started_at_ms: now_ms,
+            },
             outbox_id: record.outbox_id,
-            event_id: record.event_id.clone(),
             lease_generation: record.lease_generation,
-            deadline,
-        };
-        report.executed += 1;
+            expected_task_revision: revision,
+            event_id: record.event_id.clone(),
+        });
+    }
 
-        let outcome = match executor.execute(&request) {
-            Ok(outcome) => outcome,
-            Err(error) => ExecutionOutcome::Failed {
+    Ok((work, counters))
+}
+
+/// Commit phase: fence the result against the claim and commit it atomically.
+///
+/// The Task state, journal append and Outbox transition happen in a single
+/// `BEGIN IMMEDIATE` inside `Store::commit_execution_result_with_steps`. A stale
+/// or duplicated result is rejected by the existing lease/revision fences and
+/// can therefore never overwrite newer state.
+///
+/// Only the Core calls this. The worker returns a plain
+/// [`ExecutionRecord`] and never sees a Store.
+pub(crate) fn commit_execution_record(
+    store: &mut Store,
+    claim: &ClaimedExecution,
+    record: &ExecutionRecord,
+    now_ms: u64,
+) -> Result<ExecutionCommitOutcome, DispatchError> {
+    let outcome = record.outcome.clone();
+    let result = match outcome {
+        ExecutionOutcome::Succeeded => ExecutionResultOutcome::Succeeded,
+        ExecutionOutcome::Failed { reason } => ExecutionResultOutcome::Failed { reason },
+        ExecutionOutcome::TimedOut => ExecutionResultOutcome::Failed {
+            reason: "execution timed out".to_owned(),
+        },
+    };
+    let identity = ExecutionResultIdentity {
+        task_id: claim.request.task_id.clone(),
+        outbox_id: claim.outbox_id,
+        event_id: claim.event_id.clone(),
+        lease_owner: EXECUTION_OWNER.to_owned(),
+        lease_generation: claim.lease_generation,
+        expected_task_revision: claim.expected_task_revision,
+    };
+    match store.commit_execution_result_with_steps(&identity, &result, now_ms, &record.steps) {
+        Ok(ExecutionCommit::Committed { .. }) => Ok(ExecutionCommitOutcome::Committed),
+        Ok(ExecutionCommit::Rejected(reason)) => {
+            // P1-1B-R (C6): a rejection must not leave the Outbox row stranded in
+            // `delivery_started`, because the Recovery Barrier would then refuse
+            // every future startup.
+            //
+            // Only the non-fenced rejections still own the row: the lease and
+            // intent checks passed before the task-state and revision checks
+            // could fail, so the CAS below matches. `LeaseFenced` is the opposite
+            // case - the row no longer belongs to us, so a CAS here would fail
+            // again and we would be writing to another owner's record. That
+            // residue is converged by the startup Recovery Coordinator instead.
+            if !matches!(reason, ExecutionResultRejection::LeaseFenced) {
+                store
+                    .mark_outbox_outcome_unknown(
+                        claim.outbox_id,
+                        EXECUTION_OWNER,
+                        claim.lease_generation,
+                        rejection_reason_code(&reason),
+                    )
+                    .map_err(|error| {
+                        DispatchError::Persistence(format!(
+                            "rejected execution could not be converged: {error}"
+                        ))
+                    })?;
+            }
+            Ok(ExecutionCommitOutcome::Rejected)
+        }
+        Err(PersistenceError::CommitOutcomeUnknown(_)) => Err(DispatchError::Persistence(
+            "commit outcome unknown".to_owned(),
+        )),
+        Err(error) => Err(DispatchError::Persistence(error.to_string())),
+    }
+}
+
+/// Result of one commit attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionCommitOutcome {
+    /// Task state, journal and outbox were committed atomically.
+    Committed,
+    /// The fences rejected the result; newer state was left untouched.
+    Rejected,
+}
+
+/// Run one executor against a claim, converting a typed error into a failure
+/// record. Kept separate so the worker and the synchronous path share it.
+#[must_use]
+pub fn execute_claim(executor: &dyn Executor, claim: &ClaimedExecution) -> ExecutionRecord {
+    match executor.execute_with_steps(&claim.request) {
+        Ok(record) => record,
+        Err(error) => ExecutionRecord {
+            outcome: ExecutionOutcome::Failed {
                 reason: error.to_string(),
             },
-        };
-        let result = match outcome {
-            ExecutionOutcome::Succeeded => ExecutionResultOutcome::Succeeded,
-            ExecutionOutcome::Failed { reason } => ExecutionResultOutcome::Failed { reason },
-            ExecutionOutcome::TimedOut => ExecutionResultOutcome::Failed {
-                reason: "execution timed out".to_owned(),
-            },
-        };
-        let identity = ExecutionResultIdentity {
-            task_id: request.task_id.clone(),
-            outbox_id: record.outbox_id,
-            event_id: record.event_id.clone(),
-            lease_owner: EXECUTION_OWNER.to_owned(),
-            lease_generation: record.lease_generation,
-            expected_task_revision: request.expected_task_revision,
-        };
-        match store.commit_execution_result(&identity, &result, now_ms) {
-            Ok(ExecutionCommit::Committed { .. }) => report.committed += 1,
-            Ok(ExecutionCommit::Rejected(_)) => report.rejected += 1,
-            Err(PersistenceError::CommitOutcomeUnknown(_)) => {
-                return Err(DispatchError::Persistence(
-                    "commit outcome unknown".to_owned(),
-                ))
-            }
-            Err(error) => return Err(DispatchError::Persistence(error.to_string())),
+            steps: Vec::new(),
+            result_summary: "0/3:error".to_owned(),
+        },
+    }
+}
+
+/// Synchronous dispatch: claim, execute and commit in one pass.
+///
+/// Runs on the Runtime Loop thread and uses the loop's own Store; the executor
+/// receives only immutable request data.
+pub(crate) fn dispatch_pending(
+    store: &mut Store,
+    executor: &dyn Executor,
+    now_ms: u64,
+    deadline: Duration,
+) -> Result<DispatchReport, DispatchError> {
+    let (work, counters) = claim_execution_intents(store, now_ms, EXECUTION_CLAIM_LIMIT, deadline)?;
+    let mut report = counters;
+
+    for claim in &work {
+        report.executed += 1;
+        let record = execute_claim(executor, claim);
+        match commit_execution_record(store, claim, &record, now_ms)? {
+            ExecutionCommitOutcome::Committed => report.committed += 1,
+            ExecutionCommitOutcome::Rejected => report.rejected += 1,
         }
     }
     Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// P1-2B: the AgentRun execution channel
+// ---------------------------------------------------------------------------
+//
+// This is a *parallel* channel to the Task execution types above. The Task path
+// (`ExecutionRequest` / `ClaimedExecution` / `Executor` / `dispatch_pending` /
+// `claim_execution_intents`) is deliberately untouched: it carries an Outbox
+// lease and a Task revision, which an AgentRun does not have and must not fake.
+//
+// An AgentRun attempt is claimed by the Core (revision-fenced), handed to the
+// same single worker thread, executed by a deterministic [`AgentExecutor`], and
+// returned as an [`AgentExecutionRecord`] that the Core verifies and commits.
+// The worker never receives Store, SQLite or any write primitive.
+
+/// The seven explicit stages of one deterministic agent attempt.
+///
+/// `LLM proposes actions; Runtime executes; Policy authorizes; Verifier
+/// validates.` For P1-2B every stage is deterministic logic - there is no model,
+/// no network and no tool call anywhere in the pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentStage {
+    /// Gather what the runtime already knows about the Task.
+    Observe,
+    /// Decide what kind of work this run represents.
+    Think,
+    /// Produce a bounded, structured plan.
+    Plan,
+    /// Authorize or refuse the plan against policy.
+    Policy,
+    /// Carry out the planned actions deterministically.
+    Act,
+    /// Validate the produced result independently of the actor.
+    Verify,
+    /// Emit the structured finish record.
+    Finish,
+}
+
+impl AgentStage {
+    /// Every stage, in execution order.
+    pub const ALL: [AgentStage; 7] = [
+        AgentStage::Observe,
+        AgentStage::Think,
+        AgentStage::Plan,
+        AgentStage::Policy,
+        AgentStage::Act,
+        AgentStage::Verify,
+        AgentStage::Finish,
+    ];
+
+    /// The exact string persisted in evidence.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AgentStage::Observe => "observe",
+            AgentStage::Think => "think",
+            AgentStage::Plan => "plan",
+            AgentStage::Policy => "policy",
+            AgentStage::Act => "act",
+            AgentStage::Verify => "verify",
+            AgentStage::Finish => "finish",
+        }
+    }
+}
+
+impl std::fmt::Display for AgentStage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Structured evidence produced by one stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentStageEvidence {
+    pub stage: AgentStage,
+    /// `true` when the stage completed its own work.
+    pub ok: bool,
+    /// Short machine-readable outcome, e.g. `planned`, `policy_refused`.
+    pub detail: String,
+}
+
+impl AgentStageEvidence {
+    #[must_use]
+    pub fn new(stage: AgentStage, ok: bool, detail: impl Into<String>) -> Self {
+        Self {
+            stage,
+            ok,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Immutable request handed to an [`AgentExecutor`].
+///
+/// It carries only what the executor needs and nothing the Core must protect: no
+/// Store, no connection, no write primitive, no Task revision it could scribble.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentExecutionRequest {
+    pub agent_run_id: String,
+    pub task_id: String,
+    /// The AgentRun revision the Core fenced this attempt on.
+    pub expected_agent_run_revision: u64,
+    /// Opaque run metadata, as persisted on the row.
+    pub metadata_json: String,
+    /// Bounded wall-clock budget for this attempt.
+    pub deadline: Duration,
+    /// Wall-clock start of this attempt.
+    pub started_at_ms: u64,
+}
+
+/// One claimed AgentRun attempt.
+///
+/// Unlike [`ClaimedExecution`] there is no Outbox row and no Task revision: an
+/// AgentRun is owned by the Core's fence on `agent_runs.revision`, and it does
+/// not participate in the Task Outbox protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedAgentExecution {
+    pub request: AgentExecutionRequest,
+}
+
+/// Typed result of one agent attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentExecutionOutcome {
+    /// Every stage succeeded and verification agreed.
+    Completed,
+    /// The run must fail; the code is persisted on the row.
+    Failed { failure_code: String },
+    /// The plan was refused by policy. Not a failure of the runtime, but the run
+    /// cannot proceed.
+    PolicyRefused { reason: String },
+    /// The budget ran out. Never reported as success.
+    BudgetExhausted,
+    /// A cooperative cancellation was observed.
+    Cancelled,
+}
+
+impl AgentExecutionOutcome {
+    /// Whether this outcome may be recorded as `completed`.
+    ///
+    /// Callers must use this rather than "not failed", so `cancelled` and
+    /// `budget_exhausted` can never be laundered into success.
+    #[must_use]
+    pub const fn is_success(&self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
+/// What one agent attempt produces.
+///
+/// It is a structured record, not a boolean: the Core persists the stages as
+/// evidence so the result can be explained afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentExecutionRecord {
+    pub outcome: AgentExecutionOutcome,
+    pub stages: Vec<AgentStageEvidence>,
+    /// One-line summary persisted alongside the run.
+    pub summary: String,
+    /// Non-fatal notes the verifier wants a human to see.
+    pub notes: Vec<String>,
+}
+
+impl AgentExecutionRecord {
+    #[must_use]
+    pub fn new(
+        outcome: AgentExecutionOutcome,
+        stages: Vec<AgentStageEvidence>,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            outcome,
+            stages,
+            summary: summary.into(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// The verifier gate: a record may only be committed as `completed` when the
+    /// outcome says so **and** every stage reports success **and** every one of
+    /// the seven stages is present exactly once, in order.
+    ///
+    /// An executor cannot self-declare completion by returning
+    /// `Completed` while skipping or failing a stage.
+    #[must_use]
+    pub fn verifies_cleanly(&self) -> bool {
+        if !self.outcome.is_success() {
+            return false;
+        }
+        if self.stages.len() != AgentStage::ALL.len() {
+            return false;
+        }
+        for (evidence, expected) in self.stages.iter().zip(AgentStage::ALL.iter()) {
+            if evidence.stage != *expected || !evidence.ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A deterministic agent execution strategy.
+///
+/// Kept separate from [`Executor`] on purpose: the Task executor returns an
+/// [`ExecutionOutcome`] about a work item, while an agent executor returns a
+/// staged [`AgentExecutionRecord`] about a run. Conflating them would force both
+/// contracts to widen.
+pub trait AgentExecutor: Send {
+    /// Which kind of strategy this is, as a stable machine token.
+    ///
+    /// P1-3A-3: written into `agent_results.executor_kind` so a stored
+    /// deliverable always says what produced it. The two legal values are
+    /// [`EXECUTOR_KIND_DETERMINISTIC`] and [`EXECUTOR_KIND_LLM`].
+    ///
+    /// Deliberately has NO default implementation. A default would silently
+    /// label an unknown strategy as deterministic, which is exactly the claim
+    /// this method exists to make impossible; every implementation must state
+    /// what it is.
+    fn executor_kind(&self) -> &'static str;
+
+    /// Run one attempt. The implementation must be deterministic and must not
+    /// perform network, shell or unrestricted filesystem access.
+    fn execute_agent(
+        &self,
+        request: &AgentExecutionRequest,
+    ) -> Result<AgentExecutionRecord, ExecutionError>;
+}
+
+/// Produced by deterministic logic: no model, no network, no prompt.
+pub const EXECUTOR_KIND_DETERMINISTIC: &str = "deterministic";
+
+/// Produced by a model call. No implementation of this exists yet; the token is
+/// reserved so the stored vocabulary is fixed before the first LLM executor
+/// lands and cannot drift.
+pub const EXECUTOR_KIND_LLM: &str = "llm";
+
+/// Run one claimed agent attempt on the current (worker) thread.
+pub(crate) fn execute_agent_claim(
+    executor: &dyn AgentExecutor,
+    claim: &ClaimedAgentExecution,
+) -> AgentExecutionRecord {
+    match executor.execute_agent(&claim.request) {
+        Ok(record) => record,
+        Err(error) => AgentExecutionRecord::new(
+            AgentExecutionOutcome::Failed {
+                failure_code: format!("agent.executor_error: {error}"),
+            },
+            Vec::new(),
+            "0/7:error".to_owned(),
+        ),
+    }
 }

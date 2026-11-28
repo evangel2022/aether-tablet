@@ -11,9 +11,17 @@ description = "Aether OS headless System Core foundation."
 [features]
 # P2.2.3-R1 test-only fault injection for the Store close failure path.
 test-close-failure = []
+# P1-2E-B2-5: installs a test-only blocking AgentExecutor so a crash/restart
+# harness can hold an attempt deterministically in flight. Never enabled for a
+# production build.
+agent-executor-injection = []
 
 [dependencies]
 aether-domain = { path = "../aether-domain" }
+# P1-2A: AgentRun domain model, lifecycle matrix and the Core-facing port.
+# The dependency points Core -> agent and never the other way, so the agent crate
+# cannot reach the Store, SQLite or any write primitive.
+aether-agent = { path = "../aether-agent" }
 aether-platform-api = { path = "../aether-platform-api" }
 aether-protocol = { path = "../aether-protocol" }
 serde.workspace = true

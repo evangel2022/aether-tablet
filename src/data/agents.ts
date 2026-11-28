@@ -159,6 +159,22 @@ export const AGENT_BY_ID: Record<AgentId, Agent> = AGENTS.reduce(
   {} as Record<AgentId, Agent>,
 );
 
-export function getAgent(id: AgentId): Agent {
-  return AGENT_BY_ID[id];
+/**
+ * Look up a registered agent by id.
+ *
+ * Returns `undefined` for an id that is not one of the built-in agents. That is
+ * a real case, not a bug in the caller: a task created by a real Host carries
+ * whatever `agent_id` the Host assigned (for example `b26u-agent`), which need
+ * not match this app's static registry. Callers must render a placeholder in
+ * that situation rather than reading fields off an absent agent.
+ *
+ * The parameter is a plain `string` because the id arrives from the Host as
+ * arbitrary text; narrowing it to `AgentId` would only move the unchecked
+ * assertion into every call site.
+ */
+export function getAgent(id: string): Agent | undefined {
+  if (!id) return undefined;
+  return Object.prototype.hasOwnProperty.call(AGENT_BY_ID, id)
+    ? AGENT_BY_ID[id as AgentId]
+    : undefined;
 }

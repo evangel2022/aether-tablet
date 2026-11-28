@@ -14,9 +14,62 @@
 //! transaction). This module never opens a database, never writes the journal
 //! directly and never retries a command whose outcome is unknown.
 
+/// P1-2E-B2-4B: evidence document size limit for a human recovery decision.
+///
+/// Mirrors the Core's own limit. Declared here as an application constant so the
+/// host never reaches into `core_loop`.
+pub const MAX_RECOVERY_EVIDENCE_BYTES: usize = 1_048_576;
+
+/// P1-2E-B2-4B: the decisions a person may record about an unsettled run.
+///
+/// An application-level enum: the HTTP adapter parses the wire spelling into
+/// this, and the Core maps it onto its internal decision type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDecisionView {
+    ConfirmedCompleted,
+    ConfirmedFailed,
+    RetryAuthorized,
+    KeptUnresolved,
+}
+
+impl RecoveryDecisionView {
+    /// Parse the wire spelling.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "confirmed_completed" => Self::ConfirmedCompleted,
+            "confirmed_failed" => Self::ConfirmedFailed,
+            "retry_authorized" => Self::RetryAuthorized,
+            "kept_unresolved" => Self::KeptUnresolved,
+            _ => return None,
+        })
+    }
+
+    /// The wire spelling, which is also the audit `decision` value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfirmedCompleted => "confirmed_completed",
+            Self::ConfirmedFailed => "confirmed_failed",
+            Self::RetryAuthorized => "retry_authorized",
+            Self::KeptUnresolved => "kept_unresolved",
+        }
+    }
+
+    /// Map to the Core's internal decision type.
+    fn to_core(self) -> crate::core_loop::agent_run_recovery::HumanDecision {
+        use crate::core_loop::agent_run_recovery::HumanDecision;
+        match self {
+            Self::ConfirmedCompleted => HumanDecision::ConfirmedCompleted,
+            Self::ConfirmedFailed => HumanDecision::ConfirmedFailed,
+            Self::RetryAuthorized => HumanDecision::RetryAuthorized,
+            Self::KeptUnresolved => HumanDecision::KeptUnresolved,
+        }
+    }
+}
 use std::time::Duration;
 
-use aether_domain::{RuntimeProvenance, TaskStatus};
+use aether_domain::{RuntimeProvenance, TaskStatus, UnixMillis};
 
 use crate::core_loop::{
     CommandOrigin, QuerySubmitOutcome, RuntimeHandle, RuntimeRejection, RuntimeState, TaskCommand,
@@ -91,7 +144,15 @@ pub struct TaskView {
     /// `None` when the persisted status string is not a known status.
     pub status: Option<TaskStatusView>,
     /// Raw persisted status, always available for diagnostics.
+    ///
+    /// Never published on the wire: the contract carries exactly one status
+    /// field. See [`task_snapshot_from_view`].
     pub status_wire: String,
+    /// Runtime provenance decoded from the persisted `provenance_json`.
+    ///
+    /// Provenance is a product invariant, so it is carried on every view and
+    /// published unchanged; it is not an optional audit extra.
+    pub provenance: RuntimeProvenance,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     /// Authoritative aggregate revision used for optimistic concurrency.
@@ -116,6 +177,194 @@ pub struct TaskListQuery {
     pub limit: Option<u32>,
     pub cursor: Option<String>,
 }
+
+/// P1-2C: upper bound on AgentRuns returned by one list query.
+pub const MAX_AGENT_RUN_LIST_LIMIT: u32 = 200;
+
+/// P1-2E-B2-7: one recorded recovery decision, as the Host exposes it.
+///
+/// Field-for-field the `agent_run_recovery` row. `evidence_json` stays a raw
+/// string: the Core does not interpret it, so no consumer should treat anything
+/// inside it as verified fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryDecisionRecordView {
+    pub recovery_id: String,
+    pub attempt_id: Option<String>,
+    pub from_status: String,
+    pub to_status: String,
+    /// `automatic` or `human`.
+    pub actor: String,
+    pub decision: String,
+    pub reason: String,
+    pub evidence_json: Option<String>,
+    /// The stored operator string. Never a user identity.
+    pub operator: String,
+    pub from_revision: u64,
+    pub decided_at_ms: u64,
+}
+
+/// P1-2E-B2-7: the recovery decision history of one AgentRun.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryHistoryView {
+    pub agent_run_id: String,
+    pub task_id: String,
+    /// Newest first, at most `RECOVERY_HISTORY_LIMIT` entries.
+    pub decisions: Vec<RecoveryDecisionRecordView>,
+    /// True when the read hit the cap, so a client must not present the list as
+    /// complete.
+    pub truncated: bool,
+}
+
+/// P1-2C: application view of one AgentRun.
+///
+/// This is a *subordinate execution record*: it carries the run's own status and
+/// revision, never a Task status. A caller that needs the Task's business state
+/// must read the Task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunView {
+    pub agent_run_id: String,
+    pub task_id: String,
+    /// The AgentRun's own lifecycle status.
+    pub status: aether_agent::AgentRunStatus,
+    /// Fence value for optimistic concurrency on the AgentRun itself.
+    pub revision: u64,
+    /// Cooperative cancellation intent recorded by the Core.
+    pub cancel_requested: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    /// `None` until the run leaves `created`.
+    pub started_at_ms: Option<u64>,
+    /// `None` until the run is terminal.
+    pub finished_at_ms: Option<u64>,
+    /// Set only when the run failed.
+    pub failure_code: Option<String>,
+    /// Opaque run metadata as persisted. Bounded on write by the Core schema.
+    pub metadata_json: String,
+    /// P1-2E-B2-6: the stored recovery marker, when one is set.
+    ///
+    /// `Some("outcome_unknown")` means the run is waiting for a person to
+    /// decide what happened. `Some("retry_authorized")` records that a person
+    /// authorized a retry. `None` means no recovery decision is pending.
+    pub recovery_state: Option<String>,
+    /// P1-2E-B2-6: the attempt this run currently names, if any.
+    ///
+    /// Persisted beside the lifecycle, not inside the domain `AgentRun`, so a
+    /// reader that shows "which attempt is this" asks the view, not the domain.
+    pub attempt_id: Option<String>,
+}
+
+impl AgentRunView {
+    /// `true` only for a genuine `completed` run.
+    ///
+    /// Callers must use this rather than "not failed", so `cancelled` and
+    /// `paused` can never be mistaken for success.
+    #[must_use]
+    pub fn is_completed(&self) -> bool {
+        self.status == aether_agent::AgentRunStatus::Completed
+    }
+}
+
+/// P1-2C: one page of AgentRuns, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunListView {
+    pub items: Vec<AgentRunView>,
+    /// `true` when more runs exist than the requested limit.
+    pub truncated: bool,
+}
+
+/// P1-2C: parameters of an AgentRun creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunCreateRequest {
+    pub agent_run_id: String,
+    /// The Task this run belongs to. Must already exist.
+    pub task_id: String,
+    /// Opaque run metadata, persisted verbatim.
+    pub metadata_json: String,
+}
+
+/// P1-2C: build the application view from the Core's AgentRun value.
+/// P1-2E-B2-6: project a Core AgentRun into the application view.
+///
+/// `recovery` carries the columns the domain type deliberately omits. Passing
+/// `None` keeps the historical behaviour (no recovery columns), which is what
+/// command acknowledgements use: they already know the decision they just
+/// applied and must not pay a second read for it.
+fn agent_run_view(
+    run: &aether_agent::AgentRun,
+    recovery: Option<&crate::core_query::AgentRunRecoverySnapshot>,
+) -> Result<AgentRunView, CoreApiError> {
+    Ok(AgentRunView {
+        agent_run_id: run.agent_run_id.clone(),
+        task_id: run.task_id.clone(),
+        status: run.status,
+        revision: run.revision,
+        cancel_requested: run.cancel_requested,
+        created_at_ms: run.created_at_ms,
+        updated_at_ms: run.updated_at_ms,
+        started_at_ms: run.started_at_ms,
+        finished_at_ms: run.finished_at_ms,
+        failure_code: run.failure_code.clone(),
+        metadata_json: run.metadata_json.clone(),
+        recovery_state: recovery.and_then(|snapshot| snapshot.recovery_state.clone()),
+        attempt_id: recovery.and_then(|snapshot| snapshot.attempt_id.clone()),
+    })
+}
+
+/// P1-2C: classify an AgentRun command failure for transport.
+///
+/// The messages are product-level; no SQL, path or internal type name leaks.
+fn map_agent_run_error(
+    error: crate::core_loop::agent_run::AgentRunCommandError,
+) -> CoreApiError {
+    use crate::core_loop::agent_run::AgentRunCommandError as E;
+    match error {
+        E::TaskNotFound { task_id } => CoreApiError::TaskNotFound { task_id },
+        E::AgentRunNotFound { agent_run_id } => CoreApiError::AgentRunNotFound { agent_run_id },
+        E::RevisionConflict { expected, actual } => CoreApiError::InvalidRequest(format!(
+            "agent run revision conflict: expected {expected}, actual {actual}"
+        )),
+        E::IllegalTransition(inner) => CoreApiError::InvalidRequest(inner.to_string()),
+        E::ActiveRunExists { task_id, .. } => CoreApiError::InvalidRequest(format!(
+            "task {task_id} already has an active agent run"
+        )),
+        // P1-2D-B: the id belongs to another Task. Distinct from a plain
+        // invalid request: the caller used an identifier it does not own here.
+        E::AgentRunOwnershipConflict {
+            agent_run_id,
+            expected_task_id,
+            actual_task_id,
+        } => CoreApiError::AgentRunOwnershipConflict {
+            agent_run_id,
+            expected_task_id,
+            actual_task_id,
+        },
+        E::CancellationNotCancelled { .. } | E::FailureCodeMismatch { .. } => {
+            CoreApiError::InvalidRequest(error.to_string())
+        }
+        // P1-2E-B2-4B: human recovery refusals, each with its own transport
+        // meaning. They are distinct types so the host can answer 409 / 422
+        // instead of collapsing them into a generic 400.
+        E::WorkerActive { agent_run_id } => CoreApiError::AgentRunWorkerActive { agent_run_id },
+        E::NotRecoverable {
+            agent_run_id,
+            status,
+            decision,
+        } => CoreApiError::AgentRunNotRecoverable {
+            agent_run_id,
+            reason: format!("status {status} cannot be decided as {decision}"),
+        },
+        E::EvidenceInsufficient {
+            agent_run_id,
+            reason,
+        } => CoreApiError::AgentRunNotRecoverable {
+            agent_run_id,
+            reason,
+        },
+        E::AlreadyDecided { agent_run_id } => CoreApiError::AgentRunAlreadyDecided { agent_run_id },
+        E::Persistence(reason) => CoreApiError::PersistenceFailure(reason),
+    }
+}
+
 
 /// Application-level record of a persisted Task event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +458,38 @@ pub enum CoreApiError {
     InvalidRequest(String),
     /// The Task does not exist.
     TaskNotFound { task_id: String },
+    /// P1-2C: the AgentRun does not exist.
+    AgentRunNotFound { agent_run_id: String },
+    /// P1-2D-B: the AgentRun id already belongs to a different Task.
+    AgentRunOwnershipConflict {
+        agent_run_id: String,
+        expected_task_id: String,
+        actual_task_id: String,
+    },
+    /// P1-2D-D: the caller's expected revision does not match the stored one.
+    ///
+    /// Distinct from `InvalidRequest`: the request was well formed, it simply
+    /// lost a race against a concurrent writer. A client should re-read and
+    /// retry rather than fix its payload.
+    AgentRunRevisionConflict { expected: u64, actual: u64 },
+    /// P1-2D-D: the run is in a lifecycle state that cannot be submitted.
+    ///
+    /// Distinct from both `InvalidRequest` and `AgentRunRevisionConflict`: the
+    /// payload and the revision were both correct, but the run itself refuses.
+    AgentRunNotSubmittable {
+        agent_run_id: String,
+        status: String,
+    },
+
+    /// P1-2E-B2-4B: the worker currently holds this AgentRun.
+    ///
+    /// Distinct from a revision conflict: the caller may be perfectly current
+    /// and still be refused, because the attempt is executing right now.
+    AgentRunWorkerActive { agent_run_id: String },
+    /// P1-2E-B2-4B: the run's status or evidence does not allow this decision.
+    AgentRunNotRecoverable { agent_run_id: String, reason: String },
+    /// P1-2E-B2-4B: the decision was already recorded; the call changed nothing.
+    AgentRunAlreadyDecided { agent_run_id: String },
     /// The runtime is not accepting work (not running, shutting down, failed).
     RuntimeUnavailable(String),
     /// Admission rejected the command (queue full, admission closed).
@@ -228,6 +509,39 @@ impl std::fmt::Display for CoreApiError {
         match self {
             Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Self::TaskNotFound { task_id } => write!(f, "task not found: {task_id}"),
+            Self::AgentRunNotFound { agent_run_id } => {
+                write!(f, "agent run not found: {agent_run_id}")
+            }
+            Self::AgentRunOwnershipConflict {
+                agent_run_id,
+                expected_task_id,
+                actual_task_id,
+            } => write!(
+                f,
+                "agent run {agent_run_id} belongs to task {actual_task_id}, not {expected_task_id}"
+            ),
+            Self::AgentRunRevisionConflict { expected, actual } => write!(
+                f,
+                "agent run revision conflict: expected {expected}, actual {actual}"
+            ),
+            Self::AgentRunNotSubmittable {
+                agent_run_id,
+                status,
+            } => write!(
+                f,
+                "agent run {agent_run_id} is {status} and cannot be submitted"
+            ),
+            Self::AgentRunWorkerActive { agent_run_id } => write!(
+                f,
+                "agent run {agent_run_id} is still executing on the worker"
+            ),
+            Self::AgentRunNotRecoverable {
+                agent_run_id,
+                reason,
+            } => write!(f, "agent run {agent_run_id} cannot be recovered: {reason}"),
+            Self::AgentRunAlreadyDecided { agent_run_id } => {
+                write!(f, "agent run {agent_run_id} already records this decision")
+            }
             Self::RuntimeUnavailable(m) => write!(f, "runtime unavailable: {m}"),
             Self::AdmissionRejected { reason, retryable } => {
                 write!(f, "admission rejected: {reason} (retryable={retryable})")
@@ -418,7 +732,7 @@ impl CoreTaskApi {
         match self.submit_query(QueryRequest::Task {
             task_id: task_id.to_owned(),
         })? {
-            QueryResponse::Task(item) => Ok(task_view(item)),
+            QueryResponse::Task(item) => task_view(item),
             _ => Err(CoreApiError::ReadFailed(
                 "unexpected query response shape".to_owned(),
             )),
@@ -441,7 +755,470 @@ impl CoreTaskApi {
             cursor: query.cursor,
         };
         match self.submit_query(QueryRequest::Tasks { query: request })? {
-            QueryResponse::Tasks(page) => Ok(task_list_view(page)),
+            QueryResponse::Tasks(page) => task_list_view(page),
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // P1-2C: AgentRun application API
+    // -----------------------------------------------------------------------
+    //
+    // AgentRun is a subordinate execution record of a Task. These methods keep
+    // the same boundary as the Task methods above: they only submit commands and
+    // queries to the Runtime Loop, never touch the Store, and never advance the
+    // lifecycle themselves. Scheduling, execution and result commit stay with
+    // the Runtime Loop and its worker.
+
+    /// Create an AgentRun for an existing Task.
+    ///
+    /// The run starts in `created` (revision 1). The scheduler only picks runs
+    /// that reach `ready`, so creating a run never executes anything by itself.
+    pub fn create_agent_run(
+        &self,
+        request: AgentRunCreateRequest,
+    ) -> Result<AgentRunView, CoreApiError> {
+        if request.agent_run_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "agent_run_id must not be empty".to_owned(),
+            ));
+        }
+        if request.task_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "task_id must not be empty".to_owned(),
+            ));
+        }
+        // The Task is the authority: a run beneath a missing Task is a 404, not
+        // a silent orphan.
+        self.get_task(&request.task_id)?;
+
+        let command = crate::core_loop::agent_run::AgentRunCommand::Create {
+            agent_run_id: request.agent_run_id,
+            task_id: request.task_id,
+            metadata_json: request.metadata_json,
+            now_ms: now_ms_epoch(),
+            provenance_json: serde_json::to_string(&api_provenance()?).map_err(|error| {
+                CoreApiError::InvalidRequest(format!(
+                    "cannot serialize command provenance: {error}"
+                ))
+            })?,
+        };
+        match self.handle.submit_agent_run(command, self.timeout) {
+            Ok(success) => agent_run_view(&success.agent_run, None),
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Rejected(error)) => {
+                Err(map_agent_run_error(error))
+            }
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Unavailable(reason)) => {
+                Err(CoreApiError::RuntimeUnavailable(reason))
+            }
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Pending) => Err(
+                CoreApiError::RuntimeUnavailable("agent run command still pending".to_owned()),
+            ),
+        }
+    }
+
+    /// P1-2D-B: submit one AgentRun for execution.
+    ///
+    /// Drives `created -> planning -> ready` through the **existing** lifecycle
+    /// command path. Once the run reaches `ready`, the Runtime Loop's scheduler
+    /// picks it up on a later tick and hands it to the existing worker; this
+    /// method never touches the Store, the worker or the executor.
+    ///
+    /// # Semantics
+    ///
+    /// * `created` — submit both transitions.
+    /// * `planning` — continue to `ready` only when the revision matches.
+    /// * `ready` — already submitted: returns the current run, dispatches nothing.
+    /// * `running` / `verifying` — already executing: returns the current run.
+    /// * `completed` — terminal success: returns it, never re-executes.
+    /// * `failed` / `cancelled` / `paused` — refused; they cannot be submitted.
+    ///
+    /// A stale `expected_revision` is a conflict (409), so a client retry after a
+    /// timeout cannot silently re-drive a run that moved on.
+    pub fn submit_agent_run_for_execution(
+        &self,
+        agent_run_id: &str,
+        expected_revision: u64,
+    ) -> Result<AgentRunView, CoreApiError> {
+        if agent_run_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "agent_run_id must not be empty".to_owned(),
+            ));
+        }
+        // The authoritative read decides everything. Nothing is inferred from the
+        // client's claim beyond the revision it expects.
+        let current = self.get_agent_run(agent_run_id)?;
+        if current.revision != expected_revision {
+            // P1-2D-D: a well-formed request that lost a race with a concurrent
+            // writer. Its own type so the transport answers 409, not a generic 400.
+            return Err(CoreApiError::AgentRunRevisionConflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+
+        use aether_agent::AgentRunStatus;
+        let mut run = current;
+        match run.status {
+            // Already submitted or already executing: no redispatch.
+            AgentRunStatus::Ready
+            | AgentRunStatus::Running
+            | AgentRunStatus::Verifying
+            | AgentRunStatus::Completed => return Ok(run),
+
+            // Cannot be submitted from here.
+            AgentRunStatus::Failed
+            | AgentRunStatus::Cancelled
+            | AgentRunStatus::Paused
+            | AgentRunStatus::AwaitingConfirmation => {
+                // P1-2D-D: the payload and the revision are both correct; the
+                // run itself refuses. Its own type, its own transport status.
+                return Err(CoreApiError::AgentRunNotSubmittable {
+                    agent_run_id: run.agent_run_id,
+                    status: run.status.to_string(),
+                });
+            }
+
+            AgentRunStatus::Created => {
+                run = self.transition_agent_run(run, AgentRunStatus::Planning)?;
+                run = self.transition_agent_run(run, AgentRunStatus::Ready)?;
+                Ok(run)
+            }
+
+            // A previous submit stopped between planning and ready. Continue from
+            // the authoritative state, fenced on the revision just read.
+            AgentRunStatus::Planning => {
+                run = self.transition_agent_run(run, AgentRunStatus::Ready)?;
+                Ok(run)
+            }
+        }
+    }
+
+    /// One fenced AgentRun transition, returning the committed run.
+    fn transition_agent_run(
+        &self,
+        current: AgentRunView,
+        target: aether_agent::AgentRunStatus,
+    ) -> Result<AgentRunView, CoreApiError> {
+        let command = crate::core_loop::agent_run::AgentRunCommand::Transition(
+            crate::core_loop::agent_run::AgentRunTransition {
+                agent_run_id: current.agent_run_id.clone(),
+                // Fence on the revision just read, so a concurrent writer wins
+                // and this call fails closed.
+                expected_revision: current.revision,
+                target,
+                failure_code: None,
+                cancel_requested: false,
+                now_ms: now_ms_epoch(),
+                provenance_json: serde_json::to_string(&api_provenance()?).map_err(|error| {
+                    CoreApiError::InvalidRequest(format!(
+                        "cannot serialize command provenance: {error}"
+                    ))
+                })?,
+    attempt: crate::core_loop::agent_run::AttemptDirective::Preserve,
+    result_json: None,
+    recovery_state: None,
+            },
+        );
+        match self.handle.submit_agent_run(command, self.timeout) {
+            Ok(success) => agent_run_view(&success.agent_run, None),
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Rejected(error)) => {
+                Err(map_agent_run_error(error))
+            }
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Unavailable(reason)) => {
+                Err(CoreApiError::RuntimeUnavailable(reason))
+            }
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Pending) => Err(
+                CoreApiError::RuntimeUnavailable("agent run command still pending".to_owned()),
+            ),
+        }
+    }
+
+    /// P1-2E-B2-4B: record one human recovery decision about an unsettled run.
+    ///
+    /// # Worker safety
+    ///
+    /// A revision fence cannot prove an attempt is idle, so this method asks the
+    /// loop directly, over the query channel, before touching anything. If the
+    /// worker holds the run, the call is refused: the row is the live record of
+    /// an executing attempt and must not be rewritten underneath it.
+    ///
+    /// The operator is never taken from the caller. The host authenticates a
+    /// session, not a person, so the Core fills in
+    /// [`LOCAL_OPERATOR`](crate::core_loop::agent_run_recovery::LOCAL_OPERATOR).
+    pub fn decide_agent_run_recovery(
+        &self,
+        agent_run_id: &str,
+        decision: &str,
+        expected_revision: u64,
+        reason: &str,
+        evidence_json: Option<&str>,
+    ) -> Result<AgentRunView, CoreApiError> {
+        self.decide_agent_run_recovery_as(
+            agent_run_id,
+            decision,
+            expected_revision,
+            reason,
+            evidence_json,
+            None,
+        )
+    }
+
+    /// P1-2E-B2-8.1: decide, recording a caller-supplied operator label.
+    ///
+    /// `operator_label` is the cleaned LOCAL SELF-DESCRIPTION the Host derived
+    /// from the request. It is never a credential and never verified; passing
+    /// `None` records [`LOCAL_OPERATOR`] exactly as before, so every existing
+    /// caller keeps its old behaviour.
+    ///
+    /// The label only changes what the audit row says. It does not affect the
+    /// revision fence, the recoverability check, the evidence contract or the
+    /// worker-safety check: those run identically either way.
+    pub fn decide_agent_run_recovery_as(
+        &self,
+        agent_run_id: &str,
+        decision: &str,
+        expected_revision: u64,
+        reason: &str,
+        evidence_json: Option<&str>,
+        operator_label: Option<&str>,
+    ) -> Result<AgentRunView, CoreApiError> {
+        use crate::core_loop::agent_run_recovery::HumanDecision;
+
+        let decision = HumanDecision::parse(decision).ok_or_else(|| {
+            CoreApiError::InvalidRequest(format!("unknown recovery decision: {decision}"))
+        })?;
+
+        // A missing run is 404, not a recoverability problem: read it first.
+        let current = self.get_agent_run(agent_run_id)?;
+
+        // Worker safety comes before the fence. An executing attempt is refused
+        // no matter how current the caller's revision is.
+        match self.handle.agent_run_in_flight(agent_run_id, self.timeout) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(CoreApiError::AgentRunWorkerActive {
+                    agent_run_id: agent_run_id.to_owned(),
+                })
+            }
+            // The loop never answered, so idleness cannot be proven. Fail closed.
+            Err(_) => {
+                return Err(CoreApiError::RuntimeUnavailable(
+                    "runtime did not answer the in-flight query".to_owned(),
+                ))
+            }
+        }
+
+        if current.revision != expected_revision {
+            return Err(CoreApiError::AgentRunRevisionConflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+
+        self.submit_human_recovery(
+            agent_run_id,
+            decision,
+            expected_revision,
+            reason,
+            evidence_json,
+            operator_label,
+        )
+    }
+
+    /// Route one human decision onto the loop thread and translate its refusal.
+    fn submit_human_recovery(
+        &self,
+        agent_run_id: &str,
+        decision: crate::core_loop::agent_run_recovery::HumanDecision,
+        expected_revision: u64,
+        reason: &str,
+        evidence_json: Option<&str>,
+        operator_label: Option<&str>,
+    ) -> Result<AgentRunView, CoreApiError> {
+        use crate::core_loop::agent_run_recovery::LOCAL_OPERATOR;
+        // The decision runs on the loop thread through the `AgentRun` command
+        // channel, so it is serialised against every other Core write and the
+        // operator is filled in here, never taken from a request body.
+        //
+        // P1-2E-B2-8.1: a Host-cleaned self-description may replace the default
+        // label. It is a LABEL ONLY: it changes what the audit row says and
+        // nothing about whether the decision is allowed.
+        let operator = match operator_label {
+            Some(label) if !label.trim().is_empty() => label.to_owned(),
+            _ => LOCAL_OPERATOR.to_owned(),
+        };
+        let command = crate::core_loop::agent_run::AgentRunCommand::HumanRecovery(
+            crate::core_loop::agent_run::HumanRecoveryCommand {
+                agent_run_id: agent_run_id.to_owned(),
+                decision,
+                expected_revision,
+                reason: reason.to_owned(),
+                evidence_json: evidence_json.map(str::to_owned),
+                operator,
+            },
+        );
+        match self.handle.submit_agent_run(command, self.timeout) {
+            Ok(success) => agent_run_view(&success.agent_run, None),
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Rejected(error)) => {
+                Err(map_agent_run_error(error))
+            }
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Unavailable(reason)) => {
+                Err(CoreApiError::RuntimeUnavailable(reason))
+            }
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Pending) => Err(
+                CoreApiError::RuntimeUnavailable("recovery command still pending".to_owned()),
+            ),
+        }
+    }
+
+    /// Read one AgentRun.
+    pub fn get_agent_run(&self, agent_run_id: &str) -> Result<AgentRunView, CoreApiError> {
+        if agent_run_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "agent_run_id must not be empty".to_owned(),
+            ));
+        }
+        match self.submit_query(QueryRequest::AgentRun {
+            agent_run_id: agent_run_id.to_owned(),
+        })? {
+            QueryResponse::AgentRun(Some(run)) => {
+                // A single read needs the recovery columns too: this is the
+                // endpoint a UI polls to decide whether a run is waiting for a
+                // person. The list endpoint fills them the same way.
+                let recovery = self.agent_run_recovery_snapshot(agent_run_id)?;
+                agent_run_view(&run, recovery.as_ref())
+            }
+            QueryResponse::AgentRun(None) => Err(CoreApiError::AgentRunNotFound {
+                agent_run_id: agent_run_id.to_owned(),
+            }),
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// P1-2C: project Core AgentRuns into the application list view.
+    ///
+    /// P1-2E-B2-6: each item also carries its recovery projection, because the
+    /// list is how a UI discovers which runs are waiting for a person. Every
+    /// lookup here is read-only.
+    fn agent_run_list_view(
+        &self,
+        runs: Vec<aether_agent::AgentRun>,
+        limit: usize,
+    ) -> Result<AgentRunListView, CoreApiError> {
+        let truncated = runs.len() > limit;
+        let mut items = Vec::new();
+        for run in runs.into_iter().take(limit) {
+            let recovery = self.agent_run_recovery_snapshot(&run.agent_run_id)?;
+            if let Ok(view) = agent_run_view(&run, recovery.as_ref()) {
+                items.push(view);
+            }
+        }
+        Ok(AgentRunListView { items, truncated })
+    }
+    /// P1-2E-B2-6: read the recovery projection for one AgentRun.
+    ///
+    /// Returns `None` when the run does not exist. This is a read-only query:
+    /// it never writes, so calling it cannot change an AgentRun.
+    fn agent_run_recovery_snapshot(
+        &self,
+        agent_run_id: &str,
+    ) -> Result<Option<crate::core_query::AgentRunRecoverySnapshot>, CoreApiError> {
+        match self.submit_query(crate::core_query::QueryRequest::AgentRunRecovery {
+            agent_run_id: agent_run_id.to_owned(),
+        })? {
+            crate::core_query::QueryResponse::AgentRunRecovery(snapshot) => Ok(snapshot),
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// P1-2E-B2-7: read the recorded recovery decisions of one AgentRun.
+    ///
+    /// Returns `None` when the run does not exist. A run that exists but has no
+    /// decisions yields `Some` with an empty list. Read-only: serving this never
+    /// writes an audit row and never changes run state.
+    pub fn agent_run_recovery_history(
+        &self,
+        agent_run_id: &str,
+    ) -> Result<Option<RecoveryHistoryView>, CoreApiError> {
+        if agent_run_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "agent_run_id must not be empty".to_owned(),
+            ));
+        }
+        match self.submit_query(crate::core_query::QueryRequest::AgentRunRecoveryHistory {
+            agent_run_id: agent_run_id.to_owned(),
+        })? {
+            crate::core_query::QueryResponse::AgentRunRecoveryHistory(Some(snapshot)) => {
+                Ok(Some(RecoveryHistoryView {
+                    agent_run_id: snapshot.agent_run_id,
+                    task_id: snapshot.task_id,
+                    truncated: snapshot.truncated,
+                    decisions: snapshot
+                        .decisions
+                        .into_iter()
+                        .map(|decision| RecoveryDecisionRecordView {
+                            recovery_id: decision.recovery_id,
+                            attempt_id: decision.attempt_id,
+                            from_status: decision.from_status,
+                            to_status: decision.to_status,
+                            actor: decision.actor,
+                            decision: decision.decision,
+                            reason: decision.reason,
+                            evidence_json: decision.evidence_json,
+                            operator: decision.operator,
+                            from_revision: decision.from_revision,
+                            decided_at_ms: decision.decided_at_ms,
+                        })
+                        .collect(),
+                }))
+            }
+            crate::core_query::QueryResponse::AgentRunRecoveryHistory(None) => Ok(None),
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// List the AgentRuns of one Task, oldest first.
+    ///
+    /// A Task that does not exist is a 404 rather than an empty list.
+    pub fn list_agent_runs_for_task(        &self,
+        task_id: &str,
+        limit: Option<u32>,
+    ) -> Result<AgentRunListView, CoreApiError> {
+        if task_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "task_id must not be empty".to_owned(),
+            ));
+        }
+        let limit = validate_agent_run_limit(limit)?;
+        self.get_task(task_id)?;
+        match self.submit_query(QueryRequest::AgentRunsForTask {
+            task_id: task_id.to_owned(),
+        })? {
+            QueryResponse::AgentRuns(runs) => self.agent_run_list_view(runs, limit),
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// List AgentRuns in one status, oldest first.
+    pub fn list_agent_runs_by_status(
+        &self,
+        status: aether_agent::AgentRunStatus,
+        limit: Option<u32>,
+    ) -> Result<AgentRunListView, CoreApiError> {
+        let limit = validate_agent_run_limit(limit)?;
+        match self.submit_query(QueryRequest::AgentRunsByStatus { status })? {
+            QueryResponse::AgentRuns(runs) => self.agent_run_list_view(runs, limit),
             _ => Err(CoreApiError::ReadFailed(
                 "unexpected query response shape".to_owned(),
             )),
@@ -487,7 +1264,7 @@ impl CoreTaskApi {
     fn submit_task(&self, command: TaskCommand) -> Result<CommandOutcome, CoreApiError> {
         match self.handle.submit_task(command, self.timeout) {
             Ok(TaskSubmitOutcome::Committed(success)) => Ok(CommandOutcome::Committed {
-                task: task_state_view(&success.task),
+                task: task_state_view(&success.task)?,
                 replayed: success.replayed,
             }),
             Ok(TaskSubmitOutcome::Rejected(error)) => {
@@ -521,6 +1298,29 @@ impl CoreTaskApi {
 /*  Mapping                                                                   */
 /* -------------------------------------------------------------------------- */
 
+/// P1-2C: current wall clock in epoch milliseconds.
+fn now_ms_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// P1-2C: validate an AgentRun list limit, defaulting to the maximum.
+fn validate_agent_run_limit(limit: Option<u32>) -> Result<usize, CoreApiError> {
+    match limit {
+        Some(limit) if limit == 0 || limit > MAX_AGENT_RUN_LIST_LIMIT => {
+            Err(CoreApiError::InvalidRequest(format!(
+                "limit must be between 1 and {MAX_AGENT_RUN_LIST_LIMIT}"
+            )))
+        }
+        Some(limit) => Ok(limit as usize),
+        None => Ok(MAX_AGENT_RUN_LIST_LIMIT as usize),
+    }
+}
+
+
 fn api_provenance() -> Result<RuntimeProvenance, CoreApiError> {
     RuntimeProvenance::simulated("aether-host-api").map_err(|error| {
         CoreApiError::InvalidRequest(format!("cannot build command provenance: {error}"))
@@ -546,42 +1346,61 @@ fn validate_create(request: &TaskCreateRequest) -> Result<(), CoreApiError> {
     Ok(())
 }
 
-fn task_view(item: crate::core_loop::TaskQueryItem) -> TaskView {
-    TaskView {
+fn task_view(item: crate::core_loop::TaskQueryItem) -> Result<TaskView, CoreApiError> {
+    let provenance = decode_provenance(&item.task_id, &item.provenance_json)?;
+    Ok(TaskView {
         status: TaskStatusView::from_wire(&item.status),
         task_id: item.task_id,
         run_id: item.run_id,
         agent_id: item.agent_id,
         title: item.title,
         status_wire: item.status,
+        provenance,
         created_at_ms: item.created_at_ms,
         updated_at_ms: item.updated_at_ms,
         revision: item.revision,
-    }
+    })
 }
 
-fn task_state_view(state: &crate::core_loop::TaskState) -> TaskView {
-    TaskView {
+fn task_state_view(state: &crate::core_loop::TaskState) -> Result<TaskView, CoreApiError> {
+    let provenance = decode_provenance(&state.task_id, &state.provenance_json)?;
+    Ok(TaskView {
         task_id: state.task_id.clone(),
         run_id: state.run_id.clone(),
         agent_id: state.agent_id.clone(),
         title: state.title.clone(),
         status: TaskStatusView::from_wire(&state.status),
         status_wire: state.status.clone(),
+        provenance,
         created_at_ms: state.created_at_ms,
         updated_at_ms: state.updated_at_ms,
         revision: state.revision,
-    }
+    })
 }
 
-fn task_list_view(page: crate::core_loop::TaskPage) -> TaskListView {
-    TaskListView {
+/// Decode the persisted `provenance_json` column into a validated provenance.
+///
+/// The column is `NOT NULL` with a non-blank CHECK constraint, so a failure
+/// means corrupted data. It is reported, never replaced with a default.
+fn decode_provenance(
+    task_id: &str,
+    provenance_json: &str,
+) -> Result<RuntimeProvenance, CoreApiError> {
+    serde_json::from_str(provenance_json).map_err(|error| {
+        CoreApiError::PersistenceFailure(format!(
+            "task {task_id} has unparsable provenance: {error}"
+        ))
+    })
+}
+
+fn task_list_view(page: crate::core_loop::TaskPage) -> Result<TaskListView, CoreApiError> {
+    Ok(TaskListView {
         system_revision: page.system_revision,
-        items: page.items.into_iter().map(task_view).collect(),
+        items: page.items.into_iter().map(task_view).collect::<Result<Vec<_>, _>>()?,
         has_more: page.has_more,
         next_cursor: page.next_cursor,
         total: page.total.unwrap_or(0),
-    }
+    })
 }
 
 fn map_command_error(error: TaskCommandError) -> TaskCommandErrorView {
@@ -662,6 +1481,128 @@ fn filter_for(view: TaskStatusView) -> crate::core_loop::TaskStatusFilter {
         TaskStatusView::Cancelled => F::Cancelled,
         TaskStatusView::Failed => F::Failed,
     }
+}
+
+/// Convert a persisted Task row into the single authoritative wire contract.
+///
+/// This is the *only* place a Task crosses from the Core's internal model into
+/// `aether_protocol::TaskSnapshot`. Two invariants are enforced here rather
+/// than being silently degraded:
+///
+/// - `status` must be one of the six known values. A row whose status is not
+///   recognised is a data-integrity fault, not a Task that can be published
+///   with a null status.
+/// - `provenance_json` must parse into a valid [`RuntimeProvenance`]. The column
+///   is `NOT NULL` and non-blank, and provenance is a product invariant, so an
+///   unparsable value is reported instead of being dropped.
+///
+/// `revision` is narrowed to `u32` for the wire; the aggregate revision cannot
+/// realistically approach that bound, and a value beyond it is rejected rather
+/// than truncated.
+pub fn task_snapshot_from_row(
+    item: &crate::core_loop::TaskQueryItem,
+) -> Result<aether_protocol::TaskSnapshot, CoreApiError> {
+    let status = TaskStatusView::from_wire(&item.status).ok_or_else(|| {
+        CoreApiError::PersistenceFailure(format!(
+            "task {} has an unrecognised persisted status; it cannot be published",
+            item.task_id
+        ))
+    })?;
+    let provenance: RuntimeProvenance = serde_json::from_str(&item.provenance_json).map_err(|error| {
+        CoreApiError::PersistenceFailure(format!(
+            "task {} has unparsable provenance: {error}",
+            item.task_id
+        ))
+    })?;
+    let revision = u32::try_from(item.revision).map_err(|_| {
+        CoreApiError::PersistenceFailure(format!(
+            "task {} revision {} exceeds the wire contract bound",
+            item.task_id, item.revision
+        ))
+    })?;
+    Ok(aether_protocol::TaskSnapshot {
+        task_id: wire_task_id(&item.task_id)?,
+        run_id: wire_run_id(&item.run_id)?,
+        agent_id: wire_agent_id(&item.agent_id)?,
+        title: item.title.clone(),
+        status: domain_status_of(status),
+        provenance,
+        revision,
+        created_at_ms: unix_millis_of(item.created_at_ms),
+        updated_at_ms: unix_millis_of(item.updated_at_ms),
+    })
+}
+
+/// Convert an application [`TaskView`] into the authoritative wire contract.
+///
+/// `TaskView` is the application-facing projection; it keeps `status_wire` for
+/// diagnostics and exposes `status` as an `Option` so an unrecognised persisted
+/// value is visible rather than hidden. Publishing a Task requires a closed
+/// status, so this conversion fails instead of emitting `null`.
+pub fn task_snapshot_from_view(view: &TaskView) -> Result<aether_protocol::TaskSnapshot, CoreApiError> {
+    let status = view.status.ok_or_else(|| {
+        CoreApiError::PersistenceFailure(format!(
+            "task {} has an unrecognised persisted status; it cannot be published",
+            view.task_id
+        ))
+    })?;
+    let revision = u32::try_from(view.revision).map_err(|_| {
+        CoreApiError::PersistenceFailure(format!(
+            "task {} revision {} exceeds the wire contract bound",
+            view.task_id, view.revision
+        ))
+    })?;
+    Ok(aether_protocol::TaskSnapshot {
+        task_id: wire_task_id(&view.task_id)?,
+        run_id: wire_run_id(&view.run_id)?,
+        agent_id: wire_agent_id(&view.agent_id)?,
+        title: view.title.clone(),
+        status: domain_status_of(status),
+        provenance: view.provenance.clone(),
+        revision,
+        created_at_ms: unix_millis_of(view.created_at_ms),
+        updated_at_ms: unix_millis_of(view.updated_at_ms),
+    })
+}
+
+/// Map the application status view back to the protocol's `TaskStatus`.
+fn domain_status_of(view: TaskStatusView) -> TaskStatus {
+    match view {
+        TaskStatusView::Queued => TaskStatus::Queued,
+        TaskStatusView::Running => TaskStatus::Running,
+        TaskStatusView::Review => TaskStatus::Review,
+        TaskStatusView::Completed => TaskStatus::Completed,
+        TaskStatusView::Cancelled => TaskStatus::Cancelled,
+        TaskStatusView::Failed => TaskStatus::Failed,
+    }
+}
+
+/* Validated wire identifiers. The persisted columns are `NOT NULL` with
+ * non-blank CHECK constraints, so a failure here means corrupt data; it is
+ * reported rather than replaced with a placeholder. */
+
+fn wire_task_id(value: &str) -> Result<aether_domain::TaskId, CoreApiError> {
+    aether_domain::TaskId::new(value).map_err(|error| {
+        CoreApiError::PersistenceFailure(format!("task id {value:?} is not a valid wire id: {error}"))
+    })
+}
+
+fn wire_run_id(value: &str) -> Result<aether_domain::RunId, CoreApiError> {
+    aether_domain::RunId::new(value).map_err(|error| {
+        CoreApiError::PersistenceFailure(format!("run id {value:?} is not a valid wire id: {error}"))
+    })
+}
+
+fn wire_agent_id(value: &str) -> Result<aether_domain::AgentId, CoreApiError> {
+    aether_domain::AgentId::new(value).map_err(|error| {
+        CoreApiError::PersistenceFailure(format!(
+            "agent id {value:?} is not a valid wire id: {error}"
+        ))
+    })
+}
+
+fn unix_millis_of(value: u64) -> UnixMillis {
+    UnixMillis::from_millis(value).unwrap_or(UnixMillis::MAX)
 }
 
 /// Decode one persisted journal record into an application event view.

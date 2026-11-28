@@ -394,6 +394,9 @@ export function parseTaskSnapshot(value: unknown): TaskSnapshot {
     title: requireString(record.title, 'TaskSnapshot.title'),
     status: requireOneOf(record.status, 'TaskSnapshot.status', TASK_STATUSES),
     provenance: parseRuntimeProvenance(record.provenance),
+    // The authoritative aggregate revision is part of the contract: a Task
+    // snapshot without it cannot be used for a revision-checked command.
+    revision: requireUint32(record.revision, 'TaskSnapshot.revision'),
     created_at_ms: requireUnixMillis(record.created_at_ms, 'TaskSnapshot.created_at_ms'),
     updated_at_ms: requireUnixMillis(record.updated_at_ms, 'TaskSnapshot.updated_at_ms'),
   };

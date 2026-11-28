@@ -1,0 +1,23 @@
+[package]
+name = "aether-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "P1-2A AgentRun domain model, lifecycle state machine and Core-facing port."
+
+# P1-2A: this crate has NO dependencies at all, and that is deliberate.
+#
+# It is what makes "an AgentRun can never write the Store" a structural fact
+# rather than a convention: with no dependency on rusqlite, on `aether-core`, or
+# on anything else, this crate has no way to reach a SQLite connection, the
+# Store, a write transaction, a file or a socket. Persistence is supplied by the
+# Core behind the `AgentRunRepository` port, which this crate only *consumes*.
+#
+# Adding any dependency here would weaken that guarantee and must not be done
+# casually.
+
+[lints]
+workspace = true

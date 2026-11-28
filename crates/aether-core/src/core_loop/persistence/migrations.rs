@@ -18,6 +18,12 @@ pub(super) const VERSION_THREE_SQL: &str =
     include_str!("../../../migrations/0003_event_journal_outbox.sql");
 pub(super) const VERSION_FOUR_SQL: &str = include_str!("../../../migrations/0004_core_epoch.sql");
 const VERSION_FIVE_SQL: &str = include_str!("../../../migrations/0005_task_state.sql");
+const VERSION_SIX_SQL: &str = include_str!("../../../migrations/0006_agent_runs.sql");
+const VERSION_SEVEN_SQL: &str = include_str!("../../../migrations/0007_agent_run_recovery.sql");
+// P1-3A-3-B1: the AgentResult delivery table. Additive only: one new table and
+// two indexes, no ALTER of an existing table, so an older database upgrades
+// without changing the meaning of a single existing row.
+const VERSION_EIGHT_SQL: &str = include_str!("../../../migrations/0008_agent_results.sql");
 
 const CHECKSUM_VERSION: u32 = 1;
 const INITIAL_CHECKSUM: u64 = 16_425_296_560_739_916_283;
@@ -25,6 +31,9 @@ const VERSION_TWO_CHECKSUM: u64 = 3_583_432_469_611_216_262;
 const VERSION_THREE_CHECKSUM: u64 = 2_620_536_609_640_538_348;
 const VERSION_FOUR_CHECKSUM: u64 = 8_015_440_143_142_296_099;
 const VERSION_FIVE_CHECKSUM: u64 = 16_255_013_396_811_858_812;
+const VERSION_SIX_CHECKSUM: u64 = 2_541_261_700_267_145_587;
+const VERSION_SEVEN_CHECKSUM: u64 = 11_481_757_104_830_171_105;
+const VERSION_EIGHT_CHECKSUM: u64 = 10_146_948_793_734_634_923;
 
 struct MigrationSpec {
     version: u32,
@@ -63,6 +72,24 @@ const MIGRATIONS: &[MigrationSpec] = &[
         name: "0005_task_state",
         sql: VERSION_FIVE_SQL,
         checksum: VERSION_FIVE_CHECKSUM,
+    },
+    MigrationSpec {
+        version: 6,
+        name: "0006_agent_runs",
+        sql: VERSION_SIX_SQL,
+        checksum: VERSION_SIX_CHECKSUM,
+    },
+    MigrationSpec {
+        version: 7,
+        name: "0007_agent_run_recovery",
+        sql: VERSION_SEVEN_SQL,
+        checksum: VERSION_SEVEN_CHECKSUM,
+    },
+    MigrationSpec {
+        version: 8,
+        name: "0008_agent_results",
+        sql: VERSION_EIGHT_SQL,
+        checksum: VERSION_EIGHT_CHECKSUM,
     },
 ];
 
@@ -269,6 +296,45 @@ fn migration_checksum(sql: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// P1-2E-B2-2-R1: build a database at exactly `target` version.
+///
+/// Test-only. It applies the repository's own migration SQL, in order, using the
+/// same constants and the same `schema_migrations` / `user_version` bookkeeping
+/// the real runner uses, then stops. That lets a test create a genuine v6
+/// database and hand it to the real [`migrate`] to observe the v6 -> v7 upgrade.
+///
+/// Nothing here is a production code path, and `CURRENT_SCHEMA_VERSION` is never
+/// touched: the resulting database is simply older than the current build.
+#[cfg(test)]
+pub(super) fn migrate_to_version(connection: &mut rusqlite::Connection, target: u32) -> Result<()> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(PersistenceError::from)?;
+    for migration in MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= target)
+    {
+        transaction
+            .execute_batch(migration.sql)
+            .map_err(|error| PersistenceError::MigrationFailed {
+                version: migration.version,
+                message: error.to_string(),
+            })?;
+    }
+    // No history rows are written here: the real runner backfills history for
+    // every version up to the target when it migrates, so a v6 database with an
+    // empty `schema_migrations` is exactly the shape an upgraded-from-v1 file
+    // has, and `migrate()` fills it in.
+    transaction
+        .pragma_update(None, "user_version", i64::from(target))
+        .map_err(|error| PersistenceError::MigrationFailed {
+            version: target,
+            message: error.to_string(),
+        })?;
+    transaction.commit().map_err(PersistenceError::from)?;
+    Ok(())
 }
 
 #[cfg(test)]

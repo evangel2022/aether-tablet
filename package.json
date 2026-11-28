@@ -13,13 +13,18 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
+    "p04b:build": "node scripts/p04b/build-core.mjs",
+    "p04b:e2e": "npm run p04b:build && playwright test --config playwright.p04b.config.ts",
     "protocol:schema": "cargo run --manifest-path crates/Cargo.toml -q -p aether-protocol --bin export-schema",
     "protocol:types": "node scripts/generate-protocol-types.mjs",
     "protocol:generate": "npm run protocol:schema && npm run protocol:types",
     "protocol:check": "node scripts/check-protocol-generated.mjs",
     "protocol:generator:test": "node --test scripts/generate-protocol-types.test.mjs",
     "arch:check": "node scripts/check-architecture-boundaries.mjs",
-    "arch:checker:test": "cargo test --manifest-path tools/archcheck/Cargo.toml --locked --offline"
+    "arch:checker:test": "cargo test --manifest-path tools/archcheck/Cargo.toml --locked --offline",
+    "desktop:build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/desktop/build-desktop.ps1",
+    "desktop:start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/desktop/start-aether-tablet.ps1",
+    "desktop:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/desktop/stop-aether-tablet.ps1"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.0",

@@ -6,8 +6,16 @@ members = [
     "aether-platform-api",
     "aether-platform-windows",
     "aether-core",
+    "aether-agent",
     "aether-host",
 ]
+# P0-6.5-TAURI: the Windows desktop shell is its OWN workspace.
+#
+# It must not join this workspace: `crates/Cargo.toml` is the Core's build root
+# and its Cargo.lock is a protected artifact of the Core (identity binding and
+# recovery evidence depend on exact dependency resolution). Keeping the desktop
+# shell separate leaves `crates/Cargo.lock` byte-identical.
+exclude = ["../src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,7 +33,16 @@ schemars = { version = "0.8", features = ["derive"] }
 tiny_http = "0.12"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# P0-4C-B2-A6-P1-R1: relaxed from `forbid` to `deny` so exactly one module
+# (`aether-platform-windows/src/acl.rs`) can call the Win32 security APIs needed
+# to set and verify a Windows DACL. Those APIs are exposed by the `windows`
+# crate only as `unsafe fn`, and `forbid` cannot be overridden by any `allow`.
+#
+# This relaxation is not self-enforcing, so it is paired with a hard guard:
+# `scripts/check-architecture-boundaries.mjs` fails the build if `allow(
+# unsafe_code)` appears in ANY file other than that one module. Run
+# `node scripts/check-architecture-boundaries.mjs` to verify the boundary.
+unsafe_code = "deny"
 unused_must_use = "deny"
 
 [workspace.lints.clippy]

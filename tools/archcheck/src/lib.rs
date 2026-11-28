@@ -66,17 +66,104 @@ pub fn analyze_source(
     analyze_source_with_options(source, allow_exit_code, allow_fs, false)
 }
 
+/// Layered I/O authority for one source file.
+///
+/// The Core crates (`aether-domain`, `aether-protocol`, `aether-platform-api`,
+/// `aether-core`) keep the strict, original posture: no filesystem, network,
+/// process or Windows-conditional code at all.
+///
+/// The two boundary crates own I/O by construction and are therefore granted
+/// the *capability* they exist for, and nothing more:
+///
+/// - `aether-platform-windows` implements the platform adapter: it may use the
+///   filesystem and Windows-conditional code (`cfg(windows)`), because that is
+///   precisely its single responsibility. It may not use the network.
+/// - `aether-host` is the composition root and the loopback HTTP adapter: it
+///   may use the filesystem, the network and the process API (exit codes and
+///   child commands) plus Windows-conditional code.
+///
+/// Role grants never relax the rules that apply to every crate: the
+/// platform/UI path denylist (`tauri`, `windows`, `windows_sys`, `winapi`,
+/// `web_sys`, `wasm_bindgen`, `react`), the TestPrincipal/`a0` test-identity
+/// rule and the public Core Loop/Persistence exposure rule all remain in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoRole {
+    /// Core crates: no I/O of any kind (original, unchanged posture).
+    Core,
+    /// `aether-platform-windows`: filesystem + Windows-conditional code.
+    PlatformAdapter,
+    /// `aether-host`: composition root with filesystem, network and process.
+    CompositionRoot,
+}
+
+impl IoRole {
+    fn allows_fs(self) -> bool {
+        matches!(self, Self::PlatformAdapter | Self::CompositionRoot)
+    }
+
+    fn allows_net(self) -> bool {
+        matches!(self, Self::CompositionRoot)
+    }
+
+    fn allows_process(self) -> bool {
+        matches!(self, Self::CompositionRoot)
+    }
+
+    /// Process access inside a *test-only* file of the platform adapter.
+    ///
+    /// The adapter's integration tests must spawn real child processes to prove
+    /// OS-level lock exclusion; that is the only way to demonstrate the
+    /// property. The grant is scoped by the caller to `tests/*.rs` files, and
+    /// the adapter's production sources never receive it.
+    fn allows_test_process(self, in_tests_dir: bool) -> bool {
+        matches!(self, Self::PlatformAdapter) && in_tests_dir
+    }
+
+    fn allows_windows_cfg(self) -> bool {
+        !matches!(self, Self::Core)
+    }
+
+    /// Whether this role may name the `windows` path segment.
+    ///
+    /// `windows` is on the platform/UI denylist because Core crates must not
+    /// reach for platform implementation details. The Windows platform adapter
+    /// exists to do exactly that, so for that role the segment is permitted.
+    /// `tauri`, `windows_sys`, `winapi`, `web_sys`, `wasm_bindgen` and `react`
+    /// stay forbidden for every role.
+    fn allows_windows_segment(self) -> bool {
+        matches!(self, Self::PlatformAdapter)
+    }
+}
+
 fn analyze_source_with_options(
     source: &str,
     allow_exit_code: bool,
     allow_fs: bool,
     allow_test_identity: bool,
 ) -> Result<Vec<Violation>, syn::Error> {
+    analyze_source_with_role(source, allow_exit_code, allow_fs, allow_test_identity, IoRole::Core)
+}
+
+/// Whether a source path lives directly under a crate `tests/` directory.
+fn path_is_in_tests_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == "tests")
+}
+
+fn analyze_source_with_role(
+    source: &str,
+    allow_exit_code: bool,
+    allow_fs: bool,
+    allow_test_identity: bool,
+    role: IoRole,
+) -> Result<Vec<Violation>, syn::Error> {
     let file = syn::parse_file(source)?;
     let mut visitor = BoundaryVisitor {
         allow_exit_code,
         allow_fs,
         allow_test_identity,
+        role,
+        in_tests_dir: false,
         source_relative: None,
         source_dir: None,
         module_dir: None,
@@ -124,6 +211,19 @@ pub fn analyze_file(
     allow_exit_code: bool,
     allow_fs: bool,
 ) -> Result<Vec<Violation>, String> {
+    analyze_file_with_role(path, allow_exit_code, allow_fs, IoRole::Core)
+}
+
+/// Analyze one file under an explicit [`IoRole`].
+///
+/// The role is derived by the caller from the crate the file belongs to; it
+/// only widens the I/O capabilities that crate owns by design.
+pub fn analyze_file_with_role(
+    path: &Path,
+    allow_exit_code: bool,
+    allow_fs: bool,
+    role: IoRole,
+) -> Result<Vec<Violation>, String> {
     let canonical_path = std::fs::canonicalize(path)
         .map_err(|error| format!("failed to resolve {}: {error}", path.display()))?;
     let Some(repo_root) = find_repo_root(&canonical_path) else {
@@ -148,6 +248,7 @@ pub fn analyze_file(
         &root_context,
         "",
         allow_exit_code,
+        role,
         &mut completed,
         &mut active,
         &mut violations,
@@ -160,6 +261,7 @@ fn analyze_context(
     context: &AnalysisContext,
     origin: &str,
     allow_exit_code: bool,
+    role: IoRole,
     completed: &mut HashSet<AnalysisContext>,
     active: &mut HashSet<AnalysisContext>,
     violations: &mut Vec<Violation>,
@@ -187,6 +289,8 @@ fn analyze_context(
             allow_exit_code,
             allow_fs: context.allow_fs,
             allow_test_identity: context.allow_test_identity,
+            role,
+            in_tests_dir: path_is_in_tests_dir(&context.path),
             source_relative,
             source_dir: context.path.parent().map(Path::to_path_buf),
             module_dir: Some(context.module_dir.clone()),
@@ -220,6 +324,7 @@ fn analyze_context(
                 &target_context,
                 &origin_label,
                 allow_exit_code,
+                role,
                 completed,
                 active,
                 violations,
@@ -360,6 +465,9 @@ struct BoundaryVisitor {
     allow_exit_code: bool,
     allow_fs: bool,
     allow_test_identity: bool,
+    role: IoRole,
+    /// True when the analyzed file lives in a crate `tests/` directory.
+    in_tests_dir: bool,
     source_relative: Option<String>,
     source_dir: Option<PathBuf>,
     module_dir: Option<PathBuf>,
@@ -385,14 +493,15 @@ impl BoundaryVisitor {
             )));
         }
 
-        if segments.iter().any(|segment| segment == "net") {
+        if segments.iter().any(|segment| segment == "net") && !self.role.allows_net() {
             self.violations.push(Violation::new(format!(
                 "network path is forbidden: {}",
                 segments.join("::")
             )));
         }
 
-        if segments.iter().any(|segment| segment == "fs") && !self.allow_fs {
+        if segments.iter().any(|segment| segment == "fs") && !self.allow_fs && !self.role.allows_fs()
+        {
             self.violations.push(Violation::new(format!(
                 "filesystem path is forbidden: {}",
                 segments.join("::")
@@ -400,14 +509,16 @@ impl BoundaryVisitor {
         }
 
         if let Some(process_index) = segments.iter().position(|segment| segment == "process") {
-            let allowed_process = self.allow_exit_code
-                && segments
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, segment)| *segment == "process")
-                    .all(|(index, _)| {
-                        segments.get(index + 1).map(String::as_str) == Some("ExitCode")
-                    });
+            let allowed_process = self.role.allows_process()
+                || self.role.allows_test_process(self.in_tests_dir)
+                || (self.allow_exit_code
+                    && segments
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, segment)| *segment == "process")
+                        .all(|(index, _)| {
+                            segments.get(index + 1).map(String::as_str) == Some("ExitCode")
+                        }));
             if !allowed_process {
                 self.violations.push(Violation::new(format!(
                     "process path is forbidden: {}",
@@ -419,6 +530,9 @@ impl BoundaryVisitor {
 
         for segment in segments {
             if FORBIDDEN_PATH_SEGMENTS.contains(&segment.as_str()) {
+                if segment == "windows" && self.role.allows_windows_segment() {
+                    continue;
+                }
                 self.violations.push(Violation::new(format!(
                     "platform/UI path is forbidden: {}",
                     segments.join("::")
@@ -776,7 +890,9 @@ impl<'ast> Visit<'ast> for BoundaryVisitor {
     fn visit_attribute(&mut self, attribute: &'ast Attribute) {
         if attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr") {
             let tokens = attribute.meta.to_token_stream().to_string();
-            if tokens.contains("windows") || tokens.contains("target_os = \"windows\"") {
+            if (tokens.contains("windows") || tokens.contains("target_os = \"windows\""))
+                && !self.role.allows_windows_cfg()
+            {
                 self.violations
                     .push(Violation::new("Windows cfg attribute is forbidden"));
             }
@@ -832,7 +948,15 @@ impl BoundaryVisitor {
             match token {
                 TokenTree::Ident(ident) => {
                     let name = ident.to_string();
-                    if name == "process" || name == "fs" || name == "net" {
+                    // The role-aware capabilities apply here too: a composition
+                    // root or platform adapter may legitimately name these APIs
+                    // in a macro expansion.
+                    let io_forbidden = (name == "process"
+                        && !self.role.allows_process()
+                        && !self.role.allows_test_process(self.in_tests_dir))
+                        || (name == "fs" && !self.role.allows_fs() && !self.allow_fs)
+                        || (name == "net" && !self.role.allows_net());
+                    if io_forbidden {
                         self.violations.push(Violation::new(format!(
                             "forbidden API name in macro token stream: {name}"
                         )));

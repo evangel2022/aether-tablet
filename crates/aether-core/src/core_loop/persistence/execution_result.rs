@@ -17,6 +17,16 @@ use crate::core_loop::task_command::{
 /// Terminal Journal event type emitted when an execution result is committed.
 pub const TASK_EXECUTION_COMPLETED_EVENT: &str = "task.execution_completed";
 
+/// Journal event type emitted for every finished execution step.
+///
+/// P0-6: the schema has no `execution_step` table and Migration SQL is frozen,
+/// so a step is persisted as a Journal event whose `payload_json` carries the
+/// full `ExecutionStepRecord`. This reuses the existing durable event log, the
+/// existing `aggregate_sequence` ordering and the existing per-Task aggregate,
+/// so steps are ordered, durable and tenant-scoped exactly like the events they
+/// sit beside. No new storage is introduced.
+pub const TASK_EXECUTION_STEP_EVENT: &str = "task.execution_step";
+
 /// Identity of one execution attempt, derived from the claimed Outbox row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionResultIdentity {
@@ -105,6 +115,21 @@ pub(crate) fn commit_execution_result(
     identity: &ExecutionResultIdentity,
     outcome: &ExecutionResultOutcome,
     now_ms: u64,
+) -> Result<std::result::Result<ExecutionCommit, ExecutionResultRejection>> {
+    commit_execution_result_with_steps(writable, identity, outcome, now_ms, &[])
+}
+
+/// P0-6: commit a result together with its execution step trail.
+///
+/// The step events are appended inside the SAME IMMEDIATE transaction as the
+/// terminal Task state, so a Task can never be terminal while its steps are
+/// missing, and a step can never be durable without its attempt committing.
+pub(crate) fn commit_execution_result_with_steps(
+    writable: &mut WriteTransaction<'_>,
+    identity: &ExecutionResultIdentity,
+    outcome: &ExecutionResultOutcome,
+    now_ms: u64,
+    steps: &[crate::core_loop::execution::ExecutionStepRecord],
 ) -> Result<std::result::Result<ExecutionCommit, ExecutionResultRejection>> {
     let expected_status = match outcome {
         ExecutionResultOutcome::Succeeded => "completed",
@@ -206,6 +231,20 @@ pub(crate) fn commit_execution_result(
             task.provenance_json.clone(),
             now_ms,
         ));
+    // P0-6: append one durable event per executed step, in step order, in the
+    // same transaction as the terminal state.
+    let mut plan = plan;
+    for step in steps {
+        plan = plan.append_event(EventDraft::new(
+            TASK_AGGREGATE_TYPE,
+            &identity.task_id,
+            TASK_EXECUTION_STEP_EVENT,
+            1,
+            step.to_payload_json(),
+            task.provenance_json.clone(),
+            step.completed_at_ms.unwrap_or(now_ms),
+        ));
+    }
     writable.execute_plan_internal(&plan)?;
 
     // 10: mark the execution intent delivered in the same transaction.

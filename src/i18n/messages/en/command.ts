@@ -47,7 +47,7 @@ const command = {
   'command.plan.progressAria': 'Simulated plan progress',
   'command.plan.stages': '{completed}/{total} stages',
   'command.plan.status.running': 'Simulating locally',
-  'command.plan.status.ready': 'Ready for review',
+  'command.plan.status.ready': 'Submitted',
   'command.plan.status.cancelled': 'Stopped',
   'command.plan.step.done': 'Done',
   'command.plan.step.now': 'Now',
@@ -72,7 +72,7 @@ const command = {
   'command.step.draft.label': 'Draft a plan',
   'command.step.draft.detail':
     'Prepared a reviewable outline with five visible steps.',
-  'command.step.ready.label': 'Ready for review',
+  'command.step.ready.label': 'Submitted',
   'command.step.ready.detail':
     'Demo plan complete. A simulated task will be added to Tasks.',
 
@@ -96,13 +96,13 @@ const command = {
   'command.context.run.cancelled': 'Stopped',
 
   'command.task.description':
-    'A reviewable plan created from the Command Center demo request “{prompt}”. Everything here is simulated locally — no model or agent backend was called.',
-  'command.task.due': 'Awaiting review',
+    'An execution plan created from the Command Center request “{prompt}”.',
+  'command.task.due': 'Submitted',
   'command.task.tagCommandDemo': 'Command demo',
   'command.task.tagSimulated': 'Simulated',
   'command.task.output':
     'Deterministic demo output. The plan was assembled from local templates by the UI simulation layer, not by a language model.',
-  'command.notification.title': 'Demo plan ready for review',
+  'command.notification.title': 'Plan submitted',
   'command.notification.body':
     '{agent} simulated a plan: “{title}”.',
 } as const;

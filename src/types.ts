@@ -21,6 +21,7 @@ export interface LocalizedText {
 export type PageId =
   | 'home'
   | 'command'
+  | 'assistant'
   | 'agents'
   | 'tasks'
   | 'apps'
@@ -30,6 +31,7 @@ export type PageId =
 
 export type AppId =
   | 'command'
+  | 'assistant'
   | 'agents'
   | 'tasks'
   | 'files'
@@ -142,6 +144,17 @@ export interface TaskRecord {
   updatedAtMs?: number;
   /** Observable demo execution events, most recent last. */
   events?: TaskExecutionEvent[];
+  /**
+   * P0-7.1: true when this record was materialised from a real Core Host
+   * snapshot.
+   *
+   * `origin` cannot answer this: the Host reports
+   * `provenance.kind === 'simulated'` for its deterministic runtime, which maps
+   * onto the same `'demo'` origin a locally-simulated task uses. Anything that
+   * needs to know whether an id exists in the Host must read this flag instead
+   * of guessing from `origin`.
+   */
+  hostBacked?: boolean;
 }
 
 export type TaskScenario = 'success' | 'failure' | 'timeout';

@@ -2,11 +2,12 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use aether_archcheck::analyze_file;
+use aether_archcheck::{analyze_file_with_role, IoRole};
 
 fn main() -> ExitCode {
     let mut allow_exit_code = HashSet::new();
     let mut allow_fs = HashSet::new();
+    let mut role = IoRole::Core;
     let mut files = Vec::new();
     let mut arguments = std::env::args().skip(1);
 
@@ -26,6 +27,21 @@ fn main() -> ExitCode {
                 };
                 allow_fs.insert(PathBuf::from(path));
             }
+            "--role" => {
+                let Some(value) = arguments.next() else {
+                    eprintln!("aether-archcheck: --role requires core|platform-adapter|composition-root");
+                    return ExitCode::from(2);
+                };
+                role = match value.as_str() {
+                    "core" => IoRole::Core,
+                    "platform-adapter" => IoRole::PlatformAdapter,
+                    "composition-root" => IoRole::CompositionRoot,
+                    other => {
+                        eprintln!("aether-archcheck: unknown --role {other:?}");
+                        return ExitCode::from(2);
+                    }
+                };
+            }
             _ => files.push(PathBuf::from(argument)),
         }
     }
@@ -37,10 +53,11 @@ fn main() -> ExitCode {
 
     let mut failed = false;
     for file in files {
-        match analyze_file(
+        match analyze_file_with_role(
             &file,
             allow_exit_code.contains(&file),
             allow_fs.contains(&file),
+            role,
         ) {
             Ok(violations) => {
                 for violation in violations {

@@ -53,10 +53,16 @@ impl Harness {
         self.host().authority().to_owned()
     }
 
+    /// The token currently in force.
+    ///
+    /// P1-2E-B2-8.1-R1: the server now hands out a copy of the live value rather
+    /// than a reference, because a rotation must not leave a caller holding a
+    /// stale secret it still believes is current.
     fn token(&self) -> String {
         self.host()
             .server()
             .token()
+            .expect("token lock is not poisoned")
             .reveal_to_bootstrap()
             .to_owned()
     }
@@ -312,8 +318,13 @@ fn b2_null_origin_is_rejected() {
     assert_eq!(response.status, 403, "{}", response.body);
 }
 
+/// P0-4B-S1: an absent Origin used to be rejected unconditionally. It is now
+/// admitted ONLY for GET/HEAD with a same-origin Fetch Metadata signal, because
+/// a real browser omits Origin on same-origin reads. This test keeps the
+/// original intent for every other shape: no Fetch Metadata at all is still a
+/// hard reject.
 #[test]
-fn b2_missing_origin_is_rejected() {
+fn b2_missing_origin_without_fetch_metadata_is_rejected() {
     let h = Harness::start("origin-missing");
     let token = h.token();
     let raw = format!(
@@ -322,6 +333,187 @@ fn b2_missing_origin_is_rejected() {
     );
     let response = exchange(h.addr(), raw.as_bytes());
     assert_eq!(response.status, 403, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "FORBIDDEN_ORIGIN");
+}
+
+/* -------------------------------------------------------------------------- */
+/*  P0-4B-S1: absent-Origin compatibility for browser same-origin reads       */
+/* -------------------------------------------------------------------------- */
+
+/// Build a raw request with explicit optional Origin and Fetch Metadata.
+fn raw_request(
+    authority: &str,
+    method: &str,
+    path: &str,
+    origin: Option<&str>,
+    fetch_site: Option<&str>,
+    token: Option<&str>,
+) -> String {
+    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(value) = origin {
+        raw.push_str(&format!("Origin: {value}\r\n"));
+    }
+    if let Some(value) = fetch_site {
+        raw.push_str(&format!("Sec-Fetch-Site: {value}\r\n"));
+        raw.push_str("Sec-Fetch-Mode: cors\r\n");
+    }
+    if let Some(value) = token {
+        raw.push_str(&format!("Authorization: Bearer {value}\r\n"));
+    }
+    raw.push_str("Connection: close\r\n\r\n");
+    raw
+}
+
+#[test]
+fn s1_absent_origin_same_origin_get_is_admitted_then_authenticated() {
+    let h = Harness::start("s1-get");
+    let token = h.token();
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("same-origin"), Some(&token));
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(response.json()["items"].is_array());
+}
+
+#[test]
+fn s1_absent_origin_same_origin_head_is_admitted() {
+    let h = Harness::start("s1-head");
+    let token = h.token();
+    // HEAD has no route, so the router answers 404 -- but it must NOT be 403,
+    // which proves the Origin gate admitted it.
+    let raw = raw_request(&h.authority(), "HEAD", "/api/v1/tasks", None, Some("same-origin"), Some(&token));
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_ne!(response.status, 403, "{}", response.body);
+}
+
+#[test]
+fn s1_absent_origin_same_origin_get_without_token_is_unauthorized() {
+    let h = Harness::start("s1-get-noauth");
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("same-origin"), None);
+    let response = exchange(h.addr(), raw.as_bytes());
+    // Passing the Origin gate must NOT imply authentication.
+    assert_eq!(response.status, 401, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "UNAUTHORIZED");
+}
+
+#[test]
+fn s1_absent_origin_head_without_token_is_unauthorized() {
+    let h = Harness::start("s1-head-noauth");
+    let raw = raw_request(&h.authority(), "HEAD", "/api/v1/tasks", None, Some("same-origin"), None);
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(response.status, 401, "{}", response.body);
+}
+
+#[test]
+fn s1_absent_origin_with_cross_site_is_rejected() {
+    let h = Harness::start("s1-cross-site");
+    let token = h.token();
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("cross-site"), Some(&token));
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(response.status, 403, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "FORBIDDEN_ORIGIN");
+}
+
+#[test]
+fn s1_absent_origin_with_same_site_is_rejected() {
+    let h = Harness::start("s1-same-site");
+    let token = h.token();
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("same-site"), Some(&token));
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(response.status, 403, "{}", response.body);
+}
+
+#[test]
+fn s1_absent_origin_with_fetch_site_none_is_rejected() {
+    let h = Harness::start("s1-none");
+    let token = h.token();
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("none"), Some(&token));
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(response.status, 403, "{}", response.body);
+}
+
+#[test]
+fn s1_absent_origin_write_methods_are_rejected() {
+    // No write method may ever be admitted without an Origin, even with a
+    // same-origin Fetch Metadata signal.
+    for (label, method, path) in [
+        ("post", "POST", "/api/v1/tasks"),
+        ("put", "PUT", "/api/v1/tasks"),
+        ("patch", "PATCH", "/api/v1/tasks"),
+        ("delete", "DELETE", "/api/v1/tasks"),
+    ] {
+        let h = Harness::start(&format!("s1-write-{label}"));
+        let token = h.token();
+        let raw = raw_request(&h.authority(), method, path, None, Some("same-origin"), Some(&token));
+        let response = exchange(h.addr(), raw.as_bytes());
+        assert_eq!(response.status, 403, "{method} must be rejected: {}", response.body);
+    }
+}
+
+#[test]
+fn s1_empty_origin_is_not_treated_as_absent() {
+    let h = Harness::start("s1-empty-origin");
+    let token = h.token();
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", Some(""), Some("same-origin"), Some(&token));
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(response.status, 403, "{}", response.body);
+}
+
+#[test]
+fn s1_prefix_and_suffix_origin_tricks_are_rejected() {
+    let h = Harness::start("s1-tricks");
+    let token = h.token();
+    for origin in [
+        "http://127.0.0.1:4173/",
+        "http://127.0.0.1:41730",
+        "http://127.0.0.1:4173.evil.example",
+        "https://127.0.0.1:4173",
+        "http://localhost:4173",
+    ] {
+        let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", Some(origin), Some("same-origin"), Some(&token));
+        let response = exchange(h.addr(), raw.as_bytes());
+        assert_eq!(response.status, 403, "origin {origin} must be rejected: {}", response.body);
+    }
+}
+
+#[test]
+fn s1_bootstrap_without_origin_is_rejected() {
+    let h = Harness::start("s1-bootstrap");
+    // Bootstrap is a POST, so the absent-Origin exception must not apply.
+    let raw = raw_request(&h.authority(), "POST", "/api/v1/bootstrap", None, Some("same-origin"), None);
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(response.status, 403, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "FORBIDDEN_ORIGIN");
+}
+
+#[test]
+fn s1_exact_origin_get_still_works() {
+    let h = Harness::start("s1-exact-get");
+    let token = h.token();
+    let raw = request(
+        h.addr(),
+        &h.authority(),
+        "GET",
+        "/api/v1/tasks",
+        Some(&token),
+        None,
+    );
+    assert_eq!(raw.status, 200, "{}", raw.body);
+}
+
+#[test]
+fn s1_exact_origin_head_is_not_forbidden() {
+    let h = Harness::start("s1-exact-head");
+    let token = h.token();
+    let raw = raw_request(
+        &h.authority(),
+        "HEAD",
+        "/api/v1/tasks",
+        Some("http://127.0.0.1:4173"),
+        Some("same-origin"),
+        Some(&token),
+    );
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_ne!(response.status, 403, "{}", response.body);
 }
 
 #[test]
@@ -771,5 +963,517 @@ fn b2_shutdown_stops_new_requests() {
     assert!(
         refused.is_err(),
         "listener must not accept connections after shutdown"
+    );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  P0-2: HTTP Task responses must be the authoritative protocol contract     */
+/* -------------------------------------------------------------------------- */
+
+/// Every HTTP Task body must be exactly `aether_protocol::TaskSnapshot`.
+#[test]
+fn p02_task_response_is_the_authoritative_protocol_contract() {
+    let h = Harness::start("p02-contract");
+    let token = h.token();
+    let addr = h.addr();
+    let authority = h.authority();
+
+    let create = request(
+        addr,
+        &authority,
+        "POST",
+        "/api/v1/tasks",
+        Some(&token),
+        Some(&create_body("task-p02-1", "p02k1")),
+    );
+    assert_eq!(create.status, 201, "{}", create.body);
+    let created = create.json()["task"].clone();
+
+    // Re-parse the HTTP body through the protocol DTO. If the adapter renamed,
+    // dropped or added a semantically distinct field, this fails.
+    let decoded: aether_protocol::TaskSnapshot =
+        serde_json::from_value(created.clone()).expect("HTTP create body must decode as TaskSnapshot");
+
+    // GET must produce the identical contract body.
+    let get = request(
+        addr,
+        &authority,
+        "GET",
+        "/api/v1/tasks/task-p02-1",
+        Some(&token),
+        None,
+    );
+    assert_eq!(get.status, 200, "{}", get.body);
+    let fetched: aether_protocol::TaskSnapshot =
+        serde_json::from_value(get.json()).expect("HTTP get body must decode as TaskSnapshot");
+    assert_eq!(decoded, fetched, "create and get must agree on the contract");
+
+    // The advertised field set is exactly the contract's field set.
+    let mut actual: Vec<&str> = created
+        .as_object()
+        .expect("task is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    actual.sort_unstable();
+    let expected = serde_json::to_value(&decoded).expect("serialize");
+    let mut expected_keys: Vec<&str> = expected
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    expected_keys.sort_unstable();
+    assert_eq!(actual, expected_keys, "HTTP body must not add or drop contract fields");
+}
+
+#[test]
+fn p02_task_response_carries_provenance_and_never_status_wire() {
+    let h = Harness::start("p02-provenance");
+    let token = h.token();
+    let addr = h.addr();
+    let authority = h.authority();
+
+    let create = request(
+        addr,
+        &authority,
+        "POST",
+        "/api/v1/tasks",
+        Some(&token),
+        Some(&create_body("task-p02-2", "p02k2")),
+    );
+    assert_eq!(create.status, 201, "{}", create.body);
+    let body = create.json();
+    let task = &body["task"];
+
+    // Provenance is a product invariant, not an optional audit extra.
+    assert!(
+        task.get("provenance").is_some(),
+        "HTTP task must publish provenance: {}",
+        create.body
+    );
+    let provenance = &task["provenance"];
+    assert_eq!(provenance["kind"], "simulated");
+    assert!(
+        provenance["provider_id"].as_str().is_some_and(|value| !value.is_empty()),
+        "provider_id must be present"
+    );
+
+    // Exactly one status field: the raw persisted string is internal.
+    assert!(
+        task.get("status_wire").is_none(),
+        "status_wire must not leak onto the wire: {}",
+        create.body
+    );
+    assert_eq!(task["status"], "queued");
+
+    // revision is part of the contract and starts at 1.
+    assert_eq!(task["revision"], 1);
+}
+
+#[test]
+fn p02_list_response_items_are_contract_tasks() {
+    let h = Harness::start("p02-list");
+    let token = h.token();
+    let addr = h.addr();
+    let authority = h.authority();
+
+    for index in 0..2 {
+        let created = request(
+            addr,
+            &authority,
+            "POST",
+            "/api/v1/tasks",
+            Some(&token),
+            Some(&create_body(
+                &format!("task-p02-list-{index}"),
+                &format!("p02listk{index}"),
+            )),
+        );
+        assert_eq!(created.status, 201, "{}", created.body);
+    }
+
+    let list = request(addr, &authority, "GET", "/api/v1/tasks", Some(&token), None);
+    assert_eq!(list.status, 200, "{}", list.body);
+    let body = list.json();
+    let items = body["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 2);
+    for item in items {
+        let decoded: aether_protocol::TaskSnapshot =
+            serde_json::from_value(item.clone()).expect("list item must decode as TaskSnapshot");
+        assert_eq!(decoded.revision, 1);
+        assert!(item.get("status_wire").is_none(), "list item must not leak status_wire");
+    }
+}
+
+#[test]
+fn p02_revision_from_http_drives_optimistic_concurrency() {
+    let h = Harness::start("p02-revision");
+    let token = h.token();
+    let addr = h.addr();
+    let authority = h.authority();
+
+    let create = request(
+        addr,
+        &authority,
+        "POST",
+        "/api/v1/tasks",
+        Some(&token),
+        Some(&create_body("task-p02-rev", "p02revk")),
+    );
+    assert_eq!(create.status, 201, "{}", create.body);
+    let revision_of = |body: &serde_json::Value| -> u64 {
+        let task: aether_protocol::TaskSnapshot =
+            serde_json::from_value(body["task"].clone()).expect("contract task");
+        u64::from(task.revision)
+    };
+    let first = revision_of(&create.json());
+    assert_eq!(first, 1);
+
+    // Starting the task advances the revision reported by the same contract.
+    let start = request(
+        addr,
+        &authority,
+        "POST",
+        "/api/v1/tasks/task-p02-rev/start",
+        Some(&token),
+        Some(&transition_body(first, "p02start")),
+    );
+    assert_eq!(start.status, 200, "{}", start.body);
+    let second = revision_of(&start.json());
+    assert_eq!(second, first + 1, "a committed transition must advance revision");
+
+    // Replaying the stale revision is rejected, and the rejection is NOT a Task
+    // body. The exact code depends on whether the stale revision or the state
+    // machine is checked first; either way it must be a typed error, never a
+    // Task success payload.
+    let stale = request(
+        addr,
+        &authority,
+        "POST",
+        "/api/v1/tasks/task-p02-rev/start",
+        Some(&token),
+        Some(&transition_body(first, "p02stale")),
+    );
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    let stale_body = stale.json();
+    assert!(
+        stale_body["error"]["code"].is_string(),
+        "a rejection must carry a typed error code: {}",
+        stale.body
+    );
+    assert!(
+        stale_body.get("task").is_none(),
+        "an error response must never be mistaken for a Task success body"
+    );
+    assert!(stale_body.get("outcome").is_none());
+
+    // A genuinely stale revision on a still-transitionable Task is a conflict.
+    let created2 = request(
+        addr,
+        &authority,
+        "POST",
+        "/api/v1/tasks",
+        Some(&token),
+        Some(&create_body("task-p02-rev2", "p02rev2k")),
+    );
+    assert_eq!(created2.status, 201, "{}", created2.body);
+    let cancelled = request(
+        addr,
+        &authority,
+        "POST",
+        "/api/v1/tasks/task-p02-rev2/cancel",
+        Some(&token),
+        Some(&transition_body(1, "p02cancel")),
+    );
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    let stale_start = request(
+        addr,
+        &authority,
+        "POST",
+        "/api/v1/tasks/task-p02-rev2/start",
+        Some(&token),
+        Some(&transition_body(1, "p02stalestart")),
+    );
+    assert_eq!(stale_start.status, 409, "{}", stale_start.body);
+    let stale_start_body = stale_start.json();
+    let code = stale_start_body["error"]["code"].as_str().unwrap_or_default();
+    assert!(
+        code == "REVISION_CONFLICT" || code == "INVALID_TRANSITION",
+        "a stale revision must be rejected with a concurrency or transition error, got {code}"
+    );
+    assert!(stale_start_body.get("task").is_none());
+}
+
+/* -------------------------------------------------------------------------- */
+/*  P1-2E-B2-8.1-R1: session token rotation                                  */
+/* -------------------------------------------------------------------------- */
+
+/// One raw POST /api/v1/bootstrap frame with a chosen Origin.
+fn bootstrap_raw(authority: &str, origin: &str) -> String {
+    format!(
+        "POST /api/v1/bootstrap HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
+/// Bootstrap and return the issued token.
+fn bootstrap_token(h: &Harness) -> String {
+    let raw = bootstrap_raw(&h.authority(), ORIGIN);
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(response.status, 200, "{}", response.body);
+    response.json()["session_token"]
+        .as_str()
+        .expect("token in bootstrap response")
+        .to_owned()
+}
+
+/// Read a protected endpoint with a specific token.
+fn protected_status(h: &Harness, token: &str) -> u16 {
+    request(
+        h.addr(),
+        &h.authority(),
+        "GET",
+        "/api/v1/tasks",
+        Some(token),
+        None,
+    )
+    .status
+}
+
+#[test]
+fn r1_bootstrap_rotates_the_token() {
+    let h = Harness::start("r1-rotate");
+    let token_a = h.token();
+
+    let token_b = bootstrap_token(&h);
+
+    assert_ne!(token_a, token_b, "a bootstrap must issue a NEW token");
+    assert_eq!(
+        token_b,
+        h.token(),
+        "the issued token must be the one now in force"
+    );
+}
+
+#[test]
+fn r1_the_previous_token_is_rejected_after_rotation() {
+    let h = Harness::start("r1-old-dead");
+    let token_a = h.token();
+    assert_eq!(protected_status(&h, &token_a), 200, "A works before rotation");
+
+    let token_b = bootstrap_token(&h);
+
+    assert_eq!(
+        protected_status(&h, &token_a),
+        401,
+        "the previous token must be rejected"
+    );
+    assert_eq!(protected_status(&h, &token_b), 200, "the new token works");
+}
+
+#[test]
+fn r1_rotation_chains_and_every_older_token_stays_dead() {
+    let h = Harness::start("r1-chain");
+    let token_a = h.token();
+
+    let token_b = bootstrap_token(&h);
+    assert_eq!(protected_status(&h, &token_a), 401);
+
+    let token_c = bootstrap_token(&h);
+    assert_ne!(token_b, token_c, "each bootstrap rotates");
+    assert_eq!(protected_status(&h, &token_b), 401, "B is dead after A");
+    assert_eq!(
+        protected_status(&h, &token_a),
+        401,
+        "A stays dead after a second rotation"
+    );
+    assert_eq!(protected_status(&h, &token_c), 200);
+
+    let token_d = bootstrap_token(&h);
+    assert_eq!(protected_status(&h, &token_a), 401, "A is still dead");
+    assert_eq!(protected_status(&h, &token_b), 401, "B is still dead");
+    assert_eq!(protected_status(&h, &token_c), 401, "C is dead after D");
+    assert_eq!(protected_status(&h, &token_d), 200);
+}
+
+#[test]
+fn r1_concurrent_bootstraps_serialise_and_only_the_last_verifies() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let h = Harness::start("r1-concurrent");
+    let addr = h.addr();
+    // Bootstrap is rate limited to 5/minute, so stay within it.
+    const WORKERS: usize = 4;
+
+    // Release every thread at the same instant so the requests really overlap.
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let authority = h.authority();
+    let mut handles = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS {
+        let barrier = Arc::clone(&barrier);
+        let authority = authority.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            let raw = bootstrap_raw(&authority, ORIGIN);
+            exchange(addr, raw.as_bytes())
+        }));
+    }
+
+    let mut issued = Vec::new();
+    let mut limited = 0_usize;
+    for handle in handles {
+        let response = handle.join().expect("thread");
+        match response.status {
+            200 => issued.push(
+                response.json()["session_token"]
+                    .as_str()
+                    .expect("token")
+                    .to_owned(),
+            ),
+            429 => limited += 1,
+            other => panic!("unexpected bootstrap status {other}: {}", response.body),
+        }
+    }
+
+    assert!(!issued.is_empty(), "at least one bootstrap must succeed");
+    // Every rotation produced a distinct token.
+    let mut unique = issued.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), issued.len(), "each rotation issues a distinct token");
+
+    // The AUTHORITY is the server's own state, never the order responses
+    // arrived in. Exactly the last serialised rotation may still verify.
+    let live = h.token();
+    let accepted: Vec<&String> = issued.iter().filter(|t| protected_status(&h, t) == 200).collect();
+    assert_eq!(
+        accepted.len(),
+        1,
+        "exactly one issued token may still verify, got {} of {}",
+        accepted.len(),
+        issued.len()
+    );
+    assert_eq!(
+        accepted[0], &live,
+        "the token that verifies must be the server's current one"
+    );
+
+    // Every other issued token is dead.
+    for token in &issued {
+        if token == &live {
+            continue;
+        }
+        assert_eq!(
+            protected_status(&h, token),
+            401,
+            "a superseded rotation must be rejected"
+        );
+    }
+    // Rate limiting is exercised elsewhere; here the point is that the limiter
+    // admits within its window and the rotations still serialise. `Harness::start`
+    // already consumed one of the 5/minute slots, so 4 more all fit.
+    assert_eq!(
+        limited, 0,
+        "four concurrent bootstraps fit inside the 5/minute window"
+    );
+}
+
+#[test]
+fn r1_untrusted_origin_bootstrap_reveals_no_token() {
+    let h = Harness::start("r1-origin");
+    let live = h.token();
+
+    let raw = bootstrap_raw(&h.authority(), "http://evil.example");
+    let response = exchange(h.addr(), raw.as_bytes());
+
+    assert_eq!(response.status, 403, "{}", response.body);
+    assert!(!response.body.contains(&live), "the live token must not leak");
+    // A refused bootstrap must not rotate: the old token is still in force.
+    assert_eq!(
+        protected_status(&h, &live),
+        200,
+        "a refused bootstrap must not invalidate the session"
+    );
+}
+
+#[test]
+fn r1_rejected_requests_do_not_rotate() {
+    let h = Harness::start("r1-no-rotate");
+    let live = h.token();
+
+    // Wrong token: 401, no rotation.
+    assert_eq!(protected_status(&h, "deadbeef"), 401);
+    assert_eq!(h.token(), live, "a 401 must not rotate the token");
+
+    // Absent token: 401, no rotation.
+    let absent = request(h.addr(), &h.authority(), "GET", "/api/v1/tasks", None, None);
+    assert_eq!(absent.status, 401);
+    assert_eq!(h.token(), live, "an unauthenticated read must not rotate");
+}
+
+/* -------------------------------------------------------------------------- */
+/*  P1-2E-B2-8.2-R1-P1B: WorkerActive HTTP error mapping                     */
+/* -------------------------------------------------------------------------- */
+
+/// The full mapping from a Core refusal to the HTTP error body a client reads.
+///
+/// Scope: this exercises `ErrorKind::status`, `ErrorKind::code` and
+/// `error_response` -- the exact production code that turns a
+/// `CoreApiError` into the JSON body served over HTTP. It does NOT drive a real
+/// worker over a socket, and must not be read as worker-TOCTOU evidence: the
+/// command-level refusal itself is covered by the Core tests
+/// (`b282_a_recovery_command_is_refused_on_the_command_path` and friends).
+#[test]
+fn b282_worker_active_maps_to_409_and_its_own_code() {
+    use aether_core::host_api::CoreApiError;
+    use aether_host::http_api::routes::{error_response, ErrorKind};
+
+    let kind = ErrorKind::Core(CoreApiError::AgentRunWorkerActive {
+        agent_run_id: "run-1".to_owned(),
+    });
+
+    // A01/A02: the classification itself.
+    assert_eq!(kind.status(), 409, "WorkerActive must be a conflict");
+    assert_eq!(
+        kind.code(),
+        "AGENT_RUN_WORKER_ACTIVE",
+        "the machine code a client matches on must be stable"
+    );
+
+    let outcome = error_response(&kind);
+
+    // A03: the status actually written to the response.
+    assert_eq!(outcome.status, 409);
+
+    let body: serde_json::Value =
+        serde_json::from_slice(&outcome.body).expect("the error body is JSON");
+
+    // A04/A05: code and retry-ability.
+    assert_eq!(
+        body["error"]["code"], "AGENT_RUN_WORKER_ACTIVE",
+        "body: {}",
+        String::from_utf8_lossy(&outcome.body)
+    );
+    assert_eq!(
+        body["error"]["retryable"], false,
+        "a worker-active refusal is not retryable as-is"
+    );
+
+    // A06/A07/A08: it must not be collapsed into a neighbouring conflict.
+    assert_ne!(body["error"]["code"], "AGENT_RUN_REVISION_CONFLICT");
+    assert_ne!(body["error"]["code"], "AGENT_RUN_NOT_RECOVERABLE");
+    assert_ne!(body["error"]["code"], "AGENT_RUN_ALREADY_DECIDED");
+
+    // A09/A10: nothing internal may reach the body.
+    let text = String::from_utf8_lossy(&outcome.body).to_string();
+    assert!(
+        !text.contains("run-1"),
+        "the agent run id must not leak: {text}"
+    );
+    assert!(
+        !text.contains("still executing"),
+        "internal wording must not leak: {text}"
     );
 }

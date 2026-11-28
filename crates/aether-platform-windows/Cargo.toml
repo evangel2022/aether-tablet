@@ -11,5 +11,23 @@ description = "Windows implementation of Aether OS platform abstractions."
 [dependencies]
 aether-platform-api = { path = "../aether-platform-api" }
 
+# P0-4C-B2-A6-P1-IMPLEMENTATION-CLOSE: the Win32 bindings only exist on Windows,
+# so the dependency carries an explicit `cfg(windows)` target gate. archcheck
+# requires every path from this crate to an approved Windows package to traverse
+# a gated edge; declaring it here is what makes that requirement truthful rather
+# than merely waived.
+[target.'cfg(windows)'.dependencies]
+# P0-4C-B2-A6-P1-R1: Win32 security APIs for the controlled DACL boundary.
+# Only `acl.rs` may call into these (enforced by archcheck). The `windows`
+# crate is used because `platform-adapter` is explicitly permitted the
+# `windows` path segment, whereas `windows_sys` stays forbidden for every role.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
 [lints]
 workspace = true

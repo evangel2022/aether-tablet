@@ -3,10 +3,28 @@
 use serde_json::Value;
 
 /// Highest schema version this build understands.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// Maximum accepted event payload size in bytes.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 1_048_576;
+
+/// P1-2E-B2-7: most recovery decisions one history read will return.
+///
+/// A run normally has one or two decisions; the cap exists so a pathological
+/// audit table cannot turn one read into an unbounded response. The reader asks
+/// for one row MORE than this and drops it, so "exactly at the cap" is not
+/// reported as truncated.
+pub const RECOVERY_HISTORY_LIMIT: i64 = 100;
+
+/// P1-2E-B2-7-CLOSE: one page of recovery decisions, with an honest flag.
+///
+/// `truncated` is true only when rows exist beyond the returned page. A run with
+/// exactly [`RECOVERY_HISTORY_LIMIT`] decisions has `truncated == false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryHistoryPage {
+    pub records: Vec<RecoveryAuditRecord>,
+    pub truncated: bool,
+}
 
 /// Application id used by the test harness to mark a database as test-only.
 ///
@@ -160,6 +178,209 @@ pub enum Mutation {
     UpsertTaskState {
         task: TaskStateDraft,
     },
+    /// P1-2A: materialize (INSERT or UPDATE) one AgentRun row.
+    ///
+    /// It rides in the same [`MutationPlan`] as the AgentRun's aggregate
+    /// revision bump and its lifecycle event, so the row, the fence and the
+    /// journal entry commit or roll back together.
+    UpsertAgentRun {
+        agent_run: AgentRunStateDraft,
+    },
+        /// P1-2E-B: append one recovery decision (automatic or human).
+        ///
+        /// Rides in the same plan as the AgentRun write it justifies, so the
+        /// state change and its audit record commit or roll back together.
+        InsertRecoveryDecision {
+            decision: RecoveryDecisionDraft,
+        },
+    /// P1-3A-3-B1: materialize one AgentResult delivery row.
+    ///
+    /// Rides in the same [`MutationPlan`] as the AgentRun transition that
+    /// produced it, so "the run finished" and "the deliverable exists" are
+    /// never observable apart. A plan that fails rolls both back.
+    InsertAgentResult {
+        result: AgentResultDraft,
+    },
+}
+
+/// P1-2A: data-only description of an `agent_runs` row to materialize.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunStateDraft {
+    pub agent_run_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub revision: u64,
+    pub cancel_requested: bool,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
+    pub failure_code: Option<String>,
+    pub metadata_json: String,
+    pub provenance_json: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    /// P1-2E-B: what this write intends to do with the attempt identity.
+    ///
+    /// Not a bare `Option<String>`: a plain upsert sets every column, so an
+    /// unset `None` would silently clear an in-flight attempt.
+    pub attempt: AttemptDirective,
+    /// P1-2E-B: the committed execution result, set exactly when the run moves
+    /// to `verifying`. `None` on every other transition.
+    pub result_json: Option<String>,
+    /// P1-2E-B: recovery marker, orthogonal to `status`.
+    pub recovery_state: Option<String>,
+}
+
+/// P1-3A-3-B1: data-only description of one `agent_results` row.
+///
+/// Kept a plain struct, like every other draft here: the persistence layer owns
+/// SQL, the domain owns meaning. Constructing a draft does not validate it; the
+/// writer enforces the column CHECKs and returns a typed error when they reject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentResultDraft {
+    pub result_id: String,
+    pub agent_run_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub result_status: String,
+    pub content_kind: String,
+    pub content: String,
+    pub content_digest: String,
+    pub verification: String,
+    pub executor_kind: String,
+    /// Only ever `Some` for `executor_kind = "llm"`.
+    pub model_id: Option<String>,
+    pub provenance_json: String,
+    pub created_at_ms: u64,
+    pub schema_version: u32,
+}
+
+/// P1-3A-3-B1: one persisted AgentResult, as read back from storage.
+///
+/// Distinct from [`AgentResultDraft`]: a draft is what a caller asks to write, a
+/// record is what the database gave back. Keeping them apart means a read can
+/// carry the stored digest for re-verification without letting a caller supply
+/// one it made up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentResultRecord {
+    pub result_id: String,
+    pub agent_run_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub result_status: String,
+    pub content_kind: String,
+    pub content: String,
+    pub content_digest: String,
+    pub verification: String,
+    pub executor_kind: String,
+    pub model_id: Option<String>,
+    pub provenance_json: String,
+    pub created_at_ms: u64,
+    pub schema_version: u32,
+}
+
+/// P1-2E-B: intent for the attempt identity columns on one write.
+///
+/// `Preserve` is the default for every transition that is not a dispatch, a
+/// deterministic compensation or a terminal move. It must be honoured by
+/// omitting the columns from the `ON CONFLICT DO UPDATE SET` list -- writing
+/// the stored value back would work too, but omitting it makes "leave alone"
+/// impossible to get subtly wrong.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AttemptDirective {
+    /// Leave `attempt_id` and `attempt_reserved_at_ms` untouched.
+    #[default]
+    Preserve,
+    /// Stamp a new attempt identity.
+    Set {
+        attempt_id: String,
+        reserved_at_ms: u64,
+    },
+    /// Clear both columns unconditionally.
+    Clear,
+    /// Clear both columns only when the stored id equals this one.
+    ///
+    /// Used by a late writer that must not disturb a newer attempt.
+    ClearIf(String),
+}
+
+/// P1-2E-B: one structured recovery decision record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryDecisionDraft {
+    pub recovery_id: String,
+    pub agent_run_id: String,
+    pub attempt_id: Option<String>,
+    pub from_status: String,
+    pub to_status: String,
+    /// `automatic` for startup recovery, `human` for an operator decision.
+    pub actor: String,
+    pub decision: String,
+    pub reason: String,
+    pub evidence_json: Option<String>,
+    pub operator: String,
+    pub from_revision: u64,
+    pub decided_at_ms: u64,
+}
+
+
+/// P1-2E-B2-3: one unsettled AgentRun as the startup recovery scan sees it.
+///
+/// Carries the recovery columns that the ordinary `AgentRun` read path omits, so
+/// the coordinator can classify a row without a second round trip per run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunRecoveryRow {
+    pub agent_run_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub revision: u64,
+    pub cancel_requested: bool,
+    pub started_at_ms: Option<u64>,
+    /// Carried so a recovery write restores it instead of blanking it: the
+    /// `agent_runs` upsert overwrites this column on every update.
+    pub metadata_json: String,
+    pub provenance_json: String,
+    pub created_at_ms: u64,
+    /// `None` means no attempt identity is attached to this run.
+    pub attempt_id: Option<String>,
+    /// `None` means no committed result was ever written.
+    pub result_json: Option<String>,
+    /// `None`, `outcome_unknown` or `retry_authorized`.
+    pub recovery_state: Option<String>,
+}
+
+/// P1-2E-B2-3: one recovery decision already recorded for a run.
+///
+/// Used to decide whether the audit for a recovery condition is already present,
+/// which is a different fact from `recovery_state`.
+///
+/// P1-2E-B2-7: carries every column of `agent_run_recovery`, so the same record
+/// also serves the read-only decision-history projection. The table is the
+/// authoritative audit trail and deliberately does not depend on
+/// `event_journal` retention (see migration 0007).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryAuditRecord {
+    /// Primary key of the audit row, e.g. `rec:{run}:{decision}:{attempt}`.
+    pub recovery_id: String,
+    pub agent_run_id: String,
+    pub attempt_id: Option<String>,
+    pub from_status: String,
+    pub to_status: String,
+    /// `automatic` or `human`. One query returns both kinds, so callers filter
+    /// by actor rather than assuming whose decision they are looking at.
+    pub actor: String,
+    pub decision: String,
+    /// Human-readable justification recorded with the decision.
+    pub reason: String,
+    /// Raw evidence JSON, up to 1 MiB. Opaque: never interpreted as proof that
+    /// anything in it is true, and never rendered as HTML.
+    pub evidence_json: Option<String>,
+    /// The operator string stored with the decision. For automatic decisions
+    /// this is `system:startup_recovery`; for human decisions it is
+    /// [`crate::core_loop::agent_run_recovery::LOCAL_OPERATOR`], which names a
+    /// process session and NOT a person.
+    pub operator: String,
+    /// The AgentRun revision the decision was taken against.
+    pub from_revision: u64,
+    pub decided_at_ms: u64,
 }
 
 /// Data-only description of a Task state row to materialize.
@@ -235,6 +456,32 @@ impl MutationPlan {
     #[must_use]
     pub fn upsert_task_state(mut self, task: TaskStateDraft) -> Self {
         self.mutations.push(Mutation::UpsertTaskState { task });
+        self
+    }
+
+    /// P1-2A: materialize one AgentRun row in this same transaction.
+    #[must_use]
+    pub fn push_agent_run(mut self, agent_run: AgentRunStateDraft) -> Self {
+        self.mutations.push(Mutation::UpsertAgentRun { agent_run });
+        self
+    }
+
+    /// P1-2E-B: append one recovery decision row.
+    #[must_use]
+    pub fn insert_recovery_decision(mut self, decision: RecoveryDecisionDraft) -> Self {
+        self.mutations
+            .push(Mutation::InsertRecoveryDecision { decision });
+        self
+    }
+
+    /// P1-3A-3-B1: append one AgentResult delivery row.
+    ///
+    /// Put it in the same plan as the AgentRun transition that produced it, so
+    /// "the run finished" and "the deliverable exists" commit or roll back
+    /// together and a reader can never see one without the other.
+    #[must_use]
+    pub fn insert_agent_result(mut self, result: AgentResultDraft) -> Self {
+        self.mutations.push(Mutation::InsertAgentResult { result });
         self
     }
 }

@@ -3,98 +3,265 @@
     {
       "id": "simulated.valid",
       "valid": true,
-      "value": { "kind": "simulated", "provider_id": "aether.sim" },
-      "expected": { "kind": "simulated", "provider_id": "aether.sim" }
+      "value": {
+        "kind": "simulated",
+        "provider_id": "aether.sim"
+      },
+      "expected": {
+        "kind": "simulated",
+        "provider_id": "aether.sim"
+      }
     },
     {
       "id": "simulated.normalized_whitespace",
       "valid": true,
-      "value": { "kind": "simulated", "provider_id": "  aether.sim  " },
-      "expected": { "kind": "simulated", "provider_id": "aether.sim" }
+      "value": {
+        "kind": "simulated",
+        "provider_id": "  aether.sim  "
+      },
+      "expected": {
+        "kind": "simulated",
+        "provider_id": "aether.sim"
+      }
     },
     {
       "id": "simulated.with_model_id",
       "valid": false,
-      "value": { "kind": "simulated", "provider_id": "aether.sim", "model_id": "forbidden" }
+      "value": {
+        "kind": "simulated",
+        "provider_id": "aether.sim",
+        "model_id": "forbidden"
+      }
     },
     {
       "id": "simulated.model_id_null",
       "valid": false,
-      "value": { "kind": "simulated", "provider_id": "aether.sim", "model_id": null }
+      "value": {
+        "kind": "simulated",
+        "provider_id": "aether.sim",
+        "model_id": null
+      }
     },
     {
       "id": "simulated.empty_provider",
       "valid": false,
-      "value": { "kind": "simulated", "provider_id": "" }
+      "value": {
+        "kind": "simulated",
+        "provider_id": ""
+      }
     },
     {
       "id": "simulated.whitespace_provider",
       "valid": false,
-      "value": { "kind": "simulated", "provider_id": "   " }
+      "value": {
+        "kind": "simulated",
+        "provider_id": "   "
+      }
     },
     {
       "id": "simulated.unknown_field",
       "valid": false,
-      "value": { "kind": "simulated", "provider_id": "aether.sim", "extra": true }
+      "value": {
+        "kind": "simulated",
+        "provider_id": "aether.sim",
+        "extra": true
+      }
     },
     {
       "id": "model.valid",
       "valid": true,
-      "value": { "kind": "model", "provider_id": "deepseek", "model_id": "deepseek-chat" },
-      "expected": { "kind": "model", "provider_id": "deepseek", "model_id": "deepseek-chat" }
+      "value": {
+        "kind": "model",
+        "provider_id": "deepseek",
+        "model_id": "deepseek-chat"
+      },
+      "expected": {
+        "kind": "model",
+        "provider_id": "deepseek",
+        "model_id": "deepseek-chat"
+      }
     },
     {
       "id": "model.normalized_whitespace",
       "valid": true,
-      "value": { "kind": "model", "provider_id": " deepseek ", "model_id": " deepseek-chat " },
-      "expected": { "kind": "model", "provider_id": "deepseek", "model_id": "deepseek-chat" }
+      "value": {
+        "kind": "model",
+        "provider_id": " deepseek ",
+        "model_id": " deepseek-chat "
+      },
+      "expected": {
+        "kind": "model",
+        "provider_id": "deepseek",
+        "model_id": "deepseek-chat"
+      }
     },
     {
       "id": "model.missing_model_id",
       "valid": false,
-      "value": { "kind": "model", "provider_id": "deepseek" }
+      "value": {
+        "kind": "model",
+        "provider_id": "deepseek"
+      }
     },
     {
       "id": "model.model_id_null",
       "valid": false,
-      "value": { "kind": "model", "provider_id": "deepseek", "model_id": null }
+      "value": {
+        "kind": "model",
+        "provider_id": "deepseek",
+        "model_id": null
+      }
     },
     {
       "id": "model.empty_model_id",
       "valid": false,
-      "value": { "kind": "model", "provider_id": "deepseek", "model_id": "" }
+      "value": {
+        "kind": "model",
+        "provider_id": "deepseek",
+        "model_id": ""
+      }
     },
     {
       "id": "model.whitespace_model_id",
       "valid": false,
-      "value": { "kind": "model", "provider_id": "deepseek", "model_id": "   " }
+      "value": {
+        "kind": "model",
+        "provider_id": "deepseek",
+        "model_id": "   "
+      }
     },
     {
       "id": "model.empty_provider",
       "valid": false,
-      "value": { "kind": "model", "provider_id": "", "model_id": "deepseek-chat" }
+      "value": {
+        "kind": "model",
+        "provider_id": "",
+        "model_id": "deepseek-chat"
+      }
     }
   ],
   "ids": [
-    { "kind": "TaskId", "id": "task.valid", "valid": true, "value": "task-1", "expected": "task-1" },
-    { "kind": "TaskId", "id": "task.normalized_whitespace", "valid": true, "value": "  task-2  ", "expected": "task-2" },
-    { "kind": "TaskId", "id": "task.empty", "valid": false, "value": "" },
-    { "kind": "TaskId", "id": "task.whitespace", "valid": false, "value": "   " },
-    { "kind": "AgentId", "id": "agent.valid", "valid": true, "value": "research", "expected": "research" },
-    { "kind": "AgentId", "id": "agent.empty", "valid": false, "value": "" },
-    { "kind": "AgentId", "id": "agent.whitespace", "valid": false, "value": "   " },
-    { "kind": "AppId", "id": "app.valid", "valid": true, "value": "files", "expected": "files" },
-    { "kind": "AppId", "id": "app.empty", "valid": false, "value": "" },
-    { "kind": "AppId", "id": "app.whitespace", "valid": false, "value": "   " },
-    { "kind": "RunId", "id": "run.valid", "valid": true, "value": "run-1", "expected": "run-1" },
-    { "kind": "RunId", "id": "run.empty", "valid": false, "value": "" },
-    { "kind": "RunId", "id": "run.whitespace", "valid": false, "value": "   " },
-    { "kind": "RequestId", "id": "request.valid", "valid": true, "value": "req-1", "expected": "req-1" },
-    { "kind": "RequestId", "id": "request.empty", "valid": false, "value": "" },
-    { "kind": "RequestId", "id": "request.whitespace", "valid": false, "value": "   " },
-    { "kind": "EventId", "id": "event.valid", "valid": true, "value": "evt-1", "expected": "evt-1" },
-    { "kind": "EventId", "id": "event.empty", "valid": false, "value": "" },
-    { "kind": "EventId", "id": "event.whitespace", "valid": false, "value": "   " }
+    {
+      "kind": "TaskId",
+      "id": "task.valid",
+      "valid": true,
+      "value": "task-1",
+      "expected": "task-1"
+    },
+    {
+      "kind": "TaskId",
+      "id": "task.normalized_whitespace",
+      "valid": true,
+      "value": "  task-2  ",
+      "expected": "task-2"
+    },
+    {
+      "kind": "TaskId",
+      "id": "task.empty",
+      "valid": false,
+      "value": ""
+    },
+    {
+      "kind": "TaskId",
+      "id": "task.whitespace",
+      "valid": false,
+      "value": "   "
+    },
+    {
+      "kind": "AgentId",
+      "id": "agent.valid",
+      "valid": true,
+      "value": "research",
+      "expected": "research"
+    },
+    {
+      "kind": "AgentId",
+      "id": "agent.empty",
+      "valid": false,
+      "value": ""
+    },
+    {
+      "kind": "AgentId",
+      "id": "agent.whitespace",
+      "valid": false,
+      "value": "   "
+    },
+    {
+      "kind": "AppId",
+      "id": "app.valid",
+      "valid": true,
+      "value": "files",
+      "expected": "files"
+    },
+    {
+      "kind": "AppId",
+      "id": "app.empty",
+      "valid": false,
+      "value": ""
+    },
+    {
+      "kind": "AppId",
+      "id": "app.whitespace",
+      "valid": false,
+      "value": "   "
+    },
+    {
+      "kind": "RunId",
+      "id": "run.valid",
+      "valid": true,
+      "value": "run-1",
+      "expected": "run-1"
+    },
+    {
+      "kind": "RunId",
+      "id": "run.empty",
+      "valid": false,
+      "value": ""
+    },
+    {
+      "kind": "RunId",
+      "id": "run.whitespace",
+      "valid": false,
+      "value": "   "
+    },
+    {
+      "kind": "RequestId",
+      "id": "request.valid",
+      "valid": true,
+      "value": "req-1",
+      "expected": "req-1"
+    },
+    {
+      "kind": "RequestId",
+      "id": "request.empty",
+      "valid": false,
+      "value": ""
+    },
+    {
+      "kind": "RequestId",
+      "id": "request.whitespace",
+      "valid": false,
+      "value": "   "
+    },
+    {
+      "kind": "EventId",
+      "id": "event.valid",
+      "valid": true,
+      "value": "evt-1",
+      "expected": "evt-1"
+    },
+    {
+      "kind": "EventId",
+      "id": "event.empty",
+      "valid": false,
+      "value": ""
+    },
+    {
+      "kind": "EventId",
+      "id": "event.whitespace",
+      "valid": false,
+      "value": "   "
+    }
   ],
   "numbers": [
     {
@@ -151,13 +318,19 @@
       "id": "u64.sent_at_ms.safe_max",
       "schema": "PingRequest",
       "valid": true,
-      "value": { "request_id": "req-1", "sent_at_ms": 9007199254740991 }
+      "value": {
+        "request_id": "req-1",
+        "sent_at_ms": 9007199254740991
+      }
     },
     {
       "id": "u64.sent_at_ms.safe_overflow",
       "schema": "PingRequest",
       "valid": false,
-      "value": { "request_id": "req-1", "sent_at_ms": 9007199254740992 }
+      "value": {
+        "request_id": "req-1",
+        "sent_at_ms": 9007199254740992
+      }
     }
   ],
   "free_text": [
@@ -232,9 +405,13 @@
         "agent_id": "research",
         "title": "",
         "status": "queued",
-        "provenance": { "kind": "simulated", "provider_id": "aether.sim" },
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
         "created_at_ms": 0,
-        "updated_at_ms": 0
+        "updated_at_ms": 0,
+        "revision": 1
       }
     },
     {
@@ -248,9 +425,13 @@
         "agent_id": "research",
         "title": "   ",
         "status": "queued",
-        "provenance": { "kind": "simulated", "provider_id": "aether.sim" },
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
         "created_at_ms": 0,
-        "updated_at_ms": 0
+        "updated_at_ms": 0,
+        "revision": 1
       }
     },
     {
@@ -342,7 +523,10 @@
         "run_id": "run-1",
         "at_ms": 0,
         "stage_id": "",
-        "provenance": { "kind": "simulated", "provider_id": "aether.sim" }
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        }
       }
     },
     {
@@ -356,7 +540,10 @@
         "run_id": "run-1",
         "at_ms": 0,
         "stage_id": "   ",
-        "provenance": { "kind": "simulated", "provider_id": "aether.sim" }
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        }
       }
     },
     {
@@ -445,9 +632,13 @@
         "agent_id": "research",
         "title": [],
         "status": "queued",
-        "provenance": { "kind": "simulated", "provider_id": "aether.sim" },
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
         "created_at_ms": 0,
-        "updated_at_ms": 0
+        "updated_at_ms": 0,
+        "revision": 1
       }
     },
     {
@@ -500,7 +691,10 @@
         "run_id": "run-1",
         "at_ms": 0,
         "stage_id": 42,
-        "provenance": { "kind": "simulated", "provider_id": "aether.sim" }
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        }
       }
     },
     {
@@ -657,6 +851,495 @@
       "protocol_version": 4294967296,
       "structural_valid": false,
       "parser_valid": false
+    }
+  ],
+  "task_snapshots": [
+    {
+      "id": "task.valid",
+      "schema": "TaskSnapshot",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.status.queued",
+      "schema": "TaskSnapshot",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "queued",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.status.completed",
+      "schema": "TaskSnapshot",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "completed",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.revision.min",
+      "schema": "TaskSnapshot",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 0,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.revision.max_u32",
+      "schema": "TaskSnapshot",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 4294967295,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.revision.overflow_u32",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 4294967296,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.revision.negative",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": -1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.revision.missing",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.revision.null",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": null,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.revision.float",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1.5,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.revision.string",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": "1",
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.provenance.missing",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.provenance.null",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": null,
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.provenance.model",
+      "schema": "TaskSnapshot",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "model",
+          "provider_id": "aether.sim",
+          "model_id": "m-1"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.provenance.simulated_with_model_id",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim",
+          "model_id": "m-1"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.status.missing",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.status.null",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": null,
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.status.unknown_wire",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "in_progress",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.status.uppercase",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "RUNNING",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.status_wire.ignored_on_wire",
+      "schema": "TaskSnapshot",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000,
+        "status_wire": "running"
+      }
+    },
+    {
+      "id": "task.task_id.empty",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.task_id.whitespace",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "   ",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.created_at_ms.missing",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.created_at_ms.null",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": null,
+        "updated_at_ms": 2000
+      }
+    },
+    {
+      "id": "task.updated_at_ms.negative",
+      "schema": "TaskSnapshot",
+      "valid": false,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": -1
+      }
+    },
+    {
+      "id": "task.title.empty_allowed",
+      "schema": "TaskSnapshot",
+      "valid": true,
+      "value": {
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "",
+        "status": "running",
+        "provenance": {
+          "kind": "simulated",
+          "provider_id": "aether.sim"
+        },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+      }
     }
   ]
 }

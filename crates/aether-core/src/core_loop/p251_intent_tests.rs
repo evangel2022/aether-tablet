@@ -109,8 +109,8 @@ fn p251_running_transition_creates_execution_intent() {
 
     assert_eq!(count_events(&f.store, "task.execution_requested"), 1);
     assert_eq!(count_outbox(&f.store, TASK_EXECUTION_DESTINATION), 1);
-    // The audit destination is unchanged in count and destination.
-    assert_eq!(count_outbox(&f.store, TASK_OUTBOX_DESTINATION), 2);
+    // Journal-only events are non-dispatchable: no outbox rows for them.
+    assert_eq!(count_outbox(&f.store, TASK_OUTBOX_DESTINATION), 0);
 
     // Payload carries the stable execution intent identity.
     let event = f
@@ -151,7 +151,7 @@ fn p251_execution_intent_is_atomic_with_task_state() {
     let task = f.store.task_state("task-a").expect("q").expect("present");
     assert_eq!(task.status, "running");
     assert_eq!(task.revision, 2);
-    assert_eq!(count_outbox(&f.store, TASK_OUTBOX_DESTINATION), 2);
+    assert_eq!(count_outbox(&f.store, TASK_OUTBOX_DESTINATION), 0);
     assert_eq!(count_outbox(&f.store, TASK_EXECUTION_DESTINATION), 1);
 }
 
@@ -199,7 +199,7 @@ fn p251_replay_does_not_duplicate_intent() {
     assert!(replay.replayed);
     assert_eq!(count_events(&f.store, "task.execution_requested"), 1);
     assert_eq!(count_outbox(&f.store, TASK_EXECUTION_DESTINATION), 1);
-    assert_eq!(count_outbox(&f.store, TASK_OUTBOX_DESTINATION), 2);
+    assert_eq!(count_outbox(&f.store, TASK_OUTBOX_DESTINATION), 0);
 }
 
 // 5: non-execution transitions create no intent.
@@ -266,16 +266,31 @@ fn p251_destination_claim_isolates_execution_and_journal() {
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].destination, TASK_EXECUTION_DESTINATION);
 
-    // Claiming the journal destination never returns the execution row, and the
-    // execution row is already leased so claiming again yields nothing.
+    // Claiming the journal destination never returns the execution row.
+    //
+    // Since P0-4C-B1 the Task command path no longer emits journal-destination
+    // rows at all, so there is nothing to claim here: the destination is
+    // isolated precisely because it is empty.
     let journal = f
         .store
         .claim_outbox_destination("audit", TASK_OUTBOX_DESTINATION, 3_000, 1_000, 10)
         .expect("claim journal");
-    assert_eq!(journal.len(), 2);
-    assert!(journal
-        .iter()
-        .all(|row| row.destination == TASK_OUTBOX_DESTINATION));
+    assert!(
+        journal.is_empty(),
+        "no journal-destination rows should exist to claim, got {journal:?}"
+    );
+
+    // The execution row is still leased to the first claimer and must not be
+    // stolen by a second claim on the journal destination.
+    let exec_rows: Vec<_> = f
+        .store
+        .outbox_entries()
+        .expect("outbox")
+        .into_iter()
+        .filter(|row| row.destination == TASK_EXECUTION_DESTINATION)
+        .collect();
+    assert_eq!(exec_rows.len(), 1);
+    assert_eq!(exec_rows[0].lease_owner.as_deref(), Some("exec"));
 
     let again = f
         .store

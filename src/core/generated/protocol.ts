@@ -207,6 +207,13 @@ export type SnapshotResponse = {
 
 export type TaskId = string;
 
+/**
+ * The single authoritative Task wire contract.
+ * 
+ * Every Task crossing a process or language boundary — the `getSnapshot` response, the loopback HTTP API and the generated TypeScript types — is this type. There is no second Task schema.
+ * 
+ * Field semantics (frozen by P0-2; see `docs/protocol.md`): - `status` is the *only* status field on the wire. It is required and its value set is exactly `TaskStatus`. A Task whose persisted status is not a known value cannot be represented; producers must fail rather than emit a null or a raw string, so that every reader sees a closed enum. - `revision` is the authoritative aggregate revision used for optimistic concurrency. It is part of a Task's identity on the wire: a snapshot without it cannot be used to issue a revision-checked command. It is a JSON integer in `0..=u32::MAX`, which keeps it an exact JavaScript number. - `provenance` is a product invariant, not an optional audit detail: every Task must state whether it came from the deterministic simulator or a real model. It is required on the wire and is never `null`.
+ */
 export type TaskSnapshot = {
   agent_id: AgentId;
   /**
@@ -214,6 +221,12 @@ export type TaskSnapshot = {
    */
   created_at_ms: UnixMillis;
   provenance: RuntimeProvenance;
+  /**
+   * Authoritative aggregate revision for optimistic concurrency.
+   * 
+   * Declared `u32` so the wire value is always an exact JavaScript number.
+   */
+  revision: number;
   run_id: RunId;
   status: TaskStatus;
   task_id: TaskId;

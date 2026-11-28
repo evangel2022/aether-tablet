@@ -115,6 +115,7 @@ fn command_and_snapshot_contracts_round_trip() {
         title: "Plan".to_owned(),
         status: aether_domain::TaskStatus::Queued,
         provenance: provenance.clone(),
+        revision: 1,
         created_at_ms: millis(1_700_000_000_000),
         updated_at_ms: millis(1_700_000_000_000),
     };
@@ -346,6 +347,242 @@ fn shared_version_fixtures_agree_with_rust_structural_deserialization() {
         assert_eq!(
             valid, case.structural_valid,
             "response version fixture {} structural result disagreed",
+            case.id
+        );
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  P0-2: single authoritative Task contract                                  */
+/* -------------------------------------------------------------------------- */
+
+/// A canonical valid Task on the wire.
+fn task_wire() -> Value {
+    json!({
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "agent_id": "agent-1",
+        "title": "Synthesize the ambient computing landscape",
+        "status": "running",
+        "provenance": { "kind": "simulated", "provider_id": "aether.sim" },
+        "revision": 1,
+        "created_at_ms": 1000,
+        "updated_at_ms": 2000
+    })
+}
+
+#[test]
+fn task_contract_deserializes_a_valid_wire_task() {
+    let task: TaskSnapshot = serde_json::from_value(task_wire()).expect("valid task");
+    assert_eq!(task.task_id.as_str(), "task-1");
+    assert_eq!(task.run_id.as_str(), "run-1");
+    assert_eq!(task.agent_id.as_str(), "agent-1");
+    assert_eq!(task.title, "Synthesize the ambient computing landscape");
+    assert_eq!(task.status, aether_domain::TaskStatus::Running);
+    assert!(task.provenance.is_simulated());
+    assert_eq!(task.revision, 1);
+    assert_eq!(task.created_at_ms.as_u64(), 1000);
+    assert_eq!(task.updated_at_ms.as_u64(), 2000);
+}
+
+#[test]
+fn task_contract_serializes_to_exactly_the_declared_fields() {
+    let task: TaskSnapshot = serde_json::from_value(task_wire()).expect("valid task");
+    let encoded = serde_json::to_value(&task).expect("serialize");
+    let object = encoded.as_object().expect("task is an object");
+
+    let mut actual: Vec<&str> = object.keys().map(String::as_str).collect();
+    actual.sort_unstable();
+    let mut expected = vec![
+        "agent_id",
+        "created_at_ms",
+        "provenance",
+        "revision",
+        "run_id",
+        "status",
+        "task_id",
+        "title",
+        "updated_at_ms",
+    ];
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "the wire task must expose exactly these fields");
+
+    // The only status field on the wire is `status`; the persisted raw string
+    // is a Core-internal diagnostic detail and must never leak.
+    assert!(
+        !object.contains_key("status_wire"),
+        "status_wire must not appear on the wire contract"
+    );
+    assert_eq!(object["status"], json!("running"));
+    assert_eq!(object["revision"], json!(1));
+}
+
+#[test]
+fn task_contract_round_trip_is_stable() {
+    let first: TaskSnapshot = serde_json::from_value(task_wire()).expect("valid task");
+    let encoded = serde_json::to_value(&first).expect("serialize");
+    let second: TaskSnapshot = serde_json::from_value(encoded).expect("re-parse");
+    assert_eq!(first, second, "TaskSnapshot must round-trip losslessly");
+}
+
+#[test]
+fn task_contract_requires_every_field() {
+    for field in [
+        "task_id",
+        "run_id",
+        "agent_id",
+        "title",
+        "status",
+        "provenance",
+        "revision",
+        "created_at_ms",
+        "updated_at_ms",
+    ] {
+        let mut value = task_wire();
+        value.as_object_mut().expect("object").remove(field);
+        let outcome = serde_json::from_value::<TaskSnapshot>(value);
+        assert!(
+            outcome.is_err(),
+            "missing required field {field} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn task_contract_rejects_null_for_non_optional_fields() {
+    for field in ["status", "provenance", "revision", "created_at_ms", "updated_at_ms"] {
+        let mut value = task_wire();
+        value[field] = Value::Null;
+        let outcome = serde_json::from_value::<TaskSnapshot>(value);
+        assert!(
+            outcome.is_err(),
+            "null {field} must be rejected: the field is required and never null"
+        );
+    }
+}
+
+#[test]
+fn task_contract_rejects_unknown_status_values() {
+    for status in ["in_progress", "RUNNING", "Running", "archived"] {
+        let mut value = task_wire();
+        value["status"] = json!(status);
+        let outcome = serde_json::from_value::<TaskSnapshot>(value);
+        assert!(outcome.is_err(), "unknown status {status} must be rejected");
+    }
+}
+
+#[test]
+fn task_contract_status_vocabulary_is_exactly_six_values() {
+    for expected in [
+        "queued",
+        "running",
+        "review",
+        "completed",
+        "cancelled",
+        "failed",
+    ] {
+        let mut value = task_wire();
+        value["status"] = json!(expected);
+        let task: TaskSnapshot = serde_json::from_value(value)
+            .unwrap_or_else(|error| panic!("status {expected} must be accepted: {error}"));
+        let encoded = serde_json::to_value(&task).expect("serialize");
+        assert_eq!(encoded["status"], json!(expected), "wire value must be stable");
+    }
+}
+
+#[test]
+fn task_contract_revision_is_a_bounded_u32_integer() {
+    let mut max = task_wire();
+    max["revision"] = json!(u32::MAX as u64);
+    assert!(
+        serde_json::from_value::<TaskSnapshot>(max).is_ok(),
+        "u32::MAX must be accepted"
+    );
+
+    for bad in [json!(u32::MAX as u64 + 1), json!(-1), json!(1.5), json!("1")] {
+        let mut value = task_wire();
+        value["revision"] = bad.clone();
+        assert!(
+            serde_json::from_value::<TaskSnapshot>(value).is_err(),
+            "revision {bad} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn task_contract_provenance_is_required_and_well_formed() {
+    let mut missing_model = task_wire();
+    missing_model["provenance"] = json!({ "kind": "model", "provider_id": "aether.sim" });
+    assert!(
+        serde_json::from_value::<TaskSnapshot>(missing_model).is_err(),
+        "model provenance requires model_id"
+    );
+
+    let mut simulated_with_model = task_wire();
+    simulated_with_model["provenance"] = json!({
+        "kind": "simulated",
+        "provider_id": "aether.sim",
+        "model_id": "m-1"
+    });
+    assert!(
+        serde_json::from_value::<TaskSnapshot>(simulated_with_model).is_err(),
+        "simulated provenance must not carry model_id"
+    );
+
+    let mut model = task_wire();
+    model["provenance"] = json!({
+        "kind": "model",
+        "provider_id": "aether.sim",
+        "model_id": "m-1"
+    });
+    let task: TaskSnapshot = serde_json::from_value(model).expect("valid model provenance");
+    assert!(!task.provenance.is_simulated());
+}
+
+#[test]
+fn task_contract_schema_marks_revision_required_and_bounded() {
+    let schema = serde_json::to_value(schema_for!(TaskSnapshot)).expect("schema");
+    let required = schema["required"].as_array().expect("required array");
+    for field in ["revision", "status", "provenance"] {
+        assert!(
+            required.iter().any(|item| item == field),
+            "{field} must be required in the TaskSnapshot schema"
+        );
+    }
+    let revision = &schema["properties"]["revision"];
+    assert_eq!(revision["type"], json!("integer"));
+    assert_eq!(revision["format"], json!("uint32"));
+    assert_eq!(revision["minimum"], json!(0.0));
+}
+
+#[test]
+fn shared_task_fixtures_agree_with_rust_deserialization() {
+    #[derive(Deserialize)]
+    struct FixtureTasks {
+        task_snapshots: Vec<TaskFixture>,
+    }
+    #[derive(Deserialize)]
+    struct TaskFixture {
+        id: String,
+        schema: String,
+        valid: bool,
+        value: Value,
+    }
+
+    let fixtures: FixtureTasks =
+        serde_json::from_str(include_str!("../../../fixtures/protocol/cases.json"))
+            .expect("shared fixtures must parse");
+    assert!(
+        !fixtures.task_snapshots.is_empty(),
+        "the shared fixture must cover the Task contract"
+    );
+
+    for case in fixtures.task_snapshots {
+        assert_eq!(case.schema, "TaskSnapshot");
+        let accepted = serde_json::from_value::<TaskSnapshot>(case.value).is_ok();
+        assert_eq!(
+            accepted, case.valid,
+            "shared task fixture {} disagreed with Rust",
             case.id
         );
     }

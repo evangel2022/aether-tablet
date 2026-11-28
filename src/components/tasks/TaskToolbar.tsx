@@ -41,8 +41,11 @@ export function TaskToolbar({
 }: TaskToolbarProps) {
   const { t } = useI18n();
 
+  // P0-7.3: ordinary Tasks are never routed through human review, so a
+  // long-lived review filter chip would advertise a step that cannot happen.
+  // A Task that somehow IS in that state is still listed under the all filter.
   const statusFilters: { value: TaskStatus; label: string }[] = (
-    ['queued', 'running', 'review', 'completed', 'cancelled', 'failed'] as const
+    ['queued', 'running', 'completed', 'cancelled', 'failed'] as const
   ).map((value) => ({ value, label: t(STATUS_LABEL_KEYS[value]) }));
 
   const options: FilterOption<TaskFilter>[] = [
