@@ -1,0 +1,34 @@
+[package]
+name = "aether-llm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "P1-3A-4 Unified LLM gateway, provider adapters and the LLM agent executor."
+
+# P1-3A-4: this crate exists SO THAT `aether-core` can stay network-free.
+#
+# The architecture policy keeps the Core crates at "no filesystem, network,
+# process or Windows-conditional code". An LLM gateway is, unavoidably, a network
+# client, so housing it in `aether-core` would have forced the policy to be
+# relaxed for the most trusted crate in the tree.
+#
+# Instead the network lives here: the Core only ever sees an `AgentExecutor`
+# trait object, and the host decides which implementation to install.
+
+[dependencies]
+# The `AgentExecutor` trait and the delivery vocabulary it returns.
+#
+# The dependency points THIS WAY ONLY. `aether-core` never depends on this crate,
+# so the Core cannot reach a socket through it.
+aether-core = { path = "../aether-core" }
+serde.workspace = true
+serde_json.workspace = true
+# P1-3A-4: blocking HTTPS with rustls and the platform trust store. Certificate
+# verification is never disabled anywhere in this crate.
+ureq.workspace = true
+
+[lints]
+workspace = true

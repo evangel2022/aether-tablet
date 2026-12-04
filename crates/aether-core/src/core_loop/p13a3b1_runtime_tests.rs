@@ -41,6 +41,7 @@ fn seed_ready_run(store: &mut Store, run_id: &str, task_id: &str) {
         run_id: run_id.to_owned(),
         agent_id: "agent-1".to_owned(),
         title: "帮我写篇短文".to_owned(),
+        description: String::new(),
         status: "queued".to_owned(),
         provenance_json: "{}".to_owned(),
         created_at_ms: 1_000,
@@ -175,7 +176,11 @@ fn a_verified_run_commits_an_agent_result_the_database_keeps() {
         .expect("read")
         .expect("a delivery was committed");
     assert_eq!(stored.result_status, "complete");
-    assert_eq!(stored.verification, "verified");
+    // P1-3A-4: `verifies_cleanly` proves the seven stages ran in order with a
+    // successful outcome -- structural completeness, not content quality. The
+    // honest stored value is therefore `unverified`: nothing in this build can
+    // prove the text is good, only that it arrived whole.
+    assert_eq!(stored.verification, "unverified");
     assert_eq!(stored.content_kind, "markdown");
     assert_eq!(
         stored.executor_kind, "deterministic",
@@ -250,7 +255,11 @@ fn the_delivery_survives_a_core_restart() {
         .expect("read")
         .expect("the delivery persisted");
     assert_eq!(stored.content, content, "restart must not change the text");
-    assert_eq!(stored.verification, "verified");
+    // P1-3A-4: `verifies_cleanly` proves the seven stages ran in order with a
+    // successful outcome -- structural completeness, not content quality. The
+    // honest stored value is therefore `unverified`: nothing in this build can
+    // prove the text is good, only that it arrived whole.
+    assert_eq!(stored.verification, "unverified");
 }
 
 #[test]

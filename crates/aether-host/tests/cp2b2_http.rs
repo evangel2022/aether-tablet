@@ -173,6 +173,12 @@ fn request(
     body: Option<&str>,
 ) -> Response {
     let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {ORIGIN}\r\n");
+    // P1-8-4-SEC-FIX-001: a mutating request must prove its own origin through
+    // Fetch Metadata, so this client sends what the real UI sends
+    // (`rust-core-backend.ts`). Without it a POST/DELETE is refused with 403 --
+    // which is the gate working, not a test that needs loosening.
+    raw.push_str("Sec-Fetch-Site: same-origin\r\n");
+    raw.push_str("Sec-Fetch-Mode: cors\r\n");
     if let Some(token) = token {
         raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
@@ -569,10 +575,10 @@ fn b2_preflight_from_untrusted_origin_is_rejected() {
 }
 
 #[test]
-fn b2_bootstrap_issues_token_and_rate_limits() {
+fn b2_bootstrap_issues_a_stable_token() {
     let h = Harness::start("bootstrap");
     let raw = format!(
-        "POST /api/v1/bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "POST /api/v1/bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         h.authority()
     );
     let first = exchange(h.addr(), raw.as_bytes());
@@ -586,16 +592,25 @@ fn b2_bootstrap_issues_token_and_rate_limits() {
     assert!(issued.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(issued, h.token());
 
-    // The limit is 5/minute; the next four succeed and the sixth is limited.
-    let mut limited = false;
-    for _ in 0..5 {
+    // No per-minute budget and no rotation. This is a single-user loopback
+    // process: the budget punished a user reloading the window, and rotation
+    // invalidated the token a second window or the operator's own script was
+    // already holding. Both are gone on purpose. What must still hold is that
+    // every call succeeds and hands back the one live token.
+    for _ in 0..12 {
         let response = exchange(h.addr(), raw.as_bytes());
-        if response.status == 429 {
-            limited = true;
-            break;
-        }
+        assert_eq!(
+            response.status, 200,
+            "bootstrap must neither be limited nor rotate: {}",
+            response.body
+        );
+        let again = response.json()["session_token"]
+            .as_str()
+            .expect("token in bootstrap response")
+            .to_owned();
+        assert_eq!(again, issued, "the same live token is served every time");
     }
-    assert!(limited, "bootstrap must be rate limited");
+    assert_eq!(issued, h.token(), "the served token is the live one");
 }
 
 #[test]
@@ -1239,145 +1254,6 @@ fn protected_status(h: &Harness, token: &str) -> u16 {
         None,
     )
     .status
-}
-
-#[test]
-fn r1_bootstrap_rotates_the_token() {
-    let h = Harness::start("r1-rotate");
-    let token_a = h.token();
-
-    let token_b = bootstrap_token(&h);
-
-    assert_ne!(token_a, token_b, "a bootstrap must issue a NEW token");
-    assert_eq!(
-        token_b,
-        h.token(),
-        "the issued token must be the one now in force"
-    );
-}
-
-#[test]
-fn r1_the_previous_token_is_rejected_after_rotation() {
-    let h = Harness::start("r1-old-dead");
-    let token_a = h.token();
-    assert_eq!(protected_status(&h, &token_a), 200, "A works before rotation");
-
-    let token_b = bootstrap_token(&h);
-
-    assert_eq!(
-        protected_status(&h, &token_a),
-        401,
-        "the previous token must be rejected"
-    );
-    assert_eq!(protected_status(&h, &token_b), 200, "the new token works");
-}
-
-#[test]
-fn r1_rotation_chains_and_every_older_token_stays_dead() {
-    let h = Harness::start("r1-chain");
-    let token_a = h.token();
-
-    let token_b = bootstrap_token(&h);
-    assert_eq!(protected_status(&h, &token_a), 401);
-
-    let token_c = bootstrap_token(&h);
-    assert_ne!(token_b, token_c, "each bootstrap rotates");
-    assert_eq!(protected_status(&h, &token_b), 401, "B is dead after A");
-    assert_eq!(
-        protected_status(&h, &token_a),
-        401,
-        "A stays dead after a second rotation"
-    );
-    assert_eq!(protected_status(&h, &token_c), 200);
-
-    let token_d = bootstrap_token(&h);
-    assert_eq!(protected_status(&h, &token_a), 401, "A is still dead");
-    assert_eq!(protected_status(&h, &token_b), 401, "B is still dead");
-    assert_eq!(protected_status(&h, &token_c), 401, "C is dead after D");
-    assert_eq!(protected_status(&h, &token_d), 200);
-}
-
-#[test]
-fn r1_concurrent_bootstraps_serialise_and_only_the_last_verifies() {
-    use std::sync::{Arc, Barrier};
-    use std::thread;
-
-    let h = Harness::start("r1-concurrent");
-    let addr = h.addr();
-    // Bootstrap is rate limited to 5/minute, so stay within it.
-    const WORKERS: usize = 4;
-
-    // Release every thread at the same instant so the requests really overlap.
-    let barrier = Arc::new(Barrier::new(WORKERS));
-    let authority = h.authority();
-    let mut handles = Vec::with_capacity(WORKERS);
-    for _ in 0..WORKERS {
-        let barrier = Arc::clone(&barrier);
-        let authority = authority.clone();
-        handles.push(thread::spawn(move || {
-            barrier.wait();
-            let raw = bootstrap_raw(&authority, ORIGIN);
-            exchange(addr, raw.as_bytes())
-        }));
-    }
-
-    let mut issued = Vec::new();
-    let mut limited = 0_usize;
-    for handle in handles {
-        let response = handle.join().expect("thread");
-        match response.status {
-            200 => issued.push(
-                response.json()["session_token"]
-                    .as_str()
-                    .expect("token")
-                    .to_owned(),
-            ),
-            429 => limited += 1,
-            other => panic!("unexpected bootstrap status {other}: {}", response.body),
-        }
-    }
-
-    assert!(!issued.is_empty(), "at least one bootstrap must succeed");
-    // Every rotation produced a distinct token.
-    let mut unique = issued.clone();
-    unique.sort();
-    unique.dedup();
-    assert_eq!(unique.len(), issued.len(), "each rotation issues a distinct token");
-
-    // The AUTHORITY is the server's own state, never the order responses
-    // arrived in. Exactly the last serialised rotation may still verify.
-    let live = h.token();
-    let accepted: Vec<&String> = issued.iter().filter(|t| protected_status(&h, t) == 200).collect();
-    assert_eq!(
-        accepted.len(),
-        1,
-        "exactly one issued token may still verify, got {} of {}",
-        accepted.len(),
-        issued.len()
-    );
-    assert_eq!(
-        accepted[0], &live,
-        "the token that verifies must be the server's current one"
-    );
-
-    // Every other issued token is dead.
-    for token in &issued {
-        if token == &live {
-            continue;
-        }
-        assert_eq!(
-            protected_status(&h, token),
-            401,
-            "a superseded rotation must be rejected"
-        );
-    }
-    // Rate limiting is exercised elsewhere; here the point is that the limiter
-    // admits within its window and the rotations still serialise. `Harness::start`
-    // already consumed one of the 5/minute slots, so 4 more all fit.
-    assert_eq!(
-        limited, 0,
-        "four concurrent bootstraps fit inside the 5/minute window"
-    );
 }
 
 #[test]

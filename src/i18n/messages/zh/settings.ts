@@ -148,6 +148,52 @@ const settings = {
   'settings.system.about.demoNoticeTitle': '演示数据。',
   'settings.system.about.demoNoticeBody':
     'Aether OS 中所有的名称、智能体、任务、文件、记忆和设备读数都是用于演示的固定内容，并不描述真实的人或机器。',
+'settings.provider.title':
+    '模型服务提供方',
+  'settings.provider.description':
+    '在这里配置真实模型。配置保存在本机，API Key 由 Windows DPAPI 加密，只对当前用户可读。',
+  'settings.provider.provider':
+    '提供方',
+  'settings.provider.choose':
+    '选择提供方…',
+  'settings.provider.model':
+    '模型',
+  'settings.provider.endpoint':
+    '接口地址',
+  'settings.provider.endpointHint':
+    '只填基础地址，例如 https://api.deepseek.com；路径由应用自动补齐。',
+  'settings.provider.save':
+    '保存配置',
+  'settings.provider.saved':
+    '配置已保存。重启应用后生效。',
+  'settings.provider.configured':
+    '已配置',
+  'settings.provider.keyTitle':
+    'API Key',
+  'settings.provider.keyDescription':
+    '密钥在保存时立即加密，界面之后只显示是否已设置。',
+  'settings.provider.keyNotNeeded':
+    '本机 Ollama 不需要 API Key。',
+  'settings.provider.keyPlaceholder':
+    '粘贴 API Key',
+  'settings.provider.saveKey':
+    '保存密钥',
+  'settings.provider.clearKey':
+    '清除密钥',
+  'settings.provider.keySet':
+    '已设置',
+  'settings.provider.keySaved':
+    '密钥已加密保存。重启应用后生效。',
+  'settings.provider.keyCleared':
+    '密钥已清除。',
+  'settings.provider.keyStorage':
+    '使用 Windows DPAPI 以当前用户身份加密，保存在本机数据目录，不会上传。',
+  'settings.provider.restartHint':
+    '修改配置或密钥后需要重启应用，模型服务才会使用新设置。',
+  'settings.provider.loading':
+    '正在读取配置…',
+  'settings.provider.desktopOnly':
+    '模型配置仅在桌面应用中可用。当前正在浏览器中运行，没有可用的加密存储。',
 } satisfies Record<keyof SettingsMessages, string>;
 
 export default settings;

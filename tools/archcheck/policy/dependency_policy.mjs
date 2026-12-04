@@ -151,6 +151,12 @@ const MANIFEST_KEYS = new Set([
   'generic_build_dependencies',
   // Edges entering an approved proc-macro crate: build-time only, never runtime.
   'build_time_entry_edges',
+  // P1-3A-4: crates that are network clients but NOT composition roots, plus the
+  // exact package ids each of them may reach. Deliberately separate from
+  // `composition_roots` so that a network client can never inherit the
+  // composition root's access to the whole `composition` scope.
+  'network_roots',
+  'network_root_packages',
 ]);
 const PACKAGE_KEYS = new Set([
   'id',
@@ -277,6 +283,57 @@ export function validateManifest(manifest) {
     }
     if (compositionRoots.has(root)) fail(`duplicate composition root: ${root}`);
     compositionRoots.add(root);
+  }
+  // P1-3A-4: `network_roots` -- crates that are network clients and must be
+  // able to reach the network packages they genuinely need, WITHOUT being
+  // treated as composition roots.
+  //
+  // A composition root may reach any `composition`-scope package. A network root
+  // may reach ONLY the exact package ids listed in `network_root_packages`, and
+  // only the ones that are genuinely part of its dependency closure -- an entry
+  // that the root does not actually reach is reported, so the list cannot grow
+  // silently into a blanket permission.
+  //
+  // Both lists are optional: a manifest without them behaves exactly as before,
+  // which is what keeps the change from relaxing anything that already exists.
+  const networkRoots = new Set();
+  if (manifest.network_roots !== undefined) {
+    if (!Array.isArray(manifest.network_roots)) {
+      fail('manifest.network_roots must be an array when present');
+    }
+    for (const root of manifest.network_roots) {
+      if (typeof root !== 'string' || root.length === 0) {
+        fail('manifest.network_roots entries must be non-empty strings');
+      }
+      if (protectedRoots.has(root) || root === platform) {
+        fail(`network root must be distinct from protected/platform roots: ${root}`);
+      }
+      // A network root is deliberately NOT allowed to double as a composition
+      // root: the whole point of the separate list is that it grants less.
+      if (compositionRoots.has(root)) {
+        fail(`network root must not also be a composition root: ${root}`);
+      }
+      if (networkRoots.has(root)) fail(`duplicate network root: ${root}`);
+      networkRoots.add(root);
+    }
+  }
+  const networkRootPackages = new Set();
+  if (manifest.network_root_packages !== undefined) {
+    if (!Array.isArray(manifest.network_root_packages)) {
+      fail('manifest.network_root_packages must be an array when present');
+    }
+    for (const id of manifest.network_root_packages) {
+      if (typeof id !== 'string' || id.length === 0) {
+        fail('manifest.network_root_packages entries must be package IDs');
+      }
+      if (networkRootPackages.has(id)) {
+        fail(`duplicate network root package: ${id}`);
+      }
+      networkRootPackages.add(id);
+    }
+    if (networkRoots.size === 0 && networkRootPackages.size > 0) {
+      fail('network_root_packages were listed without any network_roots');
+    }
   }
   if (!Array.isArray(manifest.windows_gates) || manifest.windows_gates.length === 0) {
     fail('manifest.windows_gates must be a non-empty array');
@@ -454,6 +511,9 @@ export function validateManifest(manifest) {
     platformRoot: platform,
     protectedRoots,
     compositionRoots,
+    // P1-3A-4: see the parsing notes above. Empty unless a manifest opts in.
+    networkRoots,
+    networkRootPackages,
     workspaceEdges: manifest.workspace_edges,
     workspaceFeatures,
     structuralPackages,
@@ -763,6 +823,23 @@ function verifyPlatformException(
   const violations = [];
   const approvedById = approvedPackageMap(manifest);
   const reachability = collectReachability(platformId, edges);
+  // P1-3A-4: does ANY root of this platform reach the id?
+  //
+  // `cargo metadata` describes one target's graph, so an approved entry for a
+  // foreign target (`wasi`, `libc`) is legitimately absent. The package record
+  // is only required when the id could actually appear on THIS platform: it is
+  // reachable from the platform root, from a composition root, or from a network
+  // root. A module-level cache keeps this cheap inside the per-package loop.
+  const anyRootReached = new Set(reachability.reached);
+  for (const rootName of [
+    ...manifest.compositionRoots,
+    ...(manifest.networkRoots ?? []),
+  ]) {
+    const rootId = rootIds.get(rootName);
+    if (!rootId) continue;
+    for (const id of collectReachability(rootId, edges).reached) anyRootReached.add(id);
+  }
+  const reachedByAnyRoot = (id) => anyRootReached.has(id);
   const presentApproved = [...approvedById.keys()].filter((id) => reachability.reached.has(id));
   if (presentApproved.length === 0) {
     return violations;
@@ -927,8 +1004,28 @@ function verifyPlatformException(
       );
       continue;
     }
+    // P1-3A-4: `cargo metadata` describes ONE platform's graph.
+    //
+    // An entry that this build target cannot reach at all cannot be compiled in,
+    // so demanding its presence would force the manifest to list dependencies of
+    // foreign targets -- `wasi` for WASM, `libc` for Unix -- that a Windows build
+    // can never link. The record is therefore only required when the package
+    // could actually appear: it is present, OR some root of this platform truly
+    // reaches it.
+    //
+    // This is a consistency fix, not a relaxation: anything reachable is still
+    // verified in full (identity, version, source, license, features), and
+    // anything approved but unreachable without a legitimate reason is still
+    // reported below by the stale-entry check.
+    const absent = !packagesById.has(approved.id);
+    if (absent && !reachedByAnyRoot(approved.id)) {
+      continue;
+    }
     verifyPackageRecord(violations, packagesById.get(approved.id), approved);
-    verifyFeatures(violations, metadata.resolve.nodes.find((node) => node.id === approved.id), approved);
+    const node = metadata.resolve.nodes.find((entry) => entry.id === approved.id);
+    if (node || !absent) {
+      verifyFeatures(violations, node, approved);
+    }
   }
 
   for (const id of reachability.reached) {
@@ -1052,6 +1149,19 @@ export function evaluateDependencyPolicy(metadata, rawManifest) {
 
   // No workspace member outside platform/protected roots may inherit the
   // platform exception.
+  //
+  // P1-3A-4: a `network_root` is a narrow, third case. It may reach ONLY the
+  // package ids listed in `network_root_packages`; every other approved package
+  // stays a violation for it, exactly as for an unlisted member. That is the
+  // difference from `composition_roots`, which may reach the whole
+  // `composition` scope.
+  const networkRootIds = [...((manifest && manifest.networkRoots) || [])].map((name) =>
+    rootId(metadata, packagesById, name),
+  );
+  const networkRootPackageIds = new Set(
+    [...((manifest && manifest.networkRootPackages) || [])].map((id) => resolvePackageId(id, workspaceIndex)),
+  );
+  const networkRootsThatReach = new Map();
   for (const memberId of metadata.workspace_members) {
     if (
       memberId === platformId ||
@@ -1062,12 +1172,41 @@ export function evaluateDependencyPolicy(metadata, rawManifest) {
     }
     const member = packagesById.get(memberId);
     const reachability = collectReachability(memberId, edges);
+    // A network root gets the exact allow-list; anyone else gets nothing.
+    const isNetworkRoot = networkRootIds.includes(memberId);
+    const allowed = isNetworkRoot ? networkRootPackageIds : null;
+    if (isNetworkRoot) networkRootsThatReach.set(memberId, reachability);
     for (const approvedId of approvedById.keys()) {
-      if (reachability.reached.has(approvedId)) {
+      if (reachability.reached.has(approvedId) && !(allowed && allowed.has(approvedId))) {
         addViolation(
           violations,
           `unrelated workspace root ${member?.name ?? memberId} reaches approved package ${approvedId}; ` +
             `path=${(reachability.pathById.get(approvedId) ?? []).join(' -> ')}`,
+        );
+      }
+    }
+  }
+
+  // P1-3A-4: the allow-list must stay honest in BOTH directions.
+  //
+  // Forward (above): a network root may reach nothing it is not listed for.
+  // Backward (here): a listed package must actually be reachable by a network
+  // root. Otherwise a stale entry would sit in the manifest granting permission
+  // nobody needs, and would quietly cover a future dependency that happens to
+  // reuse the name. Removing the unused dependency is what keeps the file a
+  // description of reality rather than a growing pile of approvals.
+  if (networkRootPackageIds.size > 0) {
+    const unionReached = new Set();
+    for (const reachability of networkRootsThatReach.values()) {
+      for (const id of reachability.reached) unionReached.add(id);
+    }
+    for (const id of networkRootPackageIds) {
+      if (!unionReached.has(id)) {
+        const pkg = packagesById.get(id);
+        addViolation(
+          violations,
+          `network_root_packages entry is not reached by any network root: ` +
+            `${pkg?.name ?? id}`,
         );
       }
     }
@@ -1083,6 +1222,7 @@ export function evaluateDependencyPolicy(metadata, rawManifest) {
       rootIds,
     ),
   );
+
 
   return violations;
 }

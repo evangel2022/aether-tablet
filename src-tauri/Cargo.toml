@@ -28,6 +28,12 @@ tauri = { version = "2.12.7", features = [] }
 # Loopback static server for the built UI. Same major version the Core already
 # uses, so the two crates stay behaviourally consistent.
 tiny_http = "0.12"
+# P1-7B: the shape of the settings commands. Both are already compiled into the
+# tree through `tauri` itself -- this only makes them nameable from this crate,
+# which a `#[tauri::command]` requires: its arguments must be Deserialize and its
+# return type Serialize. No new third-party code is added.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [features]
 default = []

@@ -66,6 +66,22 @@ const agents = {
   'agents.history.evidence.valid': 'JSON 格式有效',
   'agents.history.evidence.invalid': '证据格式无法解析',
   'agents.history.evidence.note': '证据按原样存储，不代表已经核实的事实。',
+// P1-3A-3-B4: 交付结果面板
+  'agents.result.loading': '正在读取结果…',
+  'agents.result.error': '无法读取结果',
+  'agents.result.empty': '本次执行没有交付结果。',
+  'agents.result.format': '格式',
+  'agents.result.created': '生成时间',
+  'agents.result.provider': '提供方',
+  'agents.result.tokens': 'Token 用量',
+  'agents.result.latency': '耗时',
+  'agents.result.status.complete': '完整',
+  'agents.result.status.partial': '部分',
+  'agents.result.status.failed': '失败',
+  'agents.result.status.empty': '空',
+  'agents.result.verification.verified': '已验证',
+  'agents.result.verification.unverified': '未验证',
+  'agents.result.verification.rejected': '已拒绝',
 } satisfies Record<keyof AgentsMessages, string>;
 
 export default agents;

@@ -963,6 +963,38 @@ pub fn start_application_runtime(core: PersistentCore) -> crate::app_runtime::Co
     crate::app_runtime::CoreRuntime::from_loop(runtime)
 }
 
+/// P1-5C: the same startup sequence, with an artifact store installed on the loop.
+///
+/// `Deliver` is applied by the runtime loop (it is the only writer), so the loop
+/// itself needs the store -- not just the application API. Without this the
+/// command would report that delivery is unavailable, which is exactly what a
+/// Host that only configured the API would do.
+///
+/// The store is handed in rather than built here because `aether-core` is a
+/// `core` role crate: it may name and verify a payload but must not open a file.
+/// The composition root supplies the implementation.
+///
+/// Everything after the injection is identical to
+/// [`start_application_runtime`], in the same order:
+///  1. build the loop and install the store;
+///  2. reconcile unsettled AgentRuns before the worker exists;
+///  3. enable the single execution worker;
+///  4. verify it is enabled, failing closed if not.
+pub fn start_application_runtime_with_artifact_store(
+    core: PersistentCore,
+    artifact_store: std::sync::Arc<dyn crate::core_loop::artifact_store::ArtifactStore>,
+) -> crate::app_runtime::CoreRuntime {
+    let mut runtime = crate::core_loop::RuntimeLoop::new(core).with_artifact_store(artifact_store);
+    run_startup_agent_run_recovery(&mut runtime);
+    runtime.enable_execution_worker();
+    assert!(
+        runtime.execution_worker_enabled(),
+        "P1-1G: the production runtime must not run without the execution worker; \
+         refusing to hand out a loop that would block on inline execution"
+    );
+    crate::app_runtime::CoreRuntime::from_loop(runtime)
+}
+
 /// P1-2E-B2-3: run one AgentRun startup recovery pass, failing closed.
 ///
 /// A per-run failure is already contained by the coordinator (it reports and
@@ -1049,6 +1081,102 @@ pub fn start_application_runtime_with_executor(
     ))
 }
 
+/// Start a runtime with both an agent strategy and a delivery store.
+///
+/// The two injections that make a file-producing agent usable are separate
+/// concerns -- which strategy runs an attempt, and where a produced file is
+/// stored -- and each has its own entry point. A caller that needs both had no
+/// way to combine them: the executor entry point installs no store, and the store
+/// entry point keeps the built-in strategy.
+///
+/// Ordering matches the production entry point exactly: reconcile unsettled runs
+/// before the worker exists, install the strategy, install the store, then enable
+/// the worker and verify it. Installing the store before the worker starts
+/// guarantees the worker never observes a delivery with nowhere to put it.
+///
+/// Used by the `agent-executor-injection` startup path so an injected strategy
+/// that produces files can actually deliver them; the production path keeps its
+/// own entry point, and nothing here changes what that path does.
+pub fn start_application_runtime_with_agent_executor_and_store(
+    core: PersistentCore,
+    agent_executor: Box<dyn crate::AgentExecutor>,
+    artifact_store: std::sync::Arc<
+        dyn crate::core_loop::artifact_store::ArtifactStore,
+    >,
+) -> crate::app_runtime::CoreRuntime {
+    let mut runtime =
+        crate::core_loop::RuntimeLoop::new(core).with_artifact_store(artifact_store);
+    run_startup_agent_run_recovery(&mut runtime);
+    runtime.install_agent_executor(agent_executor);
+    runtime.enable_execution_worker();
+    assert!(
+        runtime.execution_worker_enabled(),
+        "P1-1G: the production runtime must not run without the execution worker; \
+         refusing to hand out a loop that would block on inline execution"
+    );
+    crate::app_runtime::CoreRuntime::from_loop(runtime)
+}
+
+/// P1-3A-6: start the production runtime with a caller-supplied **agent**
+/// strategy.
+///
+/// This is the sibling of [`start_application_runtime_with_executor`], for the
+/// other half of execution: that one replaces the Task `Executor`, this one
+/// replaces the `AgentExecutor` that runs an AgentRun attempt.
+///
+/// # Why it exists
+///
+/// An LLM executor must be a real network client, and the Core crates are kept
+/// network-free. So the executor lives in `aether-llm` and the composition root
+/// (`aether-host`) builds it; the Core only ever sees the trait. Without this
+/// entry point a host could construct a gateway and never run anything with it.
+///
+/// # What it deliberately does not expose
+///
+/// The caller passes one boxed [`crate::AgentExecutor`]. It does **not** receive
+/// the [`RuntimeLoop`](crate::core_loop::RuntimeLoop), the Store, a SQLite
+/// connection, the Outbox mutation API or a write transaction, and no new type
+/// becomes public. The executor is invoked exactly as the in-crate deterministic
+/// one is: it is handed a bounded request and hands back a record that the
+/// Runtime commits after lease and revision checks. It cannot commit state.
+///
+/// # Ordering invariants preserved
+///
+/// Same sequence as [`start_application_runtime`], which is why this is a sibling
+/// rather than a flag on it:
+///
+/// 1. the loop is created,
+/// 2. **startup AgentRun recovery runs before any worker exists** — the
+///    scheduler refuses to dispatch while the worker is `None`, so no attempt can
+///    start until every run left by the previous process has been decided,
+/// 3. only then is the strategy installed and the worker started.
+///
+/// A panic in step 2 is intentional: starting a host that skipped reconciliation
+/// would be worse than refusing to start.
+///
+/// # Errors
+///
+/// None. Like [`start_application_runtime`] this fails closed by panicking when
+/// startup recovery cannot run, because there is no coherent state to return.
+pub fn start_application_runtime_with_agent_executor(
+    core: PersistentCore,
+    agent_executor: Box<dyn crate::AgentExecutor>,
+) -> crate::app_runtime::CoreRuntime {
+    let mut runtime = crate::core_loop::RuntimeLoop::new(core);
+    // Step 3 of the sequence above: reconcile before the worker exists.
+    run_startup_agent_run_recovery(&mut runtime);
+    // Installed before the worker starts; `enable_execution_worker` then moves it
+    // into the worker thread instead of replacing it.
+    runtime.install_agent_executor(agent_executor);
+    runtime.enable_execution_worker();
+    assert!(
+        runtime.execution_worker_enabled(),
+        "P1-1G: the production runtime must not run without the execution worker; \
+         refusing to hand out a loop that would block on inline execution"
+    );
+    crate::app_runtime::CoreRuntime::from_loop(runtime)
+}
+
 // ---------------------------------------------------------------------------
 // P1-2E-B2-5: test-only blocking agent executor injection
 // ---------------------------------------------------------------------------
@@ -1128,29 +1256,51 @@ impl crate::core_loop::execution::AgentExecutor for BlockingAgentExecutor {
         );
         let _ = std::io::stdout().flush();
 
-        // Block until released or the bounded timeout expires. Polling the
-        // release file is a synchronisation check, not a timing assumption: the
-        // attempt stays in flight for as long as the file is absent.
+        // Block until released, cancelled, or the bounded timeout expires.
+        //
+        // Both are synchronisation checks, not timing assumptions: the attempt
+        // stays in flight for as long as the release file is absent *and* the
+        // runtime has not flipped the cancel flag.
+        //
+        // P1-3A-22: the cancel flag is honoured here. Without this the executor
+        // always reported `Failed`, which meant a cancellation requested while
+        // the attempt was parked could never be observed: the runtime would try
+        // to move the run to `failed` while `cancel_requested` was true, the
+        // `CancellationNotCancelled` invariant would refuse it, and the run
+        // stayed `running` forever. A real executor reports `Cancelled` when it
+        // observes the signal; this one now behaves the same way, which is what
+        // makes a cooperative cancellation testable over HTTP.
         let release = Self::release_path();
         let deadline = std::time::Instant::now() + self.hold;
+        let mut cancelled = false;
         while std::time::Instant::now() < deadline {
+            if request.is_cancelled() {
+                cancelled = true;
+                break;
+            }
             if release.exists() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
 
+        let detail = if cancelled {
+            "blocked attempt observed cancellation"
+        } else {
+            "blocked attempt released"
+        };
         let stages: Vec<AgentStageEvidence> = AgentStage::ALL
             .iter()
-            .map(|stage| AgentStageEvidence::new(*stage, false, "blocked attempt released"))
+            .map(|stage| AgentStageEvidence::new(*stage, false, detail))
             .collect();
-        Ok(AgentExecutionRecord::new(
+        let outcome = if cancelled {
+            AgentExecutionOutcome::Cancelled
+        } else {
             AgentExecutionOutcome::Failed {
                 failure_code: "agent.b2_5_blocked_attempt".to_owned(),
-            },
-            stages,
-            "b2-5:blocked",
-        ))
+            }
+        };
+        Ok(AgentExecutionRecord::new(outcome, stages, "b2-5:blocked"))
     }
 }
 
@@ -1363,6 +1513,7 @@ mod executor_extension_point_tests {
             run_id: "run-1".to_owned(),
             agent_id: "agent-1".to_owned(),
             title: format!("title-{task_id}"),
+            description: String::new(),
             idempotency_key: format!("key-{task_id}"),
             request_id: format!("req-{task_id}"),
         })

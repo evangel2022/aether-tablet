@@ -404,6 +404,7 @@
         "run_id": "run-1",
         "agent_id": "research",
         "title": "",
+        "description": "A description supplied with the task.",
         "status": "queued",
         "provenance": {
           "kind": "simulated",
@@ -424,6 +425,7 @@
         "run_id": "run-1",
         "agent_id": "research",
         "title": "   ",
+        "description": "A description supplied with the task.",
         "status": "queued",
         "provenance": {
           "kind": "simulated",
@@ -631,6 +633,7 @@
         "run_id": "run-1",
         "agent_id": "research",
         "title": [],
+        "description": "A description supplied with the task.",
         "status": "queued",
         "provenance": {
           "kind": "simulated",
@@ -863,6 +866,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -882,6 +886,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "queued",
         "provenance": {
           "kind": "simulated",
@@ -901,6 +906,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "completed",
         "provenance": {
           "kind": "simulated",
@@ -920,6 +926,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -939,6 +946,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -958,6 +966,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -977,6 +986,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -996,6 +1006,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1014,6 +1025,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1033,6 +1045,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1052,6 +1065,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1071,6 +1085,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "revision": 1,
         "created_at_ms": 1000,
@@ -1086,6 +1101,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": null,
         "revision": 1,
@@ -1102,6 +1118,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "model",
@@ -1122,6 +1139,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1160,6 +1178,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": null,
         "provenance": {
           "kind": "simulated",
@@ -1179,6 +1198,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "in_progress",
         "provenance": {
           "kind": "simulated",
@@ -1198,6 +1218,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "RUNNING",
         "provenance": {
           "kind": "simulated",
@@ -1217,6 +1238,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1237,6 +1259,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1256,6 +1279,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1275,6 +1299,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1293,6 +1318,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1312,6 +1338,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "Synthesize the ambient computing landscape",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",
@@ -1331,6 +1358,7 @@
         "run_id": "run-1",
         "agent_id": "agent-1",
         "title": "",
+        "description": "A description supplied with the task.",
         "status": "running",
         "provenance": {
           "kind": "simulated",

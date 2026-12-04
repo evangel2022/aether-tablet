@@ -52,6 +52,10 @@ export class DemoBackend implements TaskBackend {
       run_id: request.runId,
       agent_id: request.agentId,
       title: request.title,
+      // The demo store has no separate description column, so the request value
+      // is carried through unchanged to keep the shape identical to the wire
+      // contract. The demo is not a product runtime.
+      description: request.description ?? '',
       status: 'queued',
       provenance: { kind: 'simulated', provider_id: 'aether.tablet.demo' },
       revision: 1,

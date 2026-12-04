@@ -47,8 +47,15 @@ pub use persistent_core::start_admitted_runtime;
 ///
 /// Pair with [`persistent_core::start_application_runtime_with_executor`].
 pub use app_runtime::{
-    ExecutionError, ExecutionOutcome, ExecutionRecord, ExecutionRequest, ExecutionStepRecord,
-    ExecutionStepStatus, Executor,
+    AgentArtifact, AgentDelivery, AgentExecutionOutcome, AgentExecutionRecord, AgentExecutionRequest,
+    AgentExecutor, AgentStage, AgentStageEvidence, ArtifactStore, ArtifactStoreError,
+    DeliveryProvenance, is_valid_storage_key, ExecutionError, ExecutionOutcome, ExecutionRecord, ExecutionRequest,
+    ExecutionStepRecord, ExecutionStepStatus, Executor, StoredArtifact,
+    ArtifactPayload, ConversationCommand, ConversationCommandError, ConversationCommandSuccess,
+    ConversationDeleteReport,
+    DeliveryDraft, DeliveryOutcome,
+    api_is_safe_filename,
+    EXECUTOR_KIND_DETERMINISTIC, EXECUTOR_KIND_LLM, MAX_ARTIFACT_BYTES,
 };
 pub mod startup;
 

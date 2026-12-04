@@ -29,13 +29,16 @@ fn main() -> ExitCode {
             }
             "--role" => {
                 let Some(value) = arguments.next() else {
-                    eprintln!("aether-archcheck: --role requires core|platform-adapter|composition-root");
+                    eprintln!("aether-archcheck: --role requires core|platform-adapter|composition-root|network-client");
                     return ExitCode::from(2);
                 };
                 role = match value.as_str() {
                     "core" => IoRole::Core,
                     "platform-adapter" => IoRole::PlatformAdapter,
                     "composition-root" => IoRole::CompositionRoot,
+            // P1-3A-4: network only -- no filesystem, no process, no
+            // Windows-conditional code.
+            "network-client" => IoRole::NetworkClient,
                     other => {
                         eprintln!("aether-archcheck: unknown --role {other:?}");
                         return ExitCode::from(2);

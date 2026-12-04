@@ -79,6 +79,14 @@ export interface CreateTaskRequest {
   runId: string;
   agentId: string;
   title: string;
+  /**
+   * The user's free-text description (P1-3A-12).
+   *
+   * Optional: a Task may be described by its title alone. It is stored by the
+   * Core and later reaches an executor as *context*, never as an instruction.
+   * An empty value is sent as empty, never omitted-then-invented.
+   */
+  description?: string;
   /** Stable idempotency key: the same key with the same payload replays. */
   idempotencyKey: string;
   /** Stable request identity used for command correlation. */
@@ -220,6 +228,65 @@ export interface AgentRunRecoveryHistory {
   /** True when the history hit the read cap and is therefore incomplete. */
   truncated: boolean;
 }
+
+/**
+ * P1-3A-3-B2: the delivered result of one AgentRun.
+ *
+ * Mirrors `GET /api/v1/agent-runs/{id}/result` exactly. `content` is what the
+ * runtime actually committed; `digest` is the sha256 of those exact bytes, so a
+ * reader can verify the text rather than trusting it.
+ *
+ * `executor_kind` is the one field a UI MUST NOT ignore: `deterministic` means
+ * no model produced this text. `model_id` is `null` in that case.
+ */
+export interface AgentResultSnapshot {
+  result_id: string;
+  agent_run_id: string;
+  task_id: string;
+  attempt_id: string;
+  /** `complete`, `partial`, `failed` or `empty`. */
+  result_status: AgentResultStatus;
+  /** `text`, `markdown` or `json`. */
+  content_kind: AgentResultContentKind;
+  content: string;
+  /** `sha256:<hex>` over the exact UTF-8 bytes of `content`. */
+  digest: string;
+  /** `verified`, `unverified` or `rejected`. */
+  verification: AgentResultVerification;
+  /** `deterministic` or `llm`. */
+  executor_kind: AgentResultExecutorKind;
+  /** Always `null` when `executor_kind` is `deterministic`. */
+  model_id: string | null;
+  /**
+   * P1-3A-4: where the content came from, parsed from the stored provenance.
+   *
+   * A model delivery names its provider, model, token counts and latency; a
+   * deterministic one names only its fixed provider. Absent fields mean the
+   * provider did not report them -- the UI must show nothing rather than a zero.
+   */
+  provenance: AgentResultProvenance;
+  created_at_ms: number;
+}
+
+/** Parsed `provenance_json`. Every field is optional: providers differ. */
+export interface AgentResultProvenance {
+  /** `openai`, `deepseek`, `ollama`, or the deterministic provider id. */
+  provider?: string;
+  /** The model the provider actually used. */
+  model?: string;
+  /** Caller-side request identity. Never a credential. */
+  request_id?: string;
+  input_tokens?: number;
+  output_tokens?: number;
+  latency_ms?: number;
+  /** `deterministic` or `llm`, as recorded by the runtime. */
+  executor?: string;
+}
+
+export type AgentResultStatus = 'complete' | 'partial' | 'failed' | 'empty';
+export type AgentResultContentKind = 'text' | 'markdown' | 'json';
+export type AgentResultVerification = 'verified' | 'unverified' | 'rejected';
+export type AgentResultExecutorKind = 'deterministic' | 'llm';
 /** A page of Task journal events. */
 export interface TaskEventPage {
   task_id: string;
@@ -290,6 +357,154 @@ export interface TaskBackend {
    * an empty list, not an error. Optional for the same reason as `agentRuns`.
    */
   agentRunRecoveryHistory?(agentRunId: string): Promise<AgentRunRecoveryHistory>;
+
+  /**
+   * Read the delivered result of one AgentRun (P1-3A-3-B2).
+   *
+   * Read-only. Resolves to `null` when the run has no delivery — that is a
+   * normal state (a failed run, or one that completed before results existed),
+   * not an error. A transport failure rejects with `TaskBackendError`; a UI must
+   * show those two cases differently and must never substitute placeholder text
+   * for either.
+   */
+  agentRunResult?(agentRunId: string): Promise<AgentResultSnapshot | null>;
+
+  /**
+   * Create one AgentRun beneath an existing Task (P1-3A-8).
+   *
+   * A run starts at `created` / revision 1. Creating it executes nothing: the
+   * scheduler only picks up runs that reach `ready`, so this call is safe on its
+   * own and a caller that stops here has spent no model tokens.
+   *
+   * The Host enforces one *active* run per Task (any status outside
+   * `completed|failed|cancelled`). A second create beneath a Task that already
+   * has an unfinished run is refused with `Conflict` and the existing run id --
+   * that is the backstop behind the caller's own duplicate guard, not a
+   * replacement for it.
+   *
+   * Optional: a backend with no AgentRun concept omits both this and
+   * `submitAgentRun`, and a caller must treat the absence as "cannot execute",
+   * never as "already executed".
+   */
+  createAgentRun?(
+    taskId: string,
+    agentRunId: string,
+    metadataJson?: string,
+  ): Promise<AgentRunSnapshot>;
+
+  /**
+   * Submit one AgentRun for execution (P1-3A-8).
+   *
+   * Drives `created -> planning -> ready`. Once the run is `ready` the Runtime
+   * Loop schedules it and a real executor may be invoked, so this is the call
+   * that can cost money. It is revision-checked: a stale `expectedRevision`
+   * is refused with `Conflict` rather than applied, which is what makes an
+   * accidental double submit harmless instead of duplicated.
+   *
+   * Submitting an already-submitted run is a no-op that returns the current run;
+   * it never dispatches a second execution.
+   *
+   * Optional, together with `createAgentRun`.
+   */
+  submitAgentRun?(
+    agentRunId: string,
+    expectedRevision: number,
+  ): Promise<AgentRunSnapshot>;
+
+  /**
+   * Request the cancellation of one AgentRun (P1-3A-32).
+   *
+   * Records the *intent* only. The Host forwards `expectedRevision` to the Core,
+   * which sets `cancel_requested` and bumps the revision; it deliberately does
+   * NOT move the status. Reaching `cancelled` is the attempt's own terminal
+   * outcome, committed by the Runtime once the executor has stopped. A caller
+   * must therefore treat a successful response as "stop requested", never as
+   * "stopped" -- the declared field to read is `cancel_requested`, and `status`
+   * may still be `running`.
+   *
+   * Revision-checked: a stale `expectedRevision` is refused with `Conflict`
+   * rather than applied, so a double click cannot turn into a second intent.
+   *
+   * Optional, like `createAgentRun`/`submitAgentRun`. A caller that finds it
+   * absent must treat the backend as unable to cancel and say so; it must never
+   * report a cancellation it did not perform.
+   */
+  cancelAgentRun?(
+    agentRunId: string,
+    expectedRevision: number,
+  ): Promise<AgentRunSnapshot>;
+
+  /* ---- P1-5C: the conversation surface -------------------------------- */
+  //
+  // Every method below is optional for the same reason the AgentRun methods
+  // are: a backend that cannot serve them (the demo one) must be able to say so,
+  // and a caller that finds one absent must report the feature as unavailable
+  // instead of inventing a conversation locally.
+
+  /** Every conversation, most recently touched first. */
+  conversations?(): Promise<ConversationListPage>;
+
+  /** Create a conversation. `title` may be empty until something names it. */
+  createConversation?(conversationId: string, title: string): Promise<ConversationSnapshot>;
+
+  /** One conversation. */
+  conversation?(conversationId: string): Promise<ConversationSnapshot>;
+
+  /** The messages of one conversation, oldest first. */
+  messages?(conversationId: string): Promise<MessageListPage>;
+
+  /** Append a user message. */
+  appendMessage?(
+    conversationId: string,
+    messageId: string,
+    content: string,
+  ): Promise<MessageSnapshot>;
+
+  /**
+   * Bind an AgentRun to the conversation and the message that asked for it.
+   *
+   * This is the association the whole delivery rests on: without it a run has no
+   * chat to answer into.
+   */
+  attachAgentRun?(
+    agentRunId: string,
+    conversationId: string,
+    originatingMessageId: string | null,
+  ): Promise<{ agent_run_id: string; conversation_id: string; originating_message_id: string | null }>;
+
+  /**
+   * Commit one delivery: the assistant message and its files.
+   *
+   * Idempotent at the Core: a second call for the same run returns the rows that
+   * already exist rather than writing a second answer. The call takes the already
+   * validated `{agent_run_id, message_id, content, artifacts}` body.
+   */
+  deliverConversation?(
+    path: string,
+    payload: unknown,
+  ): Promise<{ message: MessageSnapshot; artifacts: ArtifactSnapshot[]; already_delivered: boolean }>;
+
+  /**
+   * Every file delivered into one conversation, oldest first.
+   *
+   * Each entry names the message it was delivered with, which is what lets a
+   * chat put a file under the request that produced it -- and what makes the
+   * file cards survive a reload: the association is read back from the Host,
+   * not remembered in the page.
+   */
+  conversationArtifacts?(conversationId: string): Promise<ArtifactSnapshot[]>;
+
+  /** Metadata of one delivered file. */
+  artifact?(artifactId: string): Promise<ArtifactSnapshot>;
+
+  /**
+   * Download one delivered file.
+   *
+   * Returns the raw bytes and the response headers. The caller verifies the
+   * digest; this method deliberately does not, so a corrupted payload is reported
+   * by whoever asked for it rather than being silently accepted here.
+   */
+  downloadArtifact?(artifactId: string): Promise<{ bytes: ArrayBuffer; headers: Headers }>;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -335,3 +550,62 @@ export function errorFromHostBody(status: number, body: unknown): TaskBackendErr
     message: code ? `${kind} (${code})` : kind,
   });
 }
+
+/* -------------------------------------------------------------------------- */
+/*  P1-5C: conversations, messages and artifacts                              */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * One conversation, exactly as `GET /api/v1/conversations` returns it.
+ *
+ * `title` is `''` when the chat has no title yet. It is never invented: the
+ * conversation exists from the moment a user types, which is before anything
+ * could summarise it.
+ */
+export interface ConversationSnapshot {
+  conversation_id: string;
+  title: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ConversationListPage {
+  items: ConversationSnapshot[];
+}
+
+/** Who wrote a message. `assistant` messages are deliveries from a run. */
+export type MessageRole = 'user' | 'assistant' | 'system';
+
+export interface MessageSnapshot {
+  message_id: string;
+  conversation_id: string;
+  role: MessageRole;
+  content: string;
+  /** The run that produced an assistant delivery; `null` for user messages. */
+  agent_run_id: string | null;
+  created_at_ms: number;
+}
+
+export interface MessageListPage {
+  conversation_id: string;
+  items: MessageSnapshot[];
+}
+
+/**
+ * One delivered file.
+ *
+ * Deliberately carries no storage key and no path: a caller addresses a payload
+ * by `artifact_id` and the Host resolves it. `digest` is `sha256:<hex>` over the
+ * exact bytes, so a client can verify what it downloaded.
+ */
+export interface ArtifactSnapshot {
+  artifact_id: string;
+  agent_run_id: string;
+  originating_message_id: string | null;
+  filename: string;
+  media_type: string;
+  size_bytes: number;
+  digest: string;
+  created_at_ms: number;
+}
+

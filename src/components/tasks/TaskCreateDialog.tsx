@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { ExecutionOutcomeNotice } from '@/components/common/ExecutionOutcomeNotice';
 import { AGENTS } from '@/data/agents';
 import { useI18n, type TranslationKey } from '@/i18n';
 import { cn } from '@/lib/cn';
@@ -11,6 +12,7 @@ import {
   TASK_TITLE_MAX,
   useTaskEngine,
   type CreateTaskErrorKey,
+  type TaskExecutionOutcome,
 } from '@/state/task-engine';
 import type { AgentId, TaskScenario } from '@/types';
 
@@ -27,8 +29,31 @@ const SCENARIO_LABEL_KEYS: Record<TaskScenario, TranslationKey> = {
 };
 
 /**
- * Create a demo task: title, description, demo agent and a deterministic demo
- * outcome. No agent is executed; the engine simulates the lifecycle locally.
+ * A creation attempt whose Task was committed but whose AgentRun did not start.
+ *
+ * The Task exists either way, so "the creation failed" would be wrong; what
+ * failed is the *execution* that was supposed to follow it. Keeping the two
+ * apart is the whole point of this type.
+ */
+function executionFailed(outcome: TaskExecutionOutcome): boolean {
+  return outcome.kind === 'run-create-failed' || outcome.kind === 'run-submit-failed';
+}
+
+/**
+ * Create a task and start its AgentRun.
+ *
+ * In demo mode the engine simulates the lifecycle locally. In core mode the
+ * three writes -- Task, AgentRun, submit -- are separate HTTP calls, so this
+ * dialog reports what actually happened rather than collapsing them into one
+ * "created" state:
+ *
+ *   * the Task write failed            -> show the error, stay open, no Task
+ *   * the Task was created, the run was not -> stay open and say so
+ *   * the run exists but was not submitted  -> stay open, keep the run id
+ *   * everything landed (or demo)     -> close, the caller takes over
+ *
+ * Closing on a half-finished chain would leave a user believing an AI was
+ * working on a Task that will never execute.
  */
 export function TaskCreateDialog({ open, onClose, onCreated }: TaskCreateDialogProps) {
   const { t, tr } = useI18n();
@@ -41,6 +66,14 @@ export function TaskCreateDialog({ open, onClose, onCreated }: TaskCreateDialogP
   const [scenario, setScenario] = useState<TaskScenario>('success');
   const [errorKey, setErrorKey] = useState<CreateTaskErrorKey | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  /**
+   * The execution outcome of the last creation, when it did not fully succeed.
+   *
+   * `null` means "nothing to report": either no attempt has been made, or the
+   * last one completed cleanly. Failure outcomes keep the dialog open, so this
+   * is the state that explains why.
+   */
+  const [failedExecution, setFailedExecution] = useState<TaskExecutionOutcome | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -60,6 +93,7 @@ export function TaskCreateDialog({ open, onClose, onCreated }: TaskCreateDialogP
     setScenario('success');
     setErrorKey(null);
     setSubmitting(false);
+    setFailedExecution(null);
   }, [open]);
 
   if (typeof document === 'undefined') return null;
@@ -68,6 +102,7 @@ export function TaskCreateDialog({ open, onClose, onCreated }: TaskCreateDialogP
     event.preventDefault();
     if (submitting) return;
     setErrorKey(null);
+    setFailedExecution(null);
     setSubmitting(true);
     try {
       // Go through the selected backend: demo keeps the deterministic path,
@@ -77,7 +112,16 @@ export function TaskCreateDialog({ open, onClose, onCreated }: TaskCreateDialogP
         setErrorKey(result.errorKey);
         return;
       }
+      // P1-3A-13: the Task is committed at this point. Whether anything will
+      // *execute* is a separate question, answered by `execution`.
       onCreated?.(result.task.id);
+      if (executionFailed(result.execution)) {
+        // Keep the dialog open so the reason is visible; `onCreated` has already
+        // put the Task in the list, so closing here would hide the failure
+        // behind a row that looks no different from a healthy one.
+        setFailedExecution(result.execution);
+        return;
+      }
       onClose();
     } finally {
       setSubmitting(false);
@@ -210,6 +254,15 @@ export function TaskCreateDialog({ open, onClose, onCreated }: TaskCreateDialogP
                 >
                   {t(errorKey)}
                 </p>
+              ) : null}
+
+              {/* P1-3A-13: the Task was created but its execution did not start.
+                  The Task is real, so this is not a creation error; it is the
+                  reason the dialog is still open. */}
+              {failedExecution ? (
+                <div data-testid="task-create-execution-failed">
+                  <ExecutionOutcomeNotice outcome={failedExecution} />
+                </div>
               ) : null}
             </div>
 

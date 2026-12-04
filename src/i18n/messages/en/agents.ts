@@ -64,6 +64,22 @@ const agents = {
   'agents.history.evidence.valid': 'Well-formed JSON',
   'agents.history.evidence.invalid': 'Evidence could not be parsed',
   'agents.history.evidence.note': 'Evidence is stored as recorded and is not verified fact.',
+// P1-3A-3-B4: the delivered AgentResult panel.
+  'agents.result.loading': 'Loading result…',
+  'agents.result.error': 'Could not read the result',
+  'agents.result.empty': 'No result was delivered for this run.',
+  'agents.result.format': 'Format',
+  'agents.result.created': 'Created',
+  'agents.result.provider': 'Provider',
+  'agents.result.tokens': 'Tokens',
+  'agents.result.latency': 'Latency',
+  'agents.result.status.complete': 'Complete',
+  'agents.result.status.partial': 'Partial',
+  'agents.result.status.failed': 'Failed',
+  'agents.result.status.empty': 'Empty',
+  'agents.result.verification.verified': 'Verified',
+  'agents.result.verification.unverified': 'Unverified',
+  'agents.result.verification.rejected': 'Rejected',
 } as const;
 
 export type AgentsMessages = typeof agents;

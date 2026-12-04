@@ -20,7 +20,7 @@ use std::time::Instant;
 use aether_core::host_api::CoreTaskApi;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-use security::{RateLimiter, RequestLimits, SessionToken, ALLOWED_ORIGIN};
+use security::{RequestLimits, SessionToken, ALLOWED_ORIGIN};
 
 /// Default loopback port for the HTTP adapter.
 pub const DEFAULT_PORT: u16 = 48_712;
@@ -70,7 +70,15 @@ pub struct HttpContext {
     /// Total requests observed (diagnostics only, no payloads).
     pub requests: AtomicU64,
     /// Sliding-window limiter for the credential bootstrap endpoint.
-    pub bootstrap: Mutex<RateLimiter>,
+    /// Serialises bootstrap so one rotation completes before the next begins.
+    ///
+    /// A plain lock, not a rate limiter: this application is a single-user
+    /// desktop process bound to loopback, so there is no untrusted traffic to
+    /// throttle -- the only thing concurrency here could corrupt is the token
+    /// rotation itself, which is what the lock protects. What used to be here was
+    /// a per-minute budget that a user reloading the window a few times tripped
+    /// through no fault of their own.
+    pub bootstrap: Mutex<()>,
     /// P1-2E-B2-8.1: idle window for the bearer session.
     ///
     /// Holds only timestamps, never the token: expiring a session must not
@@ -89,10 +97,7 @@ impl HttpContext {
             api,
             token,
             bound_authority,
-            bootstrap: Mutex::new(RateLimiter::new(
-                limits.bootstrap_per_minute,
-                std::time::Duration::from_secs(60),
-            )),
+            bootstrap: Mutex::new(()),
             limits,
             started_at: Instant::now(),
             admission_closed: AtomicBool::new(false),
@@ -315,10 +320,39 @@ fn handle_request(mut request: Request, context: &HttpContext) {
         return respond_error(request, routes::ErrorKind::ForbiddenOrigin);
     }
     // 5. Fetch Metadata.
-    if matches!(
-        security::fetch_metadata(fetch_site, fetch_mode),
-        security::FetchMetadata::Rejected
-    ) {
+    //
+    // Two separate refusals, and the second is the one that matters here:
+    //
+    //  * `Rejected` covers a browser that named something other than same-origin
+    //    (`cross-site`, `same-site`, or the `none` of a top-level navigation). These
+    //    headers are forbidden to JavaScript, so this is the browser's own account
+    //    of where the request came from and cannot be overridden by the page.
+    //
+    //  * `Absent` means neither header was sent at all. That used to be admitted
+    //    wholesale on the theory that only a non-browser caller omits them -- and
+    //    for a read that is fine, because the Origin gate already matched exactly.
+    //    For a *mutation* it is not: an exact Origin is the one header a hostile
+    //    page can arrange to have present, so a DELETE that supplies no Fetch
+    //    Metadata has proven nothing about who is asking. It is refused unless the
+    //    method is read-only.
+    //
+    // The read-only exception keeps every existing GET/HEAD path working exactly as
+    // before; this only narrows what a mutating method may omit.
+    //
+    // `OPTIONS` is exempt from the `Absent` refusal for a different reason: a CORS
+    // preflight is the browser's own probe, sent before the real request and
+    // carrying no Fetch Metadata, so refusing it would break every cross-port
+    // client -- the UI included -- without protecting anything, since a preflight
+    // changes no state. It still has to pass the Origin gate above, and a
+    // *`Rejected`* Fetch Metadata value is refused even on OPTIONS: an explicit
+    // `cross-site` is never a legitimate preflight.
+    let is_preflight = method == Method::Options;
+    let metadata = security::fetch_metadata(fetch_site, fetch_mode);
+    if matches!(metadata, security::FetchMetadata::Rejected)
+        || (matches!(metadata, security::FetchMetadata::Absent)
+            && !security::is_read_method(method.as_str())
+            && !is_preflight)
+    {
         return respond_error(request, routes::ErrorKind::ForbiddenOrigin);
     }
 
@@ -348,7 +382,8 @@ fn handle_request(mut request: Request, context: &HttpContext) {
 
     // 9. Authenticate business endpoints (bootstrap issues the credential and
     //    CORS preflight is unauthenticated by definition).
-    let is_preflight = method == Method::Options;
+    //    `is_preflight` is the one computed at step 5; re-deriving it here would
+    //    let the two drift apart.
     let needs_auth = !is_health_path && path != "/api/v1/bootstrap" && !is_preflight;
     if needs_auth {
         let authenticated = match header(&request, "Authorization") {

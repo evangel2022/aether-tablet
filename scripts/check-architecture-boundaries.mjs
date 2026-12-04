@@ -25,6 +25,26 @@ import { checkPlatformApiSource } from '../tools/archcheck/policy/api_boundary.m
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cratesDir = path.join(root, 'crates');
+
+/**
+ * P1-3A-4: the platform `cargo build` targets, used to describe the dependency
+ * graph `cargo metadata` should resolve.
+ *
+ * Resolved from the toolchain rather than hard-coded so this stays correct on a
+ * different machine or a cross-compiling setup. Falls back to the platforms this
+ * project actually ships for if `rustc` cannot be queried, which keeps the check
+ * runnable instead of turning a toolchain hiccup into a build failure.
+ */
+function hostTriple() {
+  const result = spawnSync('rustc', ['-vV'], { encoding: 'utf8' });
+  if (!result.error && result.status === 0) {
+    const match = /^host:\s*(\S+)/m.exec(result.stdout ?? '');
+    if (match) return match[1];
+  }
+  return process.platform === 'win32' ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-gnu';
+}
+
+const HOST_TRIPLE = hostTriple();
 const archcheckManifest = path.join(root, 'tools', 'archcheck', 'Cargo.toml');
 const failures = [];
 let checks = 0;
@@ -54,6 +74,11 @@ export const CONSTRAINED_CRATES = Object.freeze([
   'aether-core',
   'aether-agent',
   'aether-host',
+  // P1-3A-4: analysed, not exempt. It gets the narrowest I/O role in the tree
+  // (`network-client`), but every universal rule -- the platform/UI path
+  // denylist, the unsafe_code single-module boundary, the process-API rules --
+  // applies to it exactly as it does to the Core crates.
+  'aether-llm',
 ]);
 
 /**
@@ -88,6 +113,12 @@ export const CRATE_IO_ROLES = Object.freeze({
   'aether-agent': 'core',
   'aether-platform-windows': 'platform-adapter',
   'aether-host': 'composition-root',
+  // P1-3A-4: the LLM gateway is unavoidably a network client, and `aether-core`
+  // must stay network-free. This role grants the network and nothing else --
+  // no filesystem, no process API, no Windows-conditional code. It is strictly
+  // narrower than `composition-root`, which is why the gateway did not simply
+  // reuse that role.
+  'aether-llm': 'network-client',
 });
 
 /**
@@ -156,6 +187,44 @@ const FACADE_ALLOWED_ITEMS = new Set([
   'CoreRuntime',
   'RuntimeReportView',
   'ShutdownRejected',
+  // P1-5: the artifact storage contract. `ArtifactStore` is a pure trait -- it
+  // names and verifies a payload but has no method that opens a file -- so it
+  // carries no filesystem capability across the facade. The implementation lives
+  // in `aether-host` (composition-root), which already has that authority under
+  // TD-02. Listing these individually keeps the existing no-wildcard rule.
+  'ArtifactStore',
+  'ArtifactStoreError',
+  'StoredArtifact',
+  'is_valid_storage_key',
+  'MAX_ARTIFACT_BYTES',
+  // P1-5: the conversation command surface. These are the same shape as the
+  // Task and AgentRun command types already listed: plain enums that name a
+  // write, with no database capability of their own.
+  'ConversationCommand',
+  'ConversationCommandError',
+  'ConversationCommandSuccess',
+  // P1-8-3: the payload of `ConversationCommandSuccess::Deleted`. It has to be
+  // reachable wherever that enum is, and it is the same kind of value -- ids and
+  // counters describing what a command removed, with no capability of its own.
+  'ConversationDeleteReport',
+  // P1-5C: the shapes a delivery is built from.
+  //
+  // A caller has to construct a `Deliver` command, and that command carries a
+  // draft made of these three. All three are plain values -- a filename, a media
+  // type, a byte string, three ids and a list -- with no method that reads a
+  // database or opens a file. Listing them keeps the no-wildcard rule and keeps
+  // the facade's exposure to "the shapes a write is described with".
+  'ArtifactPayload',
+  'DeliveryDraft',
+  'DeliveryOutcome',
+  // P1-6B: one file an agent attempt produced.
+  //
+  // A structural counterpart of `ArtifactPayload`, and a plain value for the
+  // same reason: a name, a media type and a byte string. It exists separately
+  // because the executor boundary and the delivery boundary are different
+  // contracts -- an attempt produces files, a delivery commits them -- and
+  // sharing one type would let an attempt construct a delivery directly.
+  'AgentArtifact',
   // P1-1C-FIX-R1: the Execution contract that may cross the facade.
   //
   // These seven names are the whole public execution surface an external
@@ -172,6 +241,33 @@ const FACADE_ALLOWED_ITEMS = new Set([
   'ExecutionRecord',
   'ExecutionStepRecord',
   'ExecutionStepStatus',
+  // P1-3A-4: the AgentExecutor contract.
+  //
+  // Same reasoning as the seven names above, for a second kind of external
+  // executor. An LLM executor has to be a real network client, and the Core
+  // crates are kept network-free, so that executor lives in its own crate
+  // (`aether-llm`) and needs the trait plus the record types it returns in order
+  // to be injected into the runtime.
+  //
+  // Listed individually, no wildcard and no `Agent*` prefix rule -- the same
+  // posture as the group above. The names cover exactly one execution contract:
+  // an executor is handed a bounded request and hands back a record. None of them
+  // carries database capability; `Store`, `RuntimeLoop`, `WriteTransaction` and
+  // `ReadTransaction` remain in FORBIDDEN_PUBLIC_TYPES.
+  //
+  // `EXECUTOR_KIND_DETERMINISTIC` is listed with `EXECUTOR_KIND_LLM` so the two
+  // source labels stay described by one vocabulary; an external executor reads it
+  // to assert it is not mislabelling itself.
+  'AgentExecutor',
+  'AgentExecutionRequest',
+  'AgentExecutionRecord',
+  'AgentExecutionOutcome',
+  'AgentDelivery',
+  'AgentStage',
+  'AgentStageEvidence',
+  'DeliveryProvenance',
+  'EXECUTOR_KIND_LLM',
+  'EXECUTOR_KIND_DETERMINISTIC',
 ]);
 
 /** Type names that must never appear in a public Core API signature. */
@@ -471,14 +567,28 @@ if (process.argv.includes('--self-test-test-principal-boundary')) {
  * `unsafe fn`). That means the boundary is now a *convention* unless something
  * enforces it mechanically — this is that something.
  *
- * Exactly one file may contain an `unsafe_code` allow:
+ * Exactly two files may contain an `unsafe_code` allow:
  *   crates/aether-platform-windows/src/acl.rs
+ *   crates/aether-platform-windows/src/dpapi.rs
+ *
+ * The list stays an exact enumeration: no prefix, no wildcard, no directory rule.
+ * Adding an entry is a deliberate, reviewable act, which is the point of keeping
+ * it here rather than scattering the permission through the tree.
  *
  * The check covers Rust sources (`src`, `tests`, `examples`, `benches`,
  * `build.rs`) across every crate, plus a Cargo manifest check so the exception
  * cannot be smuggled in via `[lints]` in a Cargo.toml.
  */
-export const UNSAFE_ALLOW_MODULE = 'crates/aether-platform-windows/src/acl.rs';
+export const UNSAFE_ALLOW_MODULES = new Set([
+  'crates/aether-platform-windows/src/acl.rs',
+  // P1-3A-5: DPAPI (CryptProtectData / CryptUnprotectData / LocalFree) for the
+  // credential store. A distinct file from the DACL boundary so each unsafe grant
+  // corresponds to exactly one reviewed OS surface.
+  'crates/aether-platform-windows/src/dpapi.rs',
+]);
+
+/** Human-readable rendering of the allowlist, for violation messages. */
+const UNSAFE_ALLOW_MODULES_LABEL = [...UNSAFE_ALLOW_MODULES].join(' or ');
 
 /**
  * Directories scanned for `unsafe_code` overrides, on top of `src`/`tests`.
@@ -494,14 +604,14 @@ const UNSAFE_SCAN_SUBDIRS = ['src', 'tests', 'examples', 'benches', 'test'];
  * `cfg_attr(..., allow(unsafe_code))` form.
  */
 export function unsafeAllowViolation(rel, source) {
-  if (rel === UNSAFE_ALLOW_MODULE) return null;
+  if (UNSAFE_ALLOW_MODULES.has(rel)) return null;
   // Deliberately loose: any mention of `allow(... unsafe_code ...)` in any
   // spelling counts as a violation, including bare mentions in comments. A
   // false positive here is cheap (rename a comment); a false negative would
   // silently defeat the single-module boundary.
   const pattern = /allow\s*\([^)]*\bunsafe_code\b/;
   if (!pattern.test(source)) return null;
-  return `${rel} may not relax unsafe_code (only ${UNSAFE_ALLOW_MODULE} may)`;
+  return `${rel} may not relax unsafe_code (only ${UNSAFE_ALLOW_MODULES_LABEL} may)`;
 }
 
 /**
@@ -542,10 +652,25 @@ function runUnsafeBoundarySelfTest() {
       );
     }
   }
-  // The approved module must never be flagged.
-  if (unsafeAllowViolation(UNSAFE_ALLOW_MODULE, '#![allow(unsafe_code)]') !== null) {
-    failures += 1;
-    console.error('unsafe self-test FAILED: approved module was flagged');
+  // Every approved module must never be flagged...
+  for (const modulePath of UNSAFE_ALLOW_MODULES) {
+    if (unsafeAllowViolation(modulePath, '#![allow(unsafe_code)]') !== null) {
+      failures += 1;
+      console.error(`unsafe self-test FAILED: approved module ${modulePath} was flagged`);
+    }
+  }
+  // ...and nothing else may slip in. A third file, a prefix and a bare stem must
+  // all still be refused: the allowlist is an exact set, not a namespace.
+  for (const outsider of [
+    'crates/aether-platform-windows/src/other.rs',
+    'crates/aether-platform-windows/src/dpapi_extra.rs',
+    'crates/aether-platform-windows/src/dpapi',
+    'crates/aether-core/src/lib.rs',
+  ]) {
+    if (unsafeAllowViolation(outsider, '#![allow(unsafe_code)]') === null) {
+      failures += 1;
+      console.error(`unsafe self-test FAILED: unapproved module ${outsider} was accepted`);
+    }
   }
   // Cargo-level overrides outside the root manifest must be rejected.
   if (unsafeCargoViolation('crates/aether-core/Cargo.toml', '[lints.rust]\nunsafe_code = "allow"') === null) {
@@ -602,6 +727,21 @@ function metadata() {
       '--offline',
       '--format-version',
       '1',
+      // P1-3A-4: resolve the dependency graph for the platform this workspace
+      // is actually built for, exactly as `cargo build`/`cargo test` do.
+      //
+      // Without this, `cargo metadata` resolves EVERY target's dependency tree,
+      // so a crate that is only reachable on a foreign target (the LLM
+      // gateway's HTTP client pulls `windows-sys` for non-Windows builds) has to
+      // be present in the local registry even though it can never be compiled
+      // here. That made an offline machine unable to run this check at all.
+      //
+      // This narrows WHICH graph is described; it does not relax a single
+      // boundary rule. Every policy below -- the forbidden path segments, the
+      // single-module `unsafe` allowance, the constrained-crate list -- is
+      // applied exactly as before.
+      '--filter-platform',
+      HOST_TRIPLE,
     ],
     {
       cwd: root,
@@ -846,12 +986,14 @@ for (const crate of [...CONSTRAINED_CRATES, ...Object.keys(UNCONSTRAINED_CRATES 
     /unsafe_code\s*=\s*"deny"/.test(workspaceManifest),
     'crates/Cargo.toml must set unsafe_code = "deny"',
   );
-  const approvedPath = path.join(root, UNSAFE_ALLOW_MODULE);
-  check(
-    existsSync(approvedPath) &&
-      /allow\s*\(\s*unsafe_code\s*\)/.test(readFileSync(approvedPath, 'utf8')),
-    `${UNSAFE_ALLOW_MODULE} must remain the single approved unsafe boundary`,
-  );
+  for (const modulePath of UNSAFE_ALLOW_MODULES) {
+    const approvedPath = path.join(root, modulePath);
+    check(
+      existsSync(approvedPath) &&
+        /allow\s*\(\s*unsafe_code\s*\)/.test(readFileSync(approvedPath, 'utf8')),
+      `${modulePath} must remain an approved unsafe boundary`,
+    );
+  }
 }
 
 const tsCoreFiles = walk(path.join(root, 'src', 'core'));

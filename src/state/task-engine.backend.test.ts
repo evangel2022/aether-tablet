@@ -23,6 +23,7 @@ const SNAPSHOT: TaskSnapshot = {
   run_id: 'run-int-1',
   agent_id: 'agent-1',
   title: 'Integration task',
+  description: '',
   status: 'queued',
   provenance: { kind: 'simulated', provider_id: 'aether.sim' },
   revision: 3,
@@ -167,6 +168,7 @@ describe('backend parity', () => {
       [
         'agent_id',
         'created_at_ms',
+        'description',
         'provenance',
         'revision',
         'run_id',

@@ -3,6 +3,7 @@ import type { ComponentType } from 'react';
 import { AgentsPage } from '@/pages/AgentsPage';
 import { AppsPage } from '@/pages/AppsPage';
 import { AssistantPage } from '@/pages/AssistantPage';
+import { ChatPage } from '@/pages/ChatPage';
 import { CommandCenterPage } from '@/pages/CommandCenterPage';
 import { FilesPage } from '@/pages/FilesPage';
 import { HomePage } from '@/pages/HomePage';
@@ -17,6 +18,7 @@ const PAGES: Record<PageId, ComponentType> = {
   home: HomePage,
   command: CommandCenterPage,
   assistant: AssistantPage,
+  chat: ChatPage,
   agents: AgentsPage,
   tasks: TasksPage,
   apps: AppsPage,

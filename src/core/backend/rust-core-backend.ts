@@ -25,6 +25,12 @@ import {
   type AgentRunRecoveryHistory,
   type AgentRunRecoveryState,
   type AgentRunSnapshot,
+  type AgentResultContentKind,
+  type AgentResultProvenance,
+  type AgentResultExecutorKind,
+  type AgentResultSnapshot,
+  type AgentResultStatus,
+  type AgentResultVerification,
   type CreateTaskRequest,
   type RecoveryDecisionRecord,
   type TaskBackend,
@@ -32,6 +38,11 @@ import {
   type TaskEventRecord,
   type TaskListPage,
   type TaskListQuery,
+  ArtifactSnapshot,
+  ConversationListPage,
+  ConversationSnapshot,
+  MessageListPage,
+  MessageSnapshot,
 } from './types';
 
 /** Default loopback Host origin. Matches the Rust Host default port. */
@@ -140,6 +151,9 @@ export class RustCoreBackend implements TaskBackend {
       run_id: request.runId,
       agent_id: request.agentId,
       title: request.title,
+      // P1-3A-12: always present, even when empty. Omitting it would make the
+      // Host's default indistinguishable from a deliberately blank description.
+      description: request.description ?? '',
       idempotency_key: request.idempotencyKey,
       request_id: request.requestId,
     });
@@ -282,6 +296,67 @@ export class RustCoreBackend implements TaskBackend {
   }
 
   /**
+   * Create one AgentRun beneath an existing Task (P1-3A-8).
+   *
+   * The run lands at `created` / revision 1 and executes nothing by itself: the
+   * scheduler only picks up runs that reach `ready`. The returned snapshot's
+   * `revision` is what `submitAgentRun` must be given, so a caller should use
+   * the value from this response rather than assume `1`.
+   */
+  async createAgentRun(
+    taskId: string,
+    agentRunId: string,
+    metadataJson?: string,
+  ): Promise<AgentRunSnapshot> {
+    const payload: Record<string, unknown> = { agent_run_id: agentRunId };
+    if (metadataJson !== undefined) payload.metadata_json = metadataJson;
+    const body = await this.send(
+      'POST',
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/agent-runs`,
+      payload,
+    );
+    return this.parseAgentRun(body);
+  }
+
+  /**
+   * Submit one AgentRun for execution (P1-3A-8).
+   *
+   * This is the call that can spend model tokens, so it is deliberately not
+   * retried here: a transport failure leaves the caller unable to prove whether
+   * the Host saw the request, and re-sending on a guess is exactly how one
+   * execution becomes two. The caller decides, and `get`/`agentRun` lets it find
+   * out first.
+   *
+   * A stale `expectedRevision` is refused by the Host with `Conflict`; that maps
+   * through `errorFromHostBody` like every other status and is never swallowed.
+   */
+  async submitAgentRun(agentRunId: string, expectedRevision: number): Promise<AgentRunSnapshot> {
+    const body = await this.send(
+      'POST',
+      `/api/v1/agent-runs/${encodeURIComponent(agentRunId)}/submit`,
+      { expected_revision: expectedRevision },
+    );
+    return this.parseAgentRun(body);
+  }
+
+  /**
+   * Request the cancellation of one AgentRun (P1-3A-32).
+   *
+   * `POST /api/v1/agent-runs/{id}/cancel` records the intent and returns the
+   * AgentRun as the Core now holds it. That response is returned verbatim: this
+   * method never rewrites `status` to `cancelled`, because the Host does not
+   * either -- the Runtime commits that once the attempt has actually stopped.
+   */
+  async cancelAgentRun(agentRunId: string, expectedRevision: number): Promise<AgentRunSnapshot> {
+    const body = await this.send(
+      'POST',
+      `/api/v1/agent-runs/${encodeURIComponent(agentRunId)}/cancel`,
+      { expected_revision: expectedRevision },
+    );
+    return this.parseAgentRun(body);
+  }
+
+  /**
    * Read the recorded recovery decisions of one AgentRun (P1-2E-B2-7).
    *
    * Read-only. `evidence_json` is carried through as the raw stored string and
@@ -294,6 +369,363 @@ export class RustCoreBackend implements TaskBackend {
       `/api/v1/agent-runs/${encodeURIComponent(agentRunId)}/recovery-history`,
     );
     return this.parseRecoveryHistory(body);
+  }
+
+  /**
+   * Read the delivered result of one AgentRun (P1-3A-3-B2).
+   *
+   * A 404 means "this run has nothing delivered", which is a normal outcome, so
+   * it resolves to `null` instead of throwing. Every other failure -- auth,
+   * transport, malformed body -- still rejects: a UI must be able to tell
+   * "there is no result" apart from "the result could not be read", and
+   * collapsing the two would let it show an empty state for a broken link.
+   */
+  async agentRunResult(agentRunId: string): Promise<AgentResultSnapshot | null> {
+    let body: unknown;
+    try {
+      body = await this.send(
+        'GET',
+        `/api/v1/agent-runs/${encodeURIComponent(agentRunId)}/result`,
+      );
+    } catch (error) {
+      if (error instanceof TaskBackendError && error.kind === 'NotFound') {
+        return null;
+      }
+      throw error;
+    }
+    return this.parseAgentResult(body);
+  }
+
+  /**
+   * Parse one AgentResult response.
+   *
+   * Strict on purpose: a missing or wrongly-typed field is a protocol
+   * violation, not a value to default. Defaulting `executor_kind` would let a
+   * deterministic delivery be rendered as a model's output, which is exactly
+   * the confusion this endpoint exists to prevent.
+   */
+  /* ---------------------------------------------------------------- */
+  /*  P1-5C: the conversation surface                                  */
+  /* ---------------------------------------------------------------- */
+
+  async conversations(): Promise<ConversationListPage> {
+    const body = await this.send('GET', '/api/v1/conversations');
+    return this.parseConversationPage(body);
+  }
+
+  async createConversation(
+    conversationId: string,
+    title: string,
+  ): Promise<ConversationSnapshot> {
+    const body = await this.send('POST', '/api/v1/conversations', {
+      conversation_id: conversationId,
+      title,
+    });
+    return this.parseConversation(body);
+  }
+
+  async conversation(conversationId: string): Promise<ConversationSnapshot> {
+    const body = await this.send(
+      'GET',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+    );
+    return this.parseConversation(body);
+  }
+
+  async messages(conversationId: string): Promise<MessageListPage> {
+    const body = await this.send(
+      'GET',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+    );
+    return this.parseMessagePage(body, conversationId);
+  }
+
+  async appendMessage(
+    conversationId: string,
+    messageId: string,
+    content: string,
+  ): Promise<MessageSnapshot> {
+    const body = await this.send(
+      'POST',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+      { message_id: messageId, content },
+    );
+    return this.parseMessage(body);
+  }
+
+  async attachAgentRun(
+    agentRunId: string,
+    conversationId: string,
+    originatingMessageId: string | null,
+  ): Promise<{
+    agent_run_id: string;
+    conversation_id: string;
+    originating_message_id: string | null;
+  }> {
+    const body = await this.send(
+      'POST',
+      `/api/v1/agent-runs/${encodeURIComponent(agentRunId)}/attach`,
+      {
+        conversation_id: conversationId,
+        originating_message_id: originatingMessageId,
+      },
+    );
+    if (typeof body !== 'object' || body === null) {
+      throw new TaskBackendError('InvalidResponse', {
+        message: 'attach response was not a JSON object',
+      });
+    }
+    const record = body as Record<string, unknown>;
+    const readString = (field: string): string | null => {
+      const value = record[field];
+      return typeof value === 'string' ? value : null;
+    };
+    const runId = readString('agent_run_id');
+    const conversation = readString('conversation_id');
+    if (runId === null || conversation === null) {
+      throw new TaskBackendError('InvalidResponse', {
+        message: 'attach response is missing agent_run_id or conversation_id',
+      });
+    }
+    return {
+      agent_run_id: runId,
+      conversation_id: conversation,
+      originating_message_id: readString('originating_message_id'),
+    };
+  }
+
+  async deliverConversation(
+    path: string,
+    payload: unknown,
+  ): Promise<{
+    message: MessageSnapshot;
+    artifacts: ArtifactSnapshot[];
+    already_delivered: boolean;
+  }> {
+    const body = await this.send('POST', path, payload);
+    if (typeof body !== 'object' || body === null) {
+      throw new TaskBackendError('InvalidResponse', {
+        message: 'delivery response was not a JSON object',
+      });
+    }
+    const record = body as Record<string, unknown>;
+    const artifacts = Array.isArray(record.artifacts) ? record.artifacts : [];
+    return {
+      message: this.parseMessage(record.message),
+      artifacts: artifacts.map((item) => this.parseArtifact(item)),
+      // A repeated delivery is reported, not hidden: the caller may want to say
+      // "already delivered" rather than pretend it wrote something.
+      already_delivered: record.already_delivered === true,
+    };
+  }
+
+  async conversationArtifacts(conversationId: string): Promise<ArtifactSnapshot[]> {
+    const body = await this.send(
+      'GET',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/artifacts`,
+    );
+    const items = this.arrayField(body, 'items');
+    return items.map((item) => this.parseArtifact(item));
+  }
+
+  async artifact(artifactId: string): Promise<ArtifactSnapshot> {
+    const body = await this.send(
+      'GET',
+      `/api/v1/artifacts/${encodeURIComponent(artifactId)}`,
+    );
+    return this.parseArtifact(body);
+  }
+
+  /**
+   * Download one artifact's bytes.
+   *
+   * A separate path from `send`, because the response is not JSON: the body is
+   * the file itself. The digest is returned with the headers rather than checked
+   * here -- a corruption is the caller's to report, and this method must not
+   * decide that a wrong file is the right one.
+   */
+  async downloadArtifact(
+    artifactId: string,
+  ): Promise<{ bytes: ArrayBuffer; headers: Headers }> {
+    const token = await this.ensureToken();
+    const response = await this.fetchImpl(
+      this.requestUrl(`/api/v1/artifacts/${encodeURIComponent(artifactId)}/download`),
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'cors',
+        },
+      },
+    );
+    if (response.status < 200 || response.status >= 300) {
+      // The error body is JSON even on the download path.
+      let body: unknown = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
+      }
+      throw errorFromHostBody(response.status, body);
+    }
+    return { bytes: await response.arrayBuffer(), headers: response.headers };
+  }
+
+  private parseConversation(value: unknown): ConversationSnapshot {
+    if (typeof value !== 'object' || value === null) {
+      throw new TaskBackendError('InvalidResponse', {
+        message: 'conversation body was not a JSON object',
+      });
+    }
+    const record = value as Record<string, unknown>;
+    const conversationId = record.conversation_id;
+    if (typeof conversationId !== 'string' || conversationId === '') {
+      throw new TaskBackendError('ProtocolViolation', {
+        message: 'conversation is missing conversation_id',
+      });
+    }
+    const number = (field: string): number =>
+      typeof record[field] === 'number' ? (record[field] as number) : 0;
+    return {
+      conversation_id: conversationId,
+      title: typeof record.title === 'string' ? record.title : '',
+      created_at_ms: number('created_at_ms'),
+      updated_at_ms: number('updated_at_ms'),
+    };
+  }
+
+  private parseConversationPage(value: unknown): ConversationListPage {
+    const items = this.arrayField(value, 'items');
+    return { items: items.map((item) => this.parseConversation(item)) };
+  }
+
+  private parseMessage(value: unknown): MessageSnapshot {
+    if (typeof value !== 'object' || value === null) {
+      throw new TaskBackendError('InvalidResponse', {
+        message: 'message body was not a JSON object',
+      });
+    }
+    const record = value as Record<string, unknown>;
+    const messageId = record.message_id;
+    const conversationId = record.conversation_id;
+    const role = record.role;
+    if (typeof messageId !== 'string' || typeof conversationId !== 'string') {
+      throw new TaskBackendError('ProtocolViolation', {
+        message: 'message is missing message_id or conversation_id',
+      });
+    }
+    if (role !== 'user' && role !== 'assistant' && role !== 'system') {
+      throw new TaskBackendError('ProtocolViolation', {
+        message: `unknown message role: ${String(role)}`,
+      });
+    }
+    return {
+      message_id: messageId,
+      conversation_id: conversationId,
+      role,
+      content: typeof record.content === 'string' ? record.content : '',
+      agent_run_id:
+        typeof record.agent_run_id === 'string' ? record.agent_run_id : null,
+      created_at_ms:
+        typeof record.created_at_ms === 'number' ? record.created_at_ms : 0,
+    };
+  }
+
+  private parseMessagePage(value: unknown, conversationId: string): MessageListPage {
+    const items = this.arrayField(value, 'items');
+    return {
+      conversation_id: conversationId,
+      items: items.map((item) => this.parseMessage(item)),
+    };
+  }
+
+  private parseArtifact(value: unknown): ArtifactSnapshot {
+    if (typeof value !== 'object' || value === null) {
+      throw new TaskBackendError('InvalidResponse', {
+        message: 'artifact body was not a JSON object',
+      });
+    }
+    const record = value as Record<string, unknown>;
+    const artifactId = record.artifact_id;
+    if (typeof artifactId !== 'string' || artifactId === '') {
+      throw new TaskBackendError('ProtocolViolation', {
+        message: 'artifact is missing artifact_id',
+      });
+    }
+    return {
+      artifact_id: artifactId,
+      agent_run_id: typeof record.agent_run_id === 'string' ? record.agent_run_id : '',
+      originating_message_id:
+        typeof record.originating_message_id === 'string'
+          ? record.originating_message_id
+          : null,
+      filename: typeof record.filename === 'string' ? record.filename : '',
+      media_type: typeof record.media_type === 'string' ? record.media_type : '',
+      size_bytes: typeof record.size_bytes === 'number' ? record.size_bytes : 0,
+      digest: typeof record.digest === 'string' ? record.digest : '',
+      created_at_ms:
+        typeof record.created_at_ms === 'number' ? record.created_at_ms : 0,
+    };
+  }
+
+  private arrayField(value: unknown, field: string): unknown[] {
+    if (typeof value !== 'object' || value === null) return [];
+    const raw = (value as Record<string, unknown>)[field];
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  private parseAgentResult(value: unknown): AgentResultSnapshot {
+    if (typeof value !== 'object' || value === null) {
+      throw new TaskBackendError('InvalidResponse', {
+        message: 'agent result was not a JSON object',
+      });
+    }
+    const record = value as Record<string, unknown>;
+    for (const field of [
+      'result_id',
+      'agent_run_id',
+      'task_id',
+      'attempt_id',
+      'result_status',
+      'content_kind',
+      'content',
+      'digest',
+      'verification',
+      'executor_kind',
+    ]) {
+      if (typeof record[field] !== 'string') {
+        throw new TaskBackendError('ProtocolViolation', {
+          message: `agent result was missing ${field}`,
+        });
+      }
+    }
+    if (typeof record.created_at_ms !== 'number') {
+      throw new TaskBackendError('ProtocolViolation', {
+        message: 'agent result was missing created_at_ms',
+      });
+    }
+    const modelId = record.model_id;
+    if (modelId !== null && typeof modelId !== 'string') {
+      throw new TaskBackendError('ProtocolViolation', {
+        message: 'agent result had a non-string model_id',
+      });
+    }
+    return {
+      result_id: record.result_id as string,
+      agent_run_id: record.agent_run_id as string,
+      task_id: record.task_id as string,
+      attempt_id: record.attempt_id as string,
+      result_status: record.result_status as AgentResultStatus,
+      content_kind: record.content_kind as AgentResultContentKind,
+      content: record.content as string,
+      digest: record.digest as string,
+      verification: record.verification as AgentResultVerification,
+      executor_kind: record.executor_kind as AgentResultExecutorKind,
+      model_id: modelId as string | null,
+      provenance: parseProvenance(record.provenance_json),
+      created_at_ms: record.created_at_ms,
+    };
   }
 
 
@@ -634,4 +1066,35 @@ export class RustCoreBackend implements TaskBackend {
     }
     return { status: response.status, body };
   }
+}
+
+/**
+ * P1-3A-4: parse the stored provenance object.
+ *
+ * The runtime writes a small, bounded JSON object describing where a delivery
+ * came from. Anything unparseable yields `{}` rather than throwing: a malformed
+ * provenance must not make a readable result unreadable. Every field is
+ * validated individually, and a wrong type is dropped instead of coerced -- a
+ * token count that was not a number must not render as `0`.
+ */
+function parseProvenance(value: unknown): AgentResultProvenance {
+  if (typeof value !== 'string' || value === '') return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== 'object' || parsed === null) return {};
+  const source = parsed as Record<string, unknown>;
+  const provenance: AgentResultProvenance = {};
+  for (const field of ['provider', 'model', 'request_id', 'executor'] as const) {
+    if (typeof source[field] === 'string') provenance[field] = source[field] as string;
+  }
+  for (const field of ['input_tokens', 'output_tokens', 'latency_ms'] as const) {
+    if (typeof source[field] === 'number' && Number.isFinite(source[field])) {
+      provenance[field] = source[field] as number;
+    }
+  }
+  return provenance;
 }

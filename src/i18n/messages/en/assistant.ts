@@ -52,6 +52,7 @@ const assistant = {
 
   'assistant.run.aria': 'Execution progress',
   'assistant.run.title': 'Simulated execution',
+  'assistant.run.modeCore': 'Core execution',
   'assistant.run.taskId': 'Task ID',
   'assistant.run.preparing': 'Creating the task through the backend',
   'assistant.run.stepSucceeded': 'Simulated',
@@ -77,6 +78,28 @@ const assistant = {
   'assistant.result.backendResultUnavailable':
     'Task event and journal APIs are unavailable in this build.',
   'assistant.result.newRequest': 'Start a new request',
+  'assistant.delivered.copy': 'Copy',
+  'assistant.delivered.retry': 'Retry',
+  'assistant.delivered.error': 'The result could not be read',
+  'assistant.delivered.empty': 'The run finished, but the Core holds no delivered result for it.',
+  'assistant.delivered.loading': 'Reading the delivered result…',
+  'assistant.delivered.title': 'Delivered result',
+
+  /* P1-3A-9: what actually happened to the automatic agent run. */
+  'assistant.execution.aria': 'Automatic execution',
+  'assistant.execution.submitted.title': 'Sent to the agent runtime',
+  'assistant.execution.submitted.body':
+    'The run was accepted and the Rust runtime owns execution from here. Its result appears in Agents once it completes.',
+  'assistant.execution.runCreateFailed.title': 'The task was created, but no run started',
+  'assistant.execution.runCreateFailed.body':
+    'The agent run could not be created, so nothing will execute. The task is saved and can be reopened from Tasks.',
+  'assistant.execution.runSubmitFailed.title': 'The run exists but was not started',
+  'assistant.execution.runSubmitFailed.body':
+    'The agent run was created but could not be submitted. It is kept so it can be submitted later — no second run was created.',
+  'assistant.execution.runSubmitFailed.runId': 'Agent run ID',
+  'assistant.execution.demo.title': 'Demo mode — no model was called',
+  'assistant.execution.demo.body':
+    'The demo backend owns this task. Nothing was sent to an AI model and any completion you see is simulated.',
   'assistant.result.openTasks': 'Open Tasks',
 
   'assistant.state.empty.title': 'No request yet',

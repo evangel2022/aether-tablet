@@ -6,6 +6,8 @@
 
 #[cfg(windows)]
 pub mod acl;
+#[cfg(windows)]
+pub mod dpapi;
 
 use std::path::Path;
 

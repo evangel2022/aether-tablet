@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { CommandComposer } from '@/components/command/CommandComposer';
 import { CommandContext } from '@/components/command/CommandContext';
 import { CommandPlan } from '@/components/command/CommandPlan';
+import { ExecutionOutcomeNotice } from '@/components/common/ExecutionOutcomeNotice';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { PageHeader } from '@/components/ui/PageHeader';
@@ -20,6 +21,7 @@ export function CommandCenterPage({ embedded = false }: { embedded?: boolean }) 
   const {
     activeRun,
     commandHistory,
+    lastExecution,
     runCommand,
     cancelActiveRun,
   } = useDemoData();
@@ -72,6 +74,8 @@ export function CommandCenterPage({ embedded = false }: { embedded?: boolean }) 
           )}
         >
           <div className="min-w-0 space-y-3.5">
+            {/* P1-3A-9: what the automatic agent run did, in Core mode. */}
+            {lastExecution !== null && <ExecutionOutcomeNotice outcome={lastExecution} />}
             <CommandComposer
               prompt={prompt}
               onPromptChange={setPrompt}

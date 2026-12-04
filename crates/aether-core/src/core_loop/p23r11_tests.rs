@@ -39,6 +39,7 @@ fn create_command(task_id: &str, key: &str) -> TaskCommand {
         run_id: "run-1".to_owned(),
         agent_id: "agent-1".to_owned(),
         title: format!("task {task_id}"),
+        description: String::new(),
         provenance: provenance(),
     }
 }
@@ -152,6 +153,7 @@ fn p23r11_runtime_pre_commit_failure_is_distinct_from_commit_unknown() {
         run_id: "run-1".to_owned(),
         agent_id: "agent-1".to_owned(),
         title: "title".to_owned(),
+        description: String::new(),
         provenance: provenance(),
     };
     let outcome = handle

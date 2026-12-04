@@ -48,6 +48,7 @@ function snapshot(id: string, title: string, revision: number): TaskSnapshot {
     run_id: `run-${id}`,
     agent_id: 'research',
     title,
+    description: '',
     status: 'queued',
     revision,
     provenance: { kind: 'simulated', provider_id: 'aether.tablet.demo' },

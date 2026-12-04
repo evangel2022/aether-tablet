@@ -37,6 +37,7 @@ fn create_command(task_id: &str, key: &str) -> TaskCommand {
         run_id: "run-1".to_owned(),
         agent_id: "agent-1".to_owned(),
         title: format!("task {task_id}"),
+        description: String::new(),
         provenance: provenance(),
     }
 }
@@ -236,6 +237,7 @@ fn p23r1_persistence_failure_is_typed_and_leaves_no_state() {
         run_id: "run-1".to_owned(),
         agent_id: "agent-1".to_owned(),
         title: "bad".to_owned(),
+        description: String::new(),
         provenance: provenance(),
     };
     let error = processor

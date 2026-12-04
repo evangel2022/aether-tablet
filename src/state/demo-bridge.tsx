@@ -1,6 +1,6 @@
 import { useCallback, type ReactNode } from 'react';
 import { DemoDataProvider } from '@/state/demo-data';
-import { useTaskEngine } from '@/state/task-engine';
+import { useTaskEngine, type TaskExecutionOutcome } from '@/state/task-engine';
 import type { TaskRecord } from '@/types';
 
 /**
@@ -32,14 +32,21 @@ function useTaskEngineBridge() {
   // P0-7.3: the Command Center submits real Tasks through the same engine path
   // the Assistant uses, so a confirmed plan becomes a Host Task in core mode.
   const createHostTask = useCallback(
-    async (input: { title: string; description: string }): Promise<boolean> => {
+    async (input: {
+      title: string;
+      description: string;
+    }): Promise<TaskExecutionOutcome | null> => {
       const created = await engine.createTaskViaBackend({
         title: input.title,
         description: input.description,
         agentId: 'research',
         scenario: 'success',
       });
-      if (!created.ok) return false;
+      // P1-3A-9: `false` used to be the whole answer, which threw away the one
+      // distinction that matters -- whether the Task exists at all. Returning the
+      // outcome (or null when the Task itself failed) lets the Command Center say
+      // "the task was saved but nothing will execute" instead of a bare failure.
+      if (!created.ok) return null;
       // Deliberately NO `refresh()` here.
       //
       // `createTaskViaBackend` has already committed the new record into engine
@@ -54,7 +61,7 @@ function useTaskEngineBridge() {
       // scheduler is already advancing the Task. Follow it to a terminal status
       // so the list shows the real outcome rather than a frozen `queued`.
       void engine.followTaskToTerminal(created.task.id).catch(() => undefined);
-      return true;
+      return created.execution;
     },
     [engine],
   );

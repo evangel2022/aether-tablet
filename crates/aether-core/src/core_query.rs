@@ -60,6 +60,35 @@ pub struct AgentRunRecoveryHistorySnapshot {
     pub truncated: bool,
 }
 
+/// P1-3A-3-B2: one delivered AgentResult, as read for an API caller.
+///
+/// Mirrors the persisted record one field at a time so a reader can verify the
+/// digest itself. `model_id` is `None` whenever `executor_kind` is
+/// `deterministic`: a deterministic delivery must never be able to look like a
+/// model's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentResultSnapshot {
+    pub result_id: String,
+    pub agent_run_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    /// `complete`, `partial`, `failed` or `empty`.
+    pub result_status: String,
+    /// `text`, `markdown` or `json`.
+    pub content_kind: String,
+    pub content: String,
+    /// `sha256:<hex>` over the exact UTF-8 bytes of `content`.
+    pub content_digest: String,
+    /// `verified`, `unverified` or `rejected`.
+    pub verification: String,
+    /// `deterministic` or `llm`.
+    pub executor_kind: String,
+    pub model_id: Option<String>,
+    pub provenance_json: String,
+    pub created_at_ms: u64,
+    pub schema_version: u32,
+}
+
 /// Read-only runtime query request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryRequest {
@@ -75,6 +104,13 @@ pub enum QueryRequest {
     AgentRun { agent_run_id: String },
     /// P1-2C: fetch every AgentRun of one Task, oldest first.
     AgentRunsForTask { task_id: String },
+    /// P1-8-3: fetch every AgentRun attached to one conversation, oldest first.
+    ///
+    /// The conversation is the only thing that ties several Tasks together, and
+    /// `task_state` carries no conversation column, so this is the one query that
+    /// answers "which runs belong to this chat". A conversation delete needs it in
+    /// order to check every related worker slot rather than a single one.
+    AgentRunsForConversation { conversation_id: String },
     /// P1-2C: fetch every AgentRun in one status, oldest first.
     AgentRunsByStatus { status: aether_agent::AgentRunStatus },
     /// P1-2E-B2-4B: is this AgentRun currently held by the execution worker?
@@ -94,6 +130,33 @@ pub enum QueryRequest {
     /// Read-only. Serving this never writes an audit row and never changes run
     /// state.
     AgentRunRecoveryHistory { agent_run_id: String },
+    /// P1-3A-3-B2: the delivered AgentResult of one AgentRun, if one exists.
+    ///
+    /// Read-only. The selection order (verified first, then newest) lives in the
+    /// store's own query, so serving this cannot disagree with the persisted
+    /// ordering.
+    AgentRunResult { agent_run_id: String },
+    /// P1-5: every conversation, most recently touched first.
+    Conversations { limit: Option<u32> },
+    /// P1-5: one conversation, or `None`.
+    Conversation { conversation_id: String },
+    /// P1-5: the messages of one conversation, oldest first.
+    Messages { conversation_id: String },
+    /// P1-5: one artifact's metadata, or `None`.
+    Artifact { artifact_id: String },
+    /// P1-5: the storage key of one artifact.
+    ///
+    /// Kept separate from `Artifact` because the key is the one thing that must
+    /// never leave the process: the API view deliberately omits it, and only the
+    /// Host's download path asks for it here.
+    ArtifactStorageKey { artifact_id: String },
+    /// P1-5C: every artifact delivered into one conversation, oldest first.
+    ///
+    /// Artifacts hang off the message they were delivered with, and messages
+    /// hang off a conversation, so this answers "which files belong to this
+    /// chat" without a second round trip per message. Read-only: serving it never
+    /// writes and never touches the artifact store.
+    ArtifactsForConversation { conversation_id: String },
 }
 
 /// Typed result of a read-only runtime query.
@@ -120,6 +183,32 @@ pub enum QueryResponse {
     /// `None` when the run does not exist. An existing run with no decisions
     /// yields `Some` with an empty `decisions` list.
     AgentRunRecoveryHistory(Option<AgentRunRecoveryHistorySnapshot>),
+    /// P1-3A-3-B2: the AgentRun's delivered result.
+    ///
+    /// `None` when nothing has been delivered for that run yet -- which is a
+    /// normal state (a run that failed, or one that completed before results
+    /// existed), not an error. Callers translate it into 404.
+    AgentRunResult(Option<AgentResultSnapshot>),
+    /// P1-5: conversations, newest activity first.
+    Conversations(Vec<crate::core_loop::conversation::Conversation>),
+    /// P1-5: one conversation, or `None` when it does not exist.
+    Conversation(Option<crate::core_loop::conversation::Conversation>),
+    /// P1-5: the messages of one conversation, oldest first.
+    ///
+    /// An unknown conversation yields an empty list rather than an error: "this
+    /// chat has no messages" and "this chat does not exist" are told apart by
+    /// asking for the conversation itself.
+    Messages(Vec<crate::core_loop::conversation::Message>),
+    /// P1-5: one artifact's metadata, or `None`.
+    Artifact(Option<crate::core_loop::conversation::Artifact>),
+    /// P1-5: one artifact's storage key, or `None` when it does not exist.
+    ArtifactStorageKey(Option<String>),
+    /// P1-5C: artifacts of one conversation, oldest first.
+    ///
+    /// An unknown conversation yields an empty list rather than an error, for the
+    /// same reason `Messages` does: the caller tells the two cases apart by
+    /// asking for the conversation itself.
+    Artifacts(Vec<crate::core_loop::conversation::Artifact>),
 }
 
 use crate::persistent_core::PersistentCore;

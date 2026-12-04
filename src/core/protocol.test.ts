@@ -38,6 +38,7 @@ const validTask = {
   run_id: 'run-1',
   agent_id: 'research',
   title: 'Plan',
+  description: '',
   status: 'queued' as const,
   provenance,
   revision: 1,
@@ -713,6 +714,7 @@ describe('Task contract: the single authoritative wire shape', () => {
     run_id: 'run-1',
     agent_id: 'agent-1',
     title: 'Synthesize the ambient computing landscape',
+    description: '',
     status: 'running' as const,
     provenance: { kind: 'simulated', provider_id: 'aether.sim' } as const,
     revision: 1,
@@ -731,6 +733,7 @@ describe('Task contract: the single authoritative wire shape', () => {
       [
         'agent_id',
         'created_at_ms',
+        'description',
         'provenance',
         'revision',
         'run_id',
@@ -754,6 +757,7 @@ describe('Task contract: the single authoritative wire shape', () => {
       'provenance',
       'revision',
       'created_at_ms',
+      'description',
       'updated_at_ms',
     ]) {
       const copy: Record<string, unknown> = { ...task };
@@ -846,6 +850,7 @@ describe('Task contract: the single authoritative wire shape', () => {
       [
         'agent_id',
         'created_at_ms',
+        'description',
         'provenance',
         'revision',
         'run_id',

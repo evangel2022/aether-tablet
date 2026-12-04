@@ -115,6 +115,7 @@
                 "Win32_Foundation",
                 "Win32_Security",
                 "Win32_Security_Authorization",
+                "Win32_Security_Cryptography",
                 "Win32_Storage",
                 "Win32_Storage_FileSystem",
                 "Win32_System",
@@ -228,6 +229,22 @@
         }
     ],
     "approved_edges":  [
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#ureq@2.12.1",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
+            "alias":  "log",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
+        {
+            "from":  "registry+https://github.com/rust-lang/crates.io-index#ring@0.17.14",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#getrandom@0.2.17",
+            "alias":  "getrandom",
+            "kind":  "normal",
+            "target":  null,
+            "optional":  false
+        },
         {
             "from":  "registry+https://github.com/rust-lang/crates.io-index#windows-collections@0.3.2",
             "to":  "registry+https://github.com/rust-lang/crates.io-index#windows-core@0.62.2",
@@ -371,6 +388,14 @@
     "composition_roots":  [
         "aether-host"
     ],
+    "network_roots":  [
+        "aether-llm"
+    ],
+    "network_root_packages":  [
+        "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
+        "registry+https://github.com/rust-lang/crates.io-index#getrandom@0.2.17",
+        "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35"
+    ],
     "platform_structural_packages":  [
         "workspace:aether-platform-api@0.1.0"
     ],
@@ -456,6 +481,41 @@
             "from":  "aether-core",
             "to":  "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
             "alias":  "serde_json",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-host",
+            "to":  "workspace:aether-llm@0.1.0",
+            "alias":  "aether_llm",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-llm",
+            "to":  "workspace:aether-core@0.1.0",
+            "alias":  "aether_core",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-llm",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
+            "alias":  "serde",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-llm",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.154",
+            "alias":  "serde_json",
+            "kind":  "normal",
+            "target":  null
+        },
+        {
+            "from":  "aether-llm",
+            "to":  "registry+https://github.com/rust-lang/crates.io-index#ureq@2.12.1",
+            "alias":  "ureq",
             "kind":  "normal",
             "target":  null
         },
@@ -572,7 +632,8 @@
         "aether-platform-windows":  [],
         "aether-core":  [],
         "aether-agent":  [],
-        "aether-host":  []
+        "aether-host":  [],
+        "aether-llm":  []
     },
     "generic_build_dependencies":  [
         {

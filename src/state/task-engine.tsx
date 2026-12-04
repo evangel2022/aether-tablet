@@ -20,13 +20,15 @@ import {
   type ReactNode,
 } from 'react';
 import { getAgent } from '@/data/agents';
-import { INITIAL_TASKS } from '@/data/tasks';
+import { DEMO_BACKEND_AVAILABLE } from '@/core/backend';
 import { createId } from '@/lib/format';
 import { translateAll } from '@/i18n/translate';
 import { createTaskBackend, readBackendSelection, type TaskBackendKind } from '@/core/backend';
 import {
   TaskBackendError,
   type TaskBackend,
+  type AgentResultSnapshot,
+  type AgentRunSnapshot,
   type TaskEventPage,
   type TaskListPage,
 } from '@/core/backend/types';
@@ -111,8 +113,139 @@ export type CreateTaskInput = {
 };
 
 export type CreateTaskResult =
-  | { ok: true; task: TaskRecord }
+  | { ok: true; task: TaskRecord; execution: TaskExecutionOutcome }
   | { ok: false; errorKey: CreateTaskErrorKey };
+
+/**
+ * What happened to the automatic AgentRun that follows a Core Task creation
+ * (P1-3A-8).
+ *
+ * The three writes -- create Task, create AgentRun, submit AgentRun -- are
+ * separate HTTP calls with no transaction around them, so the UI must be able to
+ * say precisely which ones landed. Collapsing them into a single boolean is how a
+ * half-finished chain ends up rendered as a success.
+ *
+ * `demo` means the demo backend ran: there is no AgentRun and no model, and the
+ * caller must not present it as AI execution.
+ */
+/**
+ * One real execution of a Task, as recorded by the Core.
+ *
+ * P1-3A-15: a Task may have been executed more than once -- the schema allows
+ * N runs per Task and only constrains the number of *active* ones. The detail
+ * sheet therefore renders a list of these rather than a single "this Task was
+ * produced by model X" statement, which would be a lie the moment a Task is
+ * re-run with a different model.
+ *
+ * Every field is copied verbatim from the Host's AgentRun / AgentResult
+ * documents. Nothing is inferred: `model_id` is `null` for a deterministic run
+ * by contract, and a provider that reported no model leaves it absent rather
+ * than filled in from another run.
+ */
+export interface TaskExecutionRecord {
+  agentRunId: string;
+  /** Raw persisted run status, exactly as the Core stored it. */
+  status: string;
+  revision: number;
+  createdAtMs: number;
+  startedAtMs: number | null;
+  finishedAtMs: number | null;
+  failureCode: string | null;
+  /** `llm` | `deterministic`, or an unrecognised string from a newer Core. */
+  executorKind: string | null;
+  /** Provider id from the result document; `null` when no result exists. */
+  providerId: string | null;
+  modelId: string | null;
+  resultStatus: string | null;
+  resultId: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  latencyMs: number | null;
+  /**
+   * The Core's recovery marker for this run (P1-3A-27).
+   *
+   * `'outcome_unknown'` means the Core could not establish what the attempt
+   * produced -- typically after a crash while it was executing. That is NOT a
+   * cancellation and NOT a failure: the run may still have taken effect, so the
+   * UI must say "outcome unknown" and never imply an ending it cannot prove.
+   *
+   * `null` is "no recovery marker". An unrecognised string from a newer Core is
+   * preserved verbatim rather than mapped to `null`, because silently erasing a
+   * marker would hide the fact that something wrote one.
+   */
+  recoveryState: string | null;
+  /**
+   * Whether a cancellation was requested and has not yet been settled.
+   *
+   * A request is not a result: the executor still has to observe it. Showing
+   * this as `cancelled` would claim a stop the Core has not recorded.
+   */
+  cancelRequested: boolean;
+  /**
+   * `ok`  -- the run and its result were both read
+   * `none` -- the run finished but the Core holds no result
+   * `error` -- the result read failed; the run is still real
+   */
+  resultState: 'ok' | 'none' | 'error';
+}
+
+export type TaskExecutionOutcome =
+  /** The run reached `ready`; the Runtime Loop owns execution from here. */
+  | { kind: 'submitted'; agentRunId: string }
+  /** The Task exists but no AgentRun does: nothing will ever execute. */
+  | { kind: 'run-create-failed'; reason: string }
+  /**
+   * The AgentRun exists but could not be submitted. The id is kept so the run
+   * can be found and submitted later; it must never be silently replaced by a
+   * second run.
+   */
+  | { kind: 'run-submit-failed'; agentRunId: string; reason: string }
+  /** The demo backend owns the Task; there is no AgentRun concept. */
+  | { kind: 'demo' };
+
+/**
+ * Create and submit one AgentRun for a freshly created Task (P1-3A-8).
+ *
+ * Deliberately a plain function rather than a closure over engine state: it owns
+ * no state, it is called exactly once per successful Task creation, and nothing
+ * in it retries. Every failure mode becomes a distinct outcome so the caller can
+ * tell the user which of the two writes failed.
+ *
+ * The revision passed to `submit` is the one the Host returned from `create`,
+ * never a hardcoded `1`. The Host is free to start a run at any revision, and a
+ * guessed value would turn a working submission into a spurious conflict.
+ */
+async function startAgentRunFor(
+  backend: TaskBackend,
+  taskId: string,
+): Promise<TaskExecutionOutcome> {
+  if (!backend.createAgentRun || !backend.submitAgentRun) {
+    return { kind: 'run-create-failed', reason: 'backend cannot create agent runs' };
+  }
+
+  let run;
+  try {
+    run = await backend.createAgentRun(taskId, createId('agentrun'), '{}');
+  } catch (error) {
+    // The Task is already committed; only the run is missing. Never retry with a
+    // second id -- that would be the duplicate this whole path is guarding against.
+    return { kind: 'run-create-failed', reason: describeBackendError(error) };
+  }
+
+  try {
+    await backend.submitAgentRun(run.agent_run_id, run.revision);
+    return { kind: 'submitted', agentRunId: run.agent_run_id };
+  } catch (error) {
+    // Keep the id: the run exists and can be submitted later. An uncertain result
+    // (transport failure) is treated as "not submitted" rather than retried,
+    // because re-submitting on a guess is how one execution becomes two.
+    return {
+      kind: 'run-submit-failed',
+      agentRunId: run.agent_run_id,
+      reason: describeBackendError(error),
+    };
+  }
+}
 
 export type CreateTaskErrorKey =
   | 'tasks.create.error.titleRequired'
@@ -247,7 +380,21 @@ export function parsePersistedStore(raw: string | null): PersistedTaskStore | nu
 /*  Default dataset                                                           */
 /* -------------------------------------------------------------------------- */
 
-export function defaultTasks(): TaskRecord[] {
+/**
+ * The demo fixture tasks, or nothing at all in a production build (P1-3A-11).
+ *
+ * `INITIAL_TASKS` is six invented tasks. A production build must not carry them:
+ * they exist only to give the demo backend something to show, and shipping them
+ * means a stray code path could put fabricated work in front of a real user.
+ *
+ * The import is dynamic and guarded by `DEMO_BACKEND_AVAILABLE`, which
+ * `import.meta.env.PROD` folds to `false` in a production bundle — so Rollup
+ * drops both the branch and the module. `defaultTasks()` therefore becomes an
+ * async resolver rather than a pure accessor; every caller must await it.
+ */
+export async function defaultTasks(): Promise<TaskRecord[]> {
+  if (!DEMO_BACKEND_AVAILABLE) return [];
+  const { INITIAL_TASKS } = await import('@/data/tasks');
   return INITIAL_TASKS.map((task: TaskRecord) => ({
     ...task,
     tags: [...task.tags],
@@ -302,6 +449,40 @@ ull when the backend has no journal. Never fabricates events.
     taskId: string,
     isCurrent?: () => boolean,
   ) => Promise<TaskEventPage | null>;
+  /**
+   * P1-3A-14 (D2): read one Task's journal without raising the page-level
+   * action error. Returns `null` when the read failed or no backend owns the
+   * Task; the caller must render that as "unavailable", never as "no events".
+   */
+  readTaskJournalQuietly: (taskId: string) => Promise<TaskEventPage | null>;
+  /**
+   * P1-3A-15: every recorded execution of one Task, with its real executor,
+   * provider and model. `null` means the read failed or no backend owns the
+   * Task; the caller must not render that as "no executions".
+   */
+  readTaskExecutionsQuietly: (taskId: string) => Promise<TaskExecutionRecord[] | null>;
+  /**
+   * Request the cancellation of ONE AgentRun (P1-3A-32).
+   *
+   * Revision-checked against the record the caller is looking at, so a stale
+   * panel cannot cancel on a superseded revision. Resolves to the run as the
+   * Host now holds it: a successful call means the *request* landed, which is
+   * `cancelRequested === true`, NOT that the run is `cancelled`. Only the
+   * Runtime's own settlement moves the status.
+   *
+   * `null` means the backend has no AgentRun cancellation at all -- absence, not
+   * success. Rejects with the Host's real error otherwise.
+   */
+  cancelAgentRunQuietly: (
+    agentRunId: string,
+    expectedRevision: number,
+  ) => Promise<AgentRunSnapshot | null>;
+  /**
+   * Bumped whenever the engine observes AgentRun state changing. `TaskDetailSheet`
+   * folds this into its read effect so the panel re-reads the Core instead of
+   * trusting its own copy.
+   */
+  executionsRevision: number;
   /** True while a backend read is in flight. */
   loading: boolean;
   /** Latest backend read error message, or null when the last read succeeded. */
@@ -327,7 +508,9 @@ ull when the backend has no journal. Never fabricates events.
   clearNotifications: () => void;
 }
 
-const TaskEngineContext = createContext<TaskEngineValue | null>(null);
+// P1-3A-32: exported so a presentational test can mount the sheet with a
+// specific cancellation capability without a real Host.
+export const TaskEngineContext = createContext<TaskEngineValue | null>(null);
 
 function scenarioFor(task: TaskRecord): TaskScenario {
   return task.scenario ?? 'success';
@@ -386,7 +569,36 @@ function revisionOf(record: TaskRecord): number {
   }
   return 0;
 }
-export function taskRecordFromSnapshot(snapshot: TaskSnapshot, description = ''): TaskRecord {
+/**
+ * Project a wire snapshot onto the UI record.
+ *
+ * P1-3A-12: the description now comes from the *snapshot*, not from a caller
+ * argument. It was previously passed in by whoever created the Task, which meant
+ * the text existed only in the creating tab: a reload, or opening the Task from
+ * another view, showed an empty description because nothing had ever read it back
+ * from the Core. `fallbackDescription` exists only for the demo path, which has
+ * no snapshot field to read.
+ *
+ * P1-3A-14 (D1): `origin` is no longer derived from `provenance.kind`.
+ *
+ * `provenance` on a Task describes **who created the Task**, not who executed
+ * it. The Core stamps `RuntimeProvenance::simulated("aether-host-api")` (and the
+ * scheduler `"aether-core-scheduler"`) on every Task it creates, because the
+ * Task row is written by the deterministic runtime. Reading that as "this is a
+ * demo task" mislabelled every real Task: a Task whose AgentRun was executed by
+ * DeepSeek was rendered as "演示数据 · 全程没有真实智能体参与".
+ *
+ * A snapshot can therefore only establish one thing for certain: the record
+ * exists in the Core, which `hostBacked` records. The execution venue is *not*
+ * on this DTO, so it is deliberately left unknown here rather than guessed --
+ * `TaskDetailSheet` reads it from the AgentRun result, which is the only place
+ * that actually knows.
+ *
+ * `'created'` is the honest bucket: the Task was created in the Core by a person
+ * through the API. It is not `'demo'` (nothing was simulated in the browser) and
+ * not `'simulated'` (that label is reserved for the locally-simulated path).
+ */
+export function taskRecordFromSnapshot(snapshot: TaskSnapshot, fallbackDescription = ''): TaskRecord {
   const createdAt = new Date(snapshot.created_at_ms);
   const updatedAt = new Date(snapshot.updated_at_ms);
   const stamp = (date: Date): LocalizedText => {
@@ -395,6 +607,9 @@ export function taskRecordFromSnapshot(snapshot: TaskSnapshot, description = '')
     return { 'zh-CN': clock, 'en-US': clock };
   };
   const provider = snapshot.provenance.provider_id;
+  // The wire value wins whenever the field is present; an older Host that does
+  // not publish it yet must not make the UI invent one.
+  const description = snapshot.description ?? fallbackDescription;
   return {
     id: snapshot.task_id,
     title: { 'zh-CN': snapshot.title, 'en-US': snapshot.title },
@@ -409,7 +624,7 @@ export function taskRecordFromSnapshot(snapshot: TaskSnapshot, description = '')
     createdAt: stamp(createdAt),
     updatedAt: stamp(updatedAt),
     dueLabel: emptyText(),
-    origin: snapshot.provenance.kind === 'simulated' ? 'demo' : 'created',
+    origin: 'created',
     // P0-7.1: this record came from the Core Host, so its id is real there.
     hostBacked: true,
     tags: [
@@ -421,6 +636,11 @@ export function taskRecordFromSnapshot(snapshot: TaskSnapshot, description = '')
     scenario: 'success',
     createdAtMs: snapshot.created_at_ms,
     updatedAtMs: snapshot.updated_at_ms,
+    // P1-3A-14 (D2): the journal events are not on the Task snapshot and never
+    // were -- this used to be a hardcoded `[]`, so the detail sheet could only
+    // ever report "0 events" no matter what the Core had recorded. The sheet
+    // reads them from `GET /tasks/{id}/events` itself; this stays empty so the
+    // record alone never claims to know the history.
     events: [],
   };
 }
@@ -435,6 +655,20 @@ function emptyText(): LocalizedText {
  * The typed kind is preserved (it is the contract of §4.1), and the Host's
  * machine code is appended when available. Raw remote text is never injected.
  */
+/**
+ * Whether this error is the Core's own revision conflict (P1-3A-35).
+ *
+ * The Host answers a stale `expected_revision` with HTTP 409 *and* the code
+ * `AGENT_RUN_REVISION_CONFLICT`. A bare 409 is NOT enough: `AGENT_RUN_NOT_SUBMITTABLE`
+ * shares that status, and a caller that treated every 409 as "your data is stale"
+ * would refresh on an unrelated refusal. So this reads the code, never the status.
+ */
+export function isRevisionConflict(error: unknown): boolean {
+  return (
+    error instanceof TaskBackendError && error.code === 'AGENT_RUN_REVISION_CONFLICT'
+  );
+}
+
 export function describeBackendError(error: unknown): string {
   if (error instanceof TaskBackendError) {
     const code = error.code ? ` (${error.code})` : '';
@@ -467,6 +701,7 @@ export function taskRecordToSnapshot(task: TaskRecord): TaskSnapshot {
     run_id: `run-${task.id}`,
     agent_id: task.agentId,
     title: task.title['zh-CN'] || task.title['en-US'],
+    description: task.description['zh-CN'] || task.description['en-US'],
     status: task.status,
     provenance: { kind: 'simulated', provider_id: 'aether.tablet.demo' },
     revision: 1,
@@ -506,7 +741,9 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
     const stored =
       typeof window === 'undefined' ? null : parsePersistedStore(readStorage());
     if (stored) return stored;
-    return { version: TASK_STORE_VERSION, tasks: defaultTasks(), notifications: [] };
+    // The demo fixtures load asynchronously (see `defaultTasks`), so the seed
+    // starts empty and the effect below fills it in.
+    return { version: TASK_STORE_VERSION, tasks: [], notifications: [] };
   }, [backendKind]);
 
   const [tasks, setTasks] = useState<TaskRecord[]>(initial.tasks);
@@ -587,15 +824,38 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
   );
 
   /**
+   * P1-3A-11: seed the demo fixtures, if this build has them.
+   *
+   * Runs only when the engine started with no persisted store AND the build is
+   * not Core. `defaultTasks()` resolves to `[]` in a production bundle, where the
+   * fixture module is not present at all.
+   */
+  useEffect(() => {
+    if (backendKind === 'core' || initial.tasks.length > 0) return;
+    let active = true;
+    void defaultTasks().then((seed) => {
+      if (!active || seed.length === 0) return;
+      commitTasks((current) => (current.length > 0 ? current : seed));
+    });
+    return () => {
+      active = false;
+    };
+  }, [backendKind, initial.tasks.length, commitTasks]);
+
+  /**
    * The backend this engine reads from.
    *
-   * `demo` reads the live in-memory task list owned by this provider, so the
-   * demo store and the engine state are the same data (there is no second
-   * copy). `core` is the real loopback HTTP client; a failure surfaces as a
-   * typed error and never falls back to demo.
+   * P1-3A-11: a production build constructs the Core client synchronously and
+   * can never reach the demo branch — `readBackendSelection` already threw if
+   * the build was misconfigured. Only a non-production build resolves the demo
+   * backend, and it does so through a dynamic import so the demo implementation
+   * is not shipped. Until that import resolves the engine holds `null`, which is
+   * why every caller below reads through a guard rather than assuming a backend.
    */
-  const backend = useMemo<TaskBackend>(() => {
-    if (backendKind === 'core') return createTaskBackend({ env: currentEnv() });
+  const resolveBackend = useCallback(async (): Promise<TaskBackend> => {
+    if (backendKind === 'core') {
+      return createTaskBackend({ env: currentEnv() });
+    }
     return createTaskBackend({
       env: { VITE_TASK_BACKEND: 'demo' },
       createDemoStore: () => ({
@@ -608,6 +868,45 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
       }),
     });
   }, [backendKind, commitTasks]);
+
+  /**
+   * Selection or construction failure, surfaced instead of a usable backend.
+   *
+   * A production build that was configured wrong (no `VITE_TASK_BACKEND`, or
+   * `demo`) lands here, so the UI shows a real error rather than simulated data.
+   */
+  const [backendFatal, setBackendFatal] = useState<string | null>(null);
+  /**
+   * Resolves once the backend is usable, so an action taken in the same tick as
+   * mount (a test, or an over-eager click) waits instead of racing the effect.
+   */
+  const backendReadyRef = useRef<Promise<TaskBackend> | null>(null);
+  if (backendReadyRef.current === null) {
+    backendReadyRef.current = resolveBackend();
+  }
+
+  useEffect(() => {
+    let active = true;
+    // Only the failure needs to reach state: every action already awaits
+    // `backendReadyRef` through `awaitBackend()`, so a resolved instance needs no
+    // state of its own. A rejected one has to be visible without waiting for a
+    // click, which is what `backendFatal` is for.
+    void backendReadyRef.current!.catch((error: unknown) => {
+      if (active) setBackendFatal(describeBackendError(error));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  /** Await the backend, or throw the configuration failure that prevented it. */
+  const awaitBackend = useCallback(async (): Promise<TaskBackend> => {
+    try {
+      return await backendReadyRef.current!;
+    } catch (error) {
+      throw new Error(describeBackendError(error));
+    }
+  }, []);
 
   /** Latest backend read error, or null. Drives an honest UI error state. */
   const [backendError, setBackendError] = useState<string | null>(null);
@@ -644,7 +943,7 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
       // oldest window, and any Task created after that looked like it had
       // vanished on the next launch. Request the Host's maximum page so the
       // visible list covers the whole (currently modest) dataset.
-      const page = await backend.list({ limit: LIST_PAGE_LIMIT });
+      const page = await (await awaitBackend()).list({ limit: LIST_PAGE_LIMIT });
       // Discard a stale response that lost the race.
       if (seq < latestAppliedSeq.current) return page.items;
       latestAppliedSeq.current = seq;
@@ -685,7 +984,7 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
     } finally {
       if (seq === requestSeq.current) setLoading(false);
     }
-  }, [backend, commitTasks]);
+  }, [awaitBackend, commitTasks]);
 
   /**
    * P0-7.1: in `core` mode the Task list must come from the Rust Host, not from
@@ -857,7 +1156,7 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
         ],
       };
       commitTasks((current) => [task, ...current]);
-      return { ok: true, task };
+      return { ok: true, task, execution: { kind: 'demo' } };
     } finally {
       creating.current = false;
     }
@@ -883,24 +1182,47 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
       }
 
       if (backendKind === 'demo') {
-        // Preserve the original demo behaviour byte for byte.
-        return createTask(input);
+        // Preserve the original demo behaviour byte for byte. The demo backend
+        // has no AgentRun concept, and reporting one would claim a model ran.
+        const demo = createTask(input);
+        if (!demo.ok) return demo;
+        return { ok: true, task: demo.task, execution: { kind: 'demo' } };
       }
 
       creatingRef.current = true;
       setActionErrorText(null);
       try {
-        const snapshot = await backend.create({
+        const active = await awaitBackend();
+        const snapshot = await active.create({
           taskId: createId('task'),
           runId: createId('run'),
           agentId: input.agentId,
           title: input.title.trim(),
+          // P1-3A-12: the description used to live only in the browser record
+          // below; sending it is what lets the Core store and deliver it.
+          description: input.description.trim(),
           idempotencyKey: createId('idem'),
           requestId: createId('req'),
         });
-        const record = taskRecordFromSnapshot(snapshot, input.description.trim());
+        // P1-3A-12 phase 3: the record is projected from the snapshot alone.
+        //
+        // The description used to be passed in from `input`, which meant the
+        // record was built from what the browser intended to send rather than
+        // from what the Core actually stored. Reading it back makes the UI show
+        // the persisted value -- and proves the write landed, since a dropped
+        // field now shows up as an empty description instead of being masked by
+        // the local echo.
+        const record = taskRecordFromSnapshot(snapshot);
         commitTasks((current) => [record, ...current.filter((t) => t.id !== record.id)]);
-        return { ok: true, task: record };
+
+        // P1-3A-8: the Task exists. Start it, and report exactly how far we got.
+        //
+        // Each step is awaited in order and each failure is returned as its own
+        // outcome, because the three writes are not atomic. In particular a
+        // submit failure keeps the run id: retrying with a *new* run would leave
+        // an orphan run behind and could execute twice.
+        const execution = await startAgentRunFor(active, record.id);
+        return { ok: true, task: record, execution };
       } catch (error) {
         setActionErrorText(describeBackendError(error));
         return { ok: false, errorKey: 'tasks.create.error.duplicate' };
@@ -908,7 +1230,7 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
         creatingRef.current = false;
       }
     },
-    [backend, backendKind, commitTasks, createTask],
+    [awaitBackend, backendKind, commitTasks, createTask],
   );
 
   /**
@@ -927,7 +1249,8 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
     async (taskId: string, isCurrent?: () => boolean): Promise<TaskRecord | null> => {
       const current = () => (isCurrent ? isCurrent() : true);
       try {
-        const snapshot = await backend.get(taskId);
+        const active = await awaitBackend();
+        const snapshot = await active.get(taskId);
         // A stale response must not touch task state or report success.
         if (!current()) return null;
         const record = taskRecordFromSnapshot(snapshot);
@@ -939,7 +1262,7 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [backend, commitTasks],
+    [awaitBackend, commitTasks],
   );
 
   /**
@@ -971,14 +1294,15 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
    */
   const cancelTaskViaBackend = useCallback(
     async (taskId: string): Promise<TaskRecord | null> => {
-      if (!backend.cancel) {
+      const active = await awaitBackend();
+      if (!active.cancel) {
         setActionErrorText('this backend cannot cancel tasks');
         return null;
       }
       const existing = tasksRef.current.find((task) => task.id === taskId);
       if (!existing) return null;
       try {
-        const snapshot = await backend.cancel(
+        const snapshot = await active.cancel(
           taskId,
           revisionOf(existing),
           createId('idem'),
@@ -992,7 +1316,7 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [backend, commitTasks],
+    [awaitBackend, commitTasks],
   );
 
   /**
@@ -1009,9 +1333,10 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
       isCurrent?: () => boolean,
     ): Promise<TaskEventPage | null> => {
       const current = () => (isCurrent ? isCurrent() : true);
-      if (!backend.events) return null;
+      const active = await awaitBackend();
+      if (!active.events) return null;
       try {
-        const page = await backend.events(taskId);
+        const page = await active.events(taskId);
         if (!current()) return null;
         return page;
       } catch (error) {
@@ -1019,9 +1344,157 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [backend],
+    [awaitBackend],
   );
   /** Last list page metadata reported by the backend, if any. */
+  /**
+   * Read a Task's journal without touching the engine's action-error state.
+   *
+   * P1-3A-14 (D2): `TaskDetailSheet` reads the journal purely to annotate a
+   * panel. A failure there must make that panel say "history unavailable" -- it
+   * must not raise the page-level action error, which is reserved for things the
+   * user actually asked for (`getTaskEventsViaBackend` keeps that behaviour for
+   * its existing callers).
+   */
+  const readTaskJournalQuietly = useCallback(
+    async (taskId: string): Promise<TaskEventPage | null> => {
+      try {
+        const active = await awaitBackend();
+        if (!active.events) return null;
+        return await active.events(taskId);
+      } catch {
+        return null;
+      }
+    },
+    [awaitBackend],
+  );
+
+  /**
+   * Read every recorded execution of one Task: its AgentRuns plus, for each,
+   * the delivered result.
+   *
+   * P1-3A-15: this is the only honest source of "what actually ran". The Task
+   * row's `provenance` names the *creator* (the Core scheduler), not the
+   * executor, and the result text must never be used to guess a provider.
+   *
+   * Deliberately quiet: annotating a detail panel must not raise the page-level
+   * action error, exactly like `readTaskJournalQuietly`.
+   *
+   * A result read that fails does not discard the run: the run is a fact the
+   * Core already committed, so it is returned with `resultState: 'error'` and
+   * the sheet can say "结果读取失败" instead of pretending the run never
+   * happened.
+   */
+  const readTaskExecutionsQuietly = useCallback(
+    async (taskId: string): Promise<TaskExecutionRecord[] | null> => {
+      try {
+        const active = await awaitBackend();
+        if (!active.agentRuns) return null;
+        const page = await active.agentRuns(taskId);
+        const runs = Array.isArray(page.items) ? page.items : [];
+
+        const records = await Promise.all(
+          runs.map(async (run): Promise<TaskExecutionRecord> => {
+            let result: AgentResultSnapshot | null = null;
+            let resultState: 'ok' | 'none' | 'error' = 'none';
+            if (active.agentRunResult) {
+              try {
+                result = await active.agentRunResult(run.agent_run_id);
+                // `null` is the backend's "no result stored" (a 404), which is a
+                // different fact from "the read failed".
+                resultState = result ? 'ok' : 'none';
+              } catch {
+                resultState = 'error';
+              }
+            }
+            return {
+              agentRunId: run.agent_run_id,
+              status: run.status,
+              revision: run.revision,
+              createdAtMs: run.created_at_ms,
+              startedAtMs: run.started_at_ms,
+              finishedAtMs: run.finished_at_ms,
+              failureCode: run.failure_code,
+              // P1-3A-27: both are read straight off the run document. Missing
+              // means "absent", never "normal": `recovery_state` stays `null`
+              // only when the Core published `null`/nothing at all.
+              recoveryState:
+                typeof run.recovery_state === 'string'
+                  ? run.recovery_state
+                  : run.recovery_state === null
+                    ? null
+                    : null,
+              cancelRequested: run.cancel_requested === true,
+              executorKind: result?.executor_kind ?? null,
+              // Provider and model are read from the result document only. They
+              // are kept independent so a missing model never borrows another
+              // run's value.
+              providerId: result?.provenance?.provider ?? null,
+              modelId: result?.model_id ?? null,
+              resultStatus: result?.result_status ?? null,
+              resultId: result?.result_id ?? null,
+              inputTokens:
+                typeof result?.provenance?.input_tokens === 'number'
+                  ? result.provenance.input_tokens
+                  : null,
+              outputTokens:
+                typeof result?.provenance?.output_tokens === 'number'
+                  ? result.provenance.output_tokens
+                  : null,
+              latencyMs:
+                typeof result?.provenance?.latency_ms === 'number'
+                  ? result.provenance.latency_ms
+                  : null,
+              resultState,
+            };
+          }),
+        );
+        return records;
+      } catch {
+        return null;
+      }
+    },
+    [awaitBackend],
+  );
+
+  // P1-3A-32: one revision counter shared by every executions reader. Bumping it
+  // is how the UI is told "the Core moved a run; read again".
+  const [executionsRevision, setExecutionsRevision] = useState(0);
+
+  /**
+   * Request cancellation of one AgentRun through the active backend.
+   *
+   * Returns `null` when the backend has no AgentRun cancellation at all (the demo
+   * backend, or an older Core). That is returned as *absence*, never as success:
+   * the caller must say the action is unavailable rather than show a cancellation
+   * that never happened.
+   *
+   * On success the local revision counter advances, so every mounted executions
+   * reader re-reads the Host. The returned snapshot is the Host's own view and is
+   * never edited here.
+   */
+  const cancelAgentRunQuietly = useCallback(
+    async (agentRunId: string, expectedRevision: number): Promise<AgentRunSnapshot | null> => {
+      const active = await awaitBackend();
+      if (!active.cancelAgentRun) return null;
+      try {
+        const snapshot = await active.cancelAgentRun(agentRunId, expectedRevision);
+        setExecutionsRevision((current) => current + 1);
+        return snapshot;
+      } catch (error) {
+        // P1-3A-35: the Core refused because this panel's revision is stale. The
+        // panel is now known to be out of date, so re-read it -- and ONLY re-read
+        // it. Nothing is re-submitted: the caller surfaces the conflict, the user
+        // looks at the refreshed state, and a second attempt is their decision.
+        if (isRevisionConflict(error)) {
+          setExecutionsRevision((current) => current + 1);
+        }
+        throw error;
+      }
+    },
+    [awaitBackend],
+  );
+
   /**
    * Reject a `startTask` in core mode.
    *
@@ -1072,7 +1545,7 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
       generationRef.current = nextGeneration;
       return nextGeneration;
     });
-    commitTasks(() => defaultTasks());
+    void defaultTasks().then((seed) => commitTasks(() => seed));
     setNotifications([]);
   }, [clearTimers, commitTasks]);
 
@@ -1107,10 +1580,16 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
       createTaskViaBackend,
       getTaskViaBackend,
       getTaskEventsViaBackend,
+      readTaskJournalQuietly,
+    readTaskExecutionsQuietly,
+      cancelAgentRunQuietly,
+      executionsRevision,
       followTaskToTerminal,
       cancelTaskViaBackend,
       loading,
-      backendError,
+      // A production build that refused its configuration lands here too: the UI
+      // must show it as a backend failure, never as a working demo.
+      backendError: backendError ?? backendFatal,
       actionError: actionErrorText,
       clearActionError: () => setActionErrorText(null),
       lastPage,
@@ -1134,10 +1613,15 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
       createTaskViaBackend,
       getTaskViaBackend,
       getTaskEventsViaBackend,
+      readTaskJournalQuietly,
+    readTaskExecutionsQuietly,
+      cancelAgentRunQuietly,
+      executionsRevision,
       followTaskToTerminal,
       cancelTaskViaBackend,
       loading,
       backendError,
+      backendFatal,
       actionErrorText,
       lastPage,
       generation,
@@ -1171,4 +1655,54 @@ export function useTaskEngine(): TaskEngineValue {
     throw new Error('useTaskEngine must be used inside TaskEngineProvider');
   }
   return context;
+}
+
+/**
+ * Read the Task journal when a provider is present, or `undefined` when one is
+ * not.
+ *
+ * P1-3A-14: `TaskDetailSheet` reads Core events itself, but the sheet is also
+ * rendered standalone (storybook-style previews, unit tests that exercise only
+ * the presentational layer). Those contexts have no engine, and throwing from a
+ * data-enrichment hook would turn a missing provider into a blank panel. The
+ * caller treats `undefined` as "history unavailable" and says so.
+ *
+ * Deliberately NOT a fallback to empty: "no provider" is not "no events".
+ */
+export function useOptionalTaskJournal(): ((taskId: string) => Promise<import('@/core/backend/types').TaskEventPage | null>) | undefined {
+  const context = useContext(TaskEngineContext);
+  // The quiet reader, not `getTaskEventsViaBackend`: annotating a detail panel
+  // must never raise the page-level action error.
+  return context?.readTaskJournalQuietly;
+}
+
+/**
+ * Read every recorded execution of a Task, or `undefined` when no engine is in
+ * scope.
+ *
+ * P1-3A-15: the detail sheet uses this to show what actually ran. Same contract
+ * as {@link useOptionalTaskJournal}: `undefined` means "cannot be known here",
+ * which the sheet renders as unavailable rather than as an empty history.
+ */
+export function useOptionalTaskExecutions(): ((taskId: string) => Promise<TaskExecutionRecord[] | null>) | undefined {
+  const context = useContext(TaskEngineContext);
+  return context?.readTaskExecutionsQuietly;
+}
+
+/**
+ * P1-3A-32: the AgentRun cancellation the sheet needs, or `undefined` when no
+ * engine is mounted (standalone preview / presentational test).
+ */
+export function useOptionalAgentRunCancellation():
+  | {
+      cancelAgentRun: (agentRunId: string, expectedRevision: number) => Promise<AgentRunSnapshot | null>;
+      executionsRevision: number;
+    }
+  | undefined {
+  const context = useContext(TaskEngineContext);
+  if (!context?.cancelAgentRunQuietly) return undefined;
+  return {
+    cancelAgentRun: context.cancelAgentRunQuietly,
+    executionsRevision: context.executionsRevision,
+  };
 }

@@ -1,8 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimal capability set for the Aether Tablet preview window. Deliberately empty: the renderer needs no Tauri command to work, because all product data flows through the Rust Host over loopback HTTP under the existing authentication and Origin policy.",
-  "windows": ["main", "startup-error"],
+  "description": "Aether Tablet desktop capability. Product data flows through the Rust Host over loopback HTTP under its own authentication and Origin policy. The renderer is a Tauri window served from http://127.0.0.1:4173, which is a REMOTE origin to Tauri's ACL, so that one URL is listed in `remote.urls` and nothing else is. Five commands are granted: the four provider-settings commands, which keep an API key from travelling through a page-to-socket path, and `open_artifact`, which writes bytes the renderer already fetched through the Host's authenticated download route into a directory the shell chooses and opens it with the shell's association. Everything else the renderer needs travels over the Host's HTTP API.",
+  "windows": [
+    "main",
+    "startup-error"
+  ],
   "permissions": [
     "core:window:allow-minimize",
     "core:window:allow-maximize",
@@ -10,6 +13,16 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",
     "core:window:allow-start-dragging",
-    "core:window:allow-internal-toggle-maximize"
-  ]
+    "core:window:allow-internal-toggle-maximize",
+    "allow-get-provider-status",
+    "allow-save-provider-config",
+    "allow-save-api-key",
+    "allow-clear-api-key",
+    "allow-open-artifact"
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:4173"
+    ]
+  }
 }

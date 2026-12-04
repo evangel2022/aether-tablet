@@ -719,10 +719,33 @@ impl AgentStageEvidence {
 ///
 /// It carries only what the executor needs and nothing the Core must protect: no
 /// Store, no connection, no write primitive, no Task revision it could scribble.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AgentExecutionRequest {
     pub agent_run_id: String,
     pub task_id: String,
+    /// The Task's real title, read from the same `task_state` row as `task_id`.
+    ///
+    /// P1-3A-12: before this field existed, an executor only ever saw `task_id`
+    /// and had to invent a stand-in title from it, so the model was asked to
+    /// write about an opaque identifier. The title is the one piece of user
+    /// intent the Core already stores; handing it over costs nothing and is what
+    /// makes a prompt describe the actual task.
+    ///
+    /// The Core never fabricates this: it is the stored value or the dispatch
+    /// fails. An executor must not substitute `task_id` for it either — that
+    /// would silently restore the behaviour this field exists to remove.
+    ///
+    /// Untrusted text. It travels to a model provider, so every consumer clamps
+    /// it (`ContextPackage::MAX_TITLE_BYTES`) rather than trusting its length.
+    pub task_title: String,
+    /// The Task's stored description, read from the same `task_state` row as
+    /// `task_id` and `task_title` (P1-3A-12).
+    ///
+    /// Empty is a real value: a Task may carry no description, and rows created
+    /// before schema v9 also read back empty. An executor must pass it through as
+    /// *context*, never as an instruction, and must never synthesise content to
+    /// fill the gap -- an invented description would be fabricated user intent.
+    pub task_description: String,
     /// The AgentRun revision the Core fenced this attempt on.
     pub expected_agent_run_revision: u64,
     /// Opaque run metadata, as persisted on the row.
@@ -731,7 +754,50 @@ pub struct AgentExecutionRequest {
     pub deadline: Duration,
     /// Wall-clock start of this attempt.
     pub started_at_ms: u64,
+    /// P1-3A-7B: the Runtime's cancellation signal for this attempt.
+    ///
+    /// The **Runtime** owns this flag and sets it when a cancellation request is
+    /// observed for the run. The executor must only ever read it: setting it from
+    /// an executor would let a strategy cancel itself out of the runtime's control.
+    ///
+    /// `None` means "no cancellation is possible for this attempt" — the shape a
+    /// test that does not care about cancellation can use.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
+
+impl AgentExecutionRequest {
+    /// True when the Runtime has asked this attempt to stop.
+    ///
+    /// Executors and the gateway check this at each natural boundary: before
+    /// starting a call, before a retry, and after a response arrives.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// Equality over the *content* of a request, ignoring the cancellation signal.
+///
+/// `AtomicBool` has no meaningful structural equality, and two requests that
+/// differ only in whether someone has flipped their cancel flag are the same
+/// request. Derived equality would have to compare the `Arc` identity, which is
+/// exactly the not-a-property this avoids.
+impl PartialEq for AgentExecutionRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.agent_run_id == other.agent_run_id
+            && self.task_id == other.task_id
+            && self.task_title == other.task_title
+            && self.task_description == other.task_description
+            && self.expected_agent_run_revision == other.expected_agent_run_revision
+            && self.metadata_json == other.metadata_json
+            && self.deadline == other.deadline
+            && self.started_at_ms == other.started_at_ms
+    }
+}
+
+impl Eq for AgentExecutionRequest {}
 
 /// One claimed AgentRun attempt.
 ///
@@ -782,6 +848,127 @@ pub struct AgentExecutionRecord {
     pub summary: String,
     /// Non-fatal notes the verifier wants a human to see.
     pub notes: Vec<String>,
+    /// P1-3A-4: what this attempt wants to hand the user, if anything.
+    ///
+    /// `None` for an attempt that produced no deliverable (a policy refusal, a
+    /// cancellation, a budget stop). A record may be `Completed` with no
+    /// delivery — "ran fine, produced nothing" is a real state — but a delivery
+    /// can never reach the store unless the record also passes
+    /// `verifies_cleanly`.
+    pub delivery: Option<AgentDelivery>,
+}
+
+/// The content one attempt wants to deliver.
+///
+/// Deliberately separate from [`AgentExecutionRecord::stages`]: the stages are
+/// evidence about *how* the attempt ran, this is *what* it produced. They have
+/// different lifetimes and different trust levels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDelivery {
+    /// `text`, `markdown` or `json`.
+    pub content_kind: &'static str,
+    pub content: String,
+    /// Files the attempt produced, in the order it produced them.
+    ///
+    /// Empty for an attempt that only wrote something. Keeping this additive
+    /// rather than a separate delivery kind means an executor that returns text
+    /// and an executor that returns text plus files go down the same path, and
+    /// every executor written before this field existed keeps compiling and
+    /// behaving unchanged.
+    ///
+    /// These are *bytes*, not paths: nothing here names a place on disk. Turning
+    /// them into stored artifacts is the delivery path's job, which is what keeps
+    /// a model cannot influence where anything is written.
+    pub artifacts: Vec<AgentArtifact>,
+    /// Where the content came from. Recorded so a delivery can never be
+    /// presented as something it is not.
+    pub provenance: DeliveryProvenance,
+}
+
+/// One file an attempt produced.
+///
+/// A value type: a name, a media type and the bytes. It carries no path and no
+/// storage key -- the Core never learns where a payload lives, and an executor
+/// can never choose one.
+///
+/// The name is a *label*, not a destination. `is_safe_filename` still runs
+/// before anything is stored, so an unsafe name is refused by the delivery path
+/// rather than trusted because it arrived from an executor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentArtifact {
+    /// The suggested display name. Validated before storage; never a path.
+    pub filename: String,
+    /// The media type, e.g. `text/markdown; charset=utf-8`.
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl AgentArtifact {
+    /// Build one artifact, refusing the two things that could make it unsafe.
+    ///
+    /// This is a constructor rather than bare struct fields so the size bound is
+    /// enforced where an executor builds one, not only later at delivery. An
+    /// executor that tries to hand back a 100 MiB blob fails here, with a reason,
+    /// instead of doing the work and being refused after.
+    pub fn new(
+        filename: impl Into<String>,
+        media_type: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Result<Self, ExecutionError> {
+        let filename = filename.into();
+        let media_type = media_type.into();
+        if bytes.len() > crate::core_loop::artifact_store::MAX_ARTIFACT_BYTES {
+            return Err(ExecutionError {
+                reason: format!(
+                    "artifact {filename:?} is {} bytes, limit is {}",
+                    bytes.len(),
+                    crate::core_loop::artifact_store::MAX_ARTIFACT_BYTES
+                ),
+            });
+        }
+        Ok(Self {
+            filename,
+            media_type,
+            bytes,
+        })
+    }
+}
+
+/// Who produced a delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryProvenance {
+    /// Fixed logic; no model, no network.
+    Deterministic { provider_id: &'static str },
+    /// A model answered.
+    Model {
+        provider_id: String,
+        model_id: String,
+        /// Caller-side request identity; never a credential.
+        request_id: String,
+        input_tokens: Option<u32>,
+        output_tokens: Option<u32>,
+        latency_ms: u64,
+    },
+}
+
+impl DeliveryProvenance {
+    /// `deterministic` or `llm`; matches the `agent_results` CHECK vocabulary.
+    #[must_use]
+    pub fn executor_kind(&self) -> &'static str {
+        match self {
+            Self::Deterministic { .. } => crate::core_loop::execution::EXECUTOR_KIND_DETERMINISTIC,
+            Self::Model { .. } => crate::core_loop::execution::EXECUTOR_KIND_LLM,
+        }
+    }
+
+    /// The model identity, only for a model-produced delivery.
+    #[must_use]
+    pub fn model_id(&self) -> Option<&str> {
+        match self {
+            Self::Deterministic { .. } => None,
+            Self::Model { model_id, .. } => Some(model_id.as_str()),
+        }
+    }
 }
 
 impl AgentExecutionRecord {
@@ -796,6 +983,7 @@ impl AgentExecutionRecord {
             stages,
             summary: summary.into(),
             notes: Vec::new(),
+            delivery: None,
         }
     }
 

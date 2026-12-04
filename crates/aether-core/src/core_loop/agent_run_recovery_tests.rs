@@ -63,6 +63,7 @@ fn seed_task(store: &mut Store, task_id: &str) {
                     run_id: "run-1".to_owned(),
                     agent_id: "agent-1".to_owned(),
                     title: task_id.to_owned(),
+                    description: String::new(),
                     status: "queued".to_owned(),
                     provenance_json: "{}".to_owned(),
                     created_at_ms: 1_000,

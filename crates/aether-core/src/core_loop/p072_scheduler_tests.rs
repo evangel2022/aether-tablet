@@ -67,6 +67,7 @@ fn create_task(handle: &RuntimeHandle, task_id: &str) {
                 run_id: format!("run-{task_id}"),
                 agent_id: "research".to_owned(),
                 title: task_id.to_owned(),
+                description: String::new(),
                 provenance: aether_domain::RuntimeProvenance::simulated("test")
                     .expect("provenance"),
             },
@@ -85,8 +86,8 @@ fn wait_terminal(handle: &RuntimeHandle, task_id: &str, budget: StdDuration) -> 
             }
         }
         // The scheduler runs on the runtime loop's IDLE tick, and every
-        // 	ask_status call enqueues a query command. Polling faster than
-        // RUNTIME_WAIT_MS (50 ms) would therefore keep ecv_timeout from ever
+        // task_status call enqueues a query command. Polling faster than
+        // RUNTIME_WAIT_MS (50 ms) would therefore keep recv_timeout from ever
         // timing out and starve the scheduler. This cadence leaves the loop
         // genuinely idle between observations, which is the condition the
         // production UI also satisfies (it polls every 250 ms).

@@ -65,6 +65,7 @@ fn create_command(task_id: &str, key: &str) -> TaskCommand {
         run_id: format!("run-{task_id}"),
         agent_id: "research".to_owned(),
         title: "recovery test".to_owned(),
+        description: String::new(),
         provenance: RuntimeProvenance::simulated("test").expect("provenance"),
     }
 }

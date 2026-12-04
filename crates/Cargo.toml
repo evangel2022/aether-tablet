@@ -8,6 +8,7 @@ members = [
     "aether-core",
     "aether-agent",
     "aether-host",
+    "aether-llm",
 ]
 # P0-6.5-TAURI: the Windows desktop shell is its OWN workspace.
 #
@@ -31,6 +32,9 @@ serde_json = "1.0"
 schemars = { version = "0.8", features = ["derive"] }
 # CP2-B2: minimal blocking HTTP/1.1 server for the loopback host adapter.
 tiny_http = "0.12"
+# P1-3A-4: blocking HTTPS client for the LLM gateway. `tls` pulls rustls and
+# the platform trust store; certificate verification is never disabled.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [workspace.lints.rust]
 # P0-4C-B2-A6-P1-R1: relaxed from `forbid` to `deny` so exactly one module

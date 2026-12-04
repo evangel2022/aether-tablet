@@ -51,6 +51,7 @@ const assistant = {
 
   'assistant.run.aria': '执行进度',
   'assistant.run.title': '模拟执行',
+  'assistant.run.modeCore': '真实执行',
   'assistant.run.taskId': '任务 ID',
   'assistant.run.preparing': '正在通过后端创建任务',
   'assistant.run.stepSucceeded': '模拟完成',
@@ -74,6 +75,28 @@ const assistant = {
   'assistant.result.backendResult': '后端结果',
   'assistant.result.backendResultUnavailable': '当前构建不提供任务事件与日志 API。',
   'assistant.result.newRequest': '开始新请求',
+  'assistant.delivered.copy': '复制',
+  'assistant.delivered.retry': '重试',
+  'assistant.delivered.error': '无法读取结果',
+  'assistant.delivered.empty': '执行已完成，但 Core 中没有可交付的结果。',
+  'assistant.delivered.loading': '正在读取交付结果…',
+  'assistant.delivered.title': '交付结果',
+
+  /* P1-3A-9: 自动执行的真实结果。 */
+  'assistant.execution.aria': '自动执行',
+  'assistant.execution.submitted.title': '已交由智能体运行时执行',
+  'assistant.execution.submitted.body':
+    '运行已被接受，接下来由 Rust 运行时负责执行。完成后结果会出现在「智能体」页面。',
+  'assistant.execution.runCreateFailed.title': '任务已创建，但没有开始运行',
+  'assistant.execution.runCreateFailed.body':
+    '智能体运行创建失败，因此不会有任何执行。任务已保存，可从「任务」页面重新打开。',
+  'assistant.execution.runSubmitFailed.title': '运行已创建，但未能启动',
+  'assistant.execution.runSubmitFailed.body':
+    '智能体运行已创建，但提交失败。该运行已保留，可稍后再次提交——没有创建第二个运行。',
+  'assistant.execution.runSubmitFailed.runId': '智能体运行 ID',
+  'assistant.execution.demo.title': '演示模式——未调用任何模型',
+  'assistant.execution.demo.body':
+    '当前任务由演示后端处理。没有向 AI 模型发送任何内容，你看到的完成状态是模拟的。',
   'assistant.result.openTasks': '打开任务',
 
   'assistant.state.empty.title': '还没有请求',

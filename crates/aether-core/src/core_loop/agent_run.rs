@@ -792,6 +792,57 @@ impl AgentRunProcessor {
                 },
             ));
         }
+
+        // P1-3A-17-FIX-001: a run that has no executor can be terminated here.
+        //
+        // Cancellation is cooperative: the route records the intent and the
+        // Runtime signals whichever attempt is in flight. That works only while
+        // an attempt exists. `created` (never submitted) and `planning` (submit
+        // stopped between `planning` and `ready`) have no attempt: the Runtime
+        // dispatches only `ready` runs (runtime_loop::dispatch_agent_run), and
+        // `observe_agent_cancellation` returns immediately when nothing is in
+        // flight. Recording the intent alone therefore left the row at
+        // `created + cancel_requested = true` forever, and no later submit could
+        // ever move it -- the run was stuck claiming it would execute.
+        //
+        // Both states are provably attempt-free:
+        //   * `created` is written once at creation with `started_at_ms = None`,
+        //     and `started_at_ms` is set by the first transition
+        //     (`transition`, below), which cannot happen before submit.
+        //   * `planning` is only reachable inside `submit_agent_run`
+        //     (host_api::submit_agent_run transitions created -> planning ->
+        //     ready), so reaching it means a submit was attempted, but the run
+        //     was never made `ready` and so was never dispatched.
+        // Every other non-terminal status keeps the cooperative path: `ready`
+        // may be picked by the dispatcher at any moment, and `running` /
+        // `verifying` have a live attempt whose own outcome must be the thing
+        // that writes the terminal state.
+        //
+        // The transition goes through the same `MutationPlan` as every other
+        // write, so revision fencing, the aggregate bump and the journal event
+        // all behave exactly as they do for a cooperative cancellation.
+        if matches!(
+            current.status,
+            AgentRunStatus::Created | AgentRunStatus::Planning
+        ) {
+            let transition = AgentRunTransition {
+                agent_run_id: current.agent_run_id.clone(),
+                expected_revision: current.revision,
+                target: AgentRunStatus::Cancelled,
+                failure_code: None,
+                // The invariant in `transition` refuses to record a cancellation
+                // whose target is not `cancelled`; this target is, so the flag is
+                // both legal and the honest description of what happened.
+                cancel_requested: true,
+                now_ms,
+                provenance_json: provenance_json.to_owned(),
+                attempt: crate::core_loop::agent_run::AttemptDirective::Preserve,
+                result_json: None,
+                recovery_state: None,
+            };
+            return self.transition(store, &transition);
+        }
+
         let next_revision = current.revision + 1;
         let draft = AgentRunStateDraft {
             agent_run_id: current.agent_run_id.clone(),
@@ -1267,6 +1318,7 @@ mod p12a_agent_run_tests {
                     run_id: "run-1".to_owned(),
                     agent_id: "agent-1".to_owned(),
                     title: task_id.to_owned(),
+                    description: String::new(),
                     provenance: RuntimeProvenance::simulated("aether.core.test")
                         .expect("provenance"),
                 },

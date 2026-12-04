@@ -22,6 +22,7 @@ const TASK: TaskSnapshot = {
   run_id: 'run-ui-1',
   agent_id: 'research',
   title: 'UI integration task',
+  description: '',
   status: 'queued',
   provenance: { kind: 'simulated', provider_id: 'aether-host-api' },
   revision: 1,

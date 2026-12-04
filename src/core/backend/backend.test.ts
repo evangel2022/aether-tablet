@@ -27,6 +27,7 @@ const TASK: TaskSnapshot = {
   run_id: 'run-1',
   agent_id: 'agent-1',
   title: 'Synthesize the ambient computing landscape',
+  description: '',
   status: 'queued',
   provenance: { kind: 'simulated', provider_id: 'aether.sim' },
   revision: 1,
@@ -744,3 +745,251 @@ describe('operator display name header', () => {
     }
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/*  P1-3A-8: AgentRun create + submit                                         */
+/* -------------------------------------------------------------------------- */
+//
+// These are the two writes that turn a Task into real execution. `submit` is the
+// call that can spend model tokens, so its error mapping matters as much as its
+// success path: a 409 must stay distinguishable from a 500, and no status may be
+// swallowed.
+
+/** A minimal AgentRun body the parser accepts. */
+function agentRunBody(overrides: Record<string, unknown> = {}) {
+  return {
+    agent_run_id: 'agentrun-1',
+    task_id: 'task-1',
+    status: 'created',
+    revision: 1,
+    cancel_requested: false,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    started_at_ms: null,
+    finished_at_ms: null,
+    failure_code: null,
+    metadata_json: '{}',
+    recovery_state: null,
+    attempt_id: null,
+    ...overrides,
+  };
+}
+
+describe('RustCoreBackend: createAgentRun', () => {
+  it('posts to the task-scoped route with the run id', async () => {
+    const { backend, calls } = coreBackend({
+      '/api/v1/tasks/task-1/agent-runs': { status: 201, body: agentRunBody() },
+    });
+
+    const run = await backend.createAgentRun('task-1', 'agentrun-1', '{}');
+
+    const write = calls[calls.length - 1];
+    expect(new URL(write.url).pathname).toBe('/api/v1/tasks/task-1/agent-runs');
+    expect(write.init.method).toBe('POST');
+    expect(JSON.parse(String(write.init.body))).toEqual({
+      agent_run_id: 'agentrun-1',
+      metadata_json: '{}',
+    });
+    expect(run.agent_run_id).toBe('agentrun-1');
+    expect(run.status).toBe('created');
+    expect(run.revision).toBe(1);
+  });
+
+  it('omits metadata_json when the caller does not supply it', async () => {
+    // The Host defaults it to "{}"; sending an explicit value we did not mean
+    // would be inventing metadata the caller never asked for.
+    const { backend, calls } = coreBackend({
+      '/api/v1/tasks/task-1/agent-runs': { status: 201, body: agentRunBody() },
+    });
+
+    await backend.createAgentRun('task-1', 'agentrun-1');
+
+    expect(JSON.parse(String(calls[calls.length - 1].init.body))).toEqual({
+      agent_run_id: 'agentrun-1',
+    });
+  });
+
+  it('returns the revision the Host reported rather than assuming 1', async () => {
+    const { backend } = coreBackend({
+      '/api/v1/tasks/task-1/agent-runs': {
+        status: 201,
+        body: agentRunBody({ revision: 7 }),
+      },
+    });
+
+    expect((await backend.createAgentRun('task-1', 'agentrun-1')).revision).toBe(7);
+  });
+
+  it('surfaces a duplicate active run as Conflict', async () => {
+    const { backend } = coreBackend({
+      '/api/v1/tasks/task-1/agent-runs': {
+        status: 409,
+        body: { error: { code: 'AGENT_RUN_ACTIVE_EXISTS', message: 'exists', retryable: false } },
+      },
+    });
+
+    await expect(backend.createAgentRun('task-1', 'agentrun-1')).rejects.toMatchObject({
+      kind: 'Conflict',
+    });
+  });
+
+  it('surfaces a missing Task as NotFound', async () => {
+    const { backend } = coreBackend({
+      '/api/v1/tasks/task-1/agent-runs': {
+        status: 404,
+        body: { error: { code: 'TASK_NOT_FOUND', message: 'missing', retryable: false } },
+      },
+    });
+
+    await expect(backend.createAgentRun('task-1', 'agentrun-1')).rejects.toMatchObject({
+      kind: 'NotFound',
+    });
+  });
+});
+
+describe('RustCoreBackend: submitAgentRun', () => {
+  it('posts to the submit route with the expected revision', async () => {
+    const { backend, calls } = coreBackend({
+      '/api/v1/agent-runs/agentrun-1/submit': {
+        status: 200,
+        body: agentRunBody({ status: 'ready', revision: 3 }),
+      },
+    });
+
+    const run = await backend.submitAgentRun('agentrun-1', 3);
+
+    const write = calls[calls.length - 1];
+    expect(new URL(write.url).pathname).toBe('/api/v1/agent-runs/agentrun-1/submit');
+    expect(write.init.method).toBe('POST');
+    expect(JSON.parse(String(write.init.body))).toEqual({ expected_revision: 3 });
+    expect(run.status).toBe('ready');
+    expect(run.revision).toBe(3);
+  });
+
+  it('maps a stale revision to Conflict so a double submit cannot be retried blindly', async () => {
+    const { backend } = coreBackend({
+      '/api/v1/agent-runs/agentrun-1/submit': {
+        status: 409,
+        body: {
+          error: {
+            code: 'AGENT_RUN_REVISION_CONFLICT',
+            message: 'stale',
+            retryable: false,
+          },
+        },
+      },
+    });
+
+    await expect(backend.submitAgentRun('agentrun-1', 1)).rejects.toMatchObject({
+      kind: 'Conflict',
+    });
+  });
+
+  it('does not swallow 401, 403, 404 or 429', async () => {
+    // Every status reaches the caller with its number and machine code intact.
+    //
+    // `errorKindForStatus` deliberately collapses most statuses to `HttpError`:
+    // the error *kind* answers "can this be retried or does it conflict", while
+    // the specific reason a user needs -- re-bootstrap, a security refusal, a
+    // missing run, back off -- is carried by `status` and `code`. This test pins
+    // both, so a handler that swallowed a status would fail here.
+    const cases: Array<[number, string]> = [
+      [401, 'UNAUTHORIZED'],
+      [403, 'FORBIDDEN_ORIGIN'],
+      [404, 'AGENT_RUN_NOT_FOUND'],
+      [429, 'RATE_LIMITED'],
+    ];
+
+    for (const [status, code] of cases) {
+      const { backend } = coreBackend({
+        '/api/v1/agent-runs/agentrun-1/submit': {
+          status,
+          body: { error: { code, message: 'denied', retryable: false } },
+        },
+      });
+      const error = await backend.submitAgentRun('agentrun-1', 1).then(
+        () => null,
+        (thrown: unknown) => thrown as { kind: string; status?: number; code?: string },
+      );
+      expect(error, `status ${status} must reject`).not.toBeNull();
+      expect(error!.status).toBe(status);
+      expect(error!.code).toBe(code);
+    }
+  });
+
+  it('maps a security refusal to HttpError but keeps its 403', async () => {
+    // A 403 is not retryable and must never be silently treated as success.
+    const { backend } = coreBackend({
+      '/api/v1/agent-runs/agentrun-1/submit': {
+        status: 403,
+        body: { error: { code: 'FORBIDDEN_ORIGIN', message: 'no', retryable: false } },
+      },
+    });
+
+    await expect(backend.submitAgentRun('agentrun-1', 1)).rejects.toMatchObject({
+      kind: 'HttpError',
+      status: 403,
+    });
+  });
+
+  it('rejects a response that is not a run at all', async () => {
+    const { backend } = coreBackend({
+      '/api/v1/agent-runs/agentrun-1/submit': { status: 200, body: { nope: true } },
+    });
+
+    await expect(backend.submitAgentRun('agentrun-1', 1)).rejects.toMatchObject({
+      kind: 'InvalidResponse',
+    });
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/*  P1-3A-12: the description is sent, not just held in the browser           */
+/* -------------------------------------------------------------------------- */
+//
+// Before this, the free text a user typed lived only in the client-side
+// TaskRecord: the HTTP body never carried it, so the Core could not store it and
+// no executor could ever see it.
+
+describe('RustCoreBackend: create carries the Task description', () => {
+  it('sends the description in the POST body', async () => {
+    const { backend, calls } = coreBackend({
+      '/api/v1/tasks': committed(TASK),
+    });
+
+    await backend.create({
+      taskId: 'task-1',
+      runId: 'run-1',
+      agentId: 'agent-1',
+      title: 'Review open tasks',
+      description: 'Explain the three checks for the local agent chain.',
+      idempotencyKey: 'k1',
+      requestId: 'r1',
+    });
+
+    const body = JSON.parse(String(calls[calls.length - 1].init.body));
+    expect(body.description).toBe('Explain the three checks for the local agent chain.');
+    expect(body.title).toBe('Review open tasks');
+  });
+
+  it('sends an explicit empty string when no description was given', async () => {
+    // Omitting the field entirely would make the Host's default indistinguishable
+    // from a deliberately blank description.
+    const { backend, calls } = coreBackend({
+      '/api/v1/tasks': committed(TASK),
+    });
+
+    await backend.create({
+      taskId: 'task-1',
+      runId: 'run-1',
+      agentId: 'agent-1',
+      title: 'Title only',
+      idempotencyKey: 'k1',
+      requestId: 'r1',
+    });
+
+    const body = JSON.parse(String(calls[calls.length - 1].init.body));
+    expect(body).toHaveProperty('description', '');
+  });
+});
+

@@ -41,6 +41,7 @@ const QUEUED = {
   run_id: 'run-1',
   agent_id: 'research',
   title: 'stoppable task',
+  description: '',
   status: 'queued' as const,
   revision: 2,
   created_at_ms: 1_700_000_000_000,

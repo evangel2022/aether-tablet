@@ -74,6 +74,7 @@ const TASK_SNAPSHOT = {
   run_id: 'run-real-1',
   agent_id: 'research',
   title: 'real host task',
+  description: '',
   status: 'queued' as const,
   revision: 1,
   created_at_ms: 1_700_000_000_000,

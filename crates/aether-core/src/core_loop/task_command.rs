@@ -23,12 +23,16 @@ pub const TASK_AGGREGATE_TYPE: &str = "task";
 pub const CREATE_TASK_COMMAND_IDENTITY: &str = "aether.task.create/v1";
 /// Stable command identity for TransitionTask.
 pub const TRANSITION_TASK_COMMAND_IDENTITY: &str = "aether.task.transition/v1";
+/// Stable command identity for DeleteTask.
+pub const DELETE_TASK_COMMAND_IDENTITY: &str = "aether.task.delete/v1";
 /// Idempotency scope for Task commands.
 pub const TASK_COMMAND_SCOPE: &str = "aether.task";
 /// Domain event type emitted on creation.
 pub const TASK_CREATED_EVENT: &str = "task.created";
 /// Domain event type emitted on a successful transition.
 pub const TASK_TRANSITIONED_EVENT: &str = "task.transitioned";
+/// Domain event type emitted when a Task and its exclusive data are removed.
+pub const TASK_DELETED_EVENT: &str = "task.deleted";
 /// Event payload schema version.
 pub const TASK_EVENT_SCHEMA_VERSION: u32 = 1;
 /// Outbox destination once used for Task domain (audit) events.
@@ -84,6 +88,8 @@ pub enum TaskCommand {
         run_id: String,
         agent_id: String,
         title: String,
+        /// The user's free-text description; empty when none was given (P1-3A-12).
+        description: String,
         provenance: RuntimeProvenance,
     },
     TransitionTask {
@@ -92,6 +98,19 @@ pub enum TaskCommand {
         idempotency_key: String,
         task_id: String,
         target_status: TaskStatus,
+        expected_revision: u64,
+        provenance: RuntimeProvenance,
+    },
+    /// Remove a terminal Task and everything that belongs exclusively to it.
+    ///
+    /// Only reachable through `CoreTaskApi::delete_task`, which proves the agent
+    /// slot is free before submitting: the worker-safety check is not something
+    /// this command can perform, because the slot lives in the runtime loop.
+    DeleteTask {
+        origin: CommandOrigin,
+        request_id: String,
+        idempotency_key: String,
+        task_id: String,
         expected_revision: u64,
         provenance: RuntimeProvenance,
     },
@@ -107,6 +126,9 @@ impl TaskCommand {
             }
             | Self::TransitionTask {
                 idempotency_key, ..
+            }
+            | Self::DeleteTask {
+                idempotency_key, ..
             } => idempotency_key,
         }
     }
@@ -115,9 +137,9 @@ impl TaskCommand {
     #[must_use]
     pub fn request_id(&self) -> &str {
         match self {
-            Self::CreateTask { request_id, .. } | Self::TransitionTask { request_id, .. } => {
-                request_id
-            }
+            Self::CreateTask { request_id, .. }
+            | Self::TransitionTask { request_id, .. }
+            | Self::DeleteTask { request_id, .. } => request_id,
         }
     }
 
@@ -125,6 +147,7 @@ impl TaskCommand {
         match self {
             Self::CreateTask { .. } => CREATE_TASK_COMMAND_IDENTITY,
             Self::TransitionTask { .. } => TRANSITION_TASK_COMMAND_IDENTITY,
+            Self::DeleteTask { .. } => DELETE_TASK_COMMAND_IDENTITY,
         }
     }
 }
@@ -249,6 +272,100 @@ struct TaskResponseV1 {
 }
 
 const RESPONSE_SCHEMA: u32 = 1;
+/// Version of the delete-specific response envelope.
+const DELETE_RESPONSE_SCHEMA: u32 = 1;
+
+/// Response shape persisted for a DeleteTask command.
+///
+/// # Why this is not `TaskResponseV1`
+///
+/// `TaskResponseV1` carries only scalars a reader can re-derive from the row it
+/// names, and it assumes the row still exists. A delete removes the row, so:
+///
+///  * the result has to carry the last known state itself, because there is
+///    nothing left to read back;
+///  * and it has to carry what was removed, because that is the only record of the
+///    work besides the journal.
+///
+/// Widening `TaskResponseV1` would change a shared type for one command's benefit;
+/// adding this one leaves every existing reader untouched. The two are told apart
+/// by `command`, which is why a delete response can never be mistaken for a create
+/// or transition response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DeleteResponseV1 {
+    schema_version: u32,
+    /// The command identity, checked against the stored idempotency row.
+    command: String,
+    task_id: String,
+    /// The Task's status immediately before deletion.
+    status: String,
+    /// The Task's revision immediately before deletion.
+    revision: u64,
+    request_id: String,
+    replayed: bool,
+    /// The last known state of the row that was removed.
+    snapshot: TaskSnapshotV1,
+    /// What the cascade removed and what it queued for cleanup.
+    report: TaskDeleteReportV1,
+}
+
+/// The `TaskState` fields, flattened for JSON so a restore needs no schema database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TaskSnapshotV1 {
+    task_id: String,
+    run_id: String,
+    agent_id: String,
+    title: String,
+    description: String,
+    status: String,
+    provenance_json: String,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    revision: u64,
+}
+
+impl TaskSnapshotV1 {
+    fn of(state: &TaskState) -> Self {
+        Self {
+            task_id: state.task_id.clone(),
+            run_id: state.run_id.clone(),
+            agent_id: state.agent_id.clone(),
+            title: state.title.clone(),
+            description: state.description.clone(),
+            status: state.status.clone(),
+            provenance_json: state.provenance_json.clone(),
+            created_at_ms: state.created_at_ms,
+            updated_at_ms: state.updated_at_ms,
+            revision: state.revision,
+        }
+    }
+
+    fn into_state(self) -> TaskState {
+        TaskState {
+            task_id: self.task_id,
+            run_id: self.run_id,
+            agent_id: self.agent_id,
+            title: self.title,
+            description: self.description,
+            status: self.status,
+            provenance_json: self.provenance_json,
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            revision: self.revision,
+        }
+    }
+}
+
+/// The delete counters, flattened for JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TaskDeleteReportV1 {
+    deleted_runs: usize,
+    deleted_results: usize,
+    deleted_recoveries: usize,
+    deleted_messages: usize,
+    deleted_artifacts: usize,
+    queued_cleanups: usize,
+}
 
 fn validate_origin(origin: CommandOrigin) -> Result<(), TaskCommandError> {
     match origin {
@@ -304,6 +421,48 @@ fn build_response_json(
         .map_err(|error| TaskCommandError::InvalidCommand(format!("response: {error}")))
 }
 
+/// Whether a stored row is a DeleteTask response at all, regardless of whether it
+/// belongs to `id`.
+///
+/// This is the router, not the check. It answers only "which decoder does this row
+/// need", so that a delete response whose `request_id` does not match is reported as
+/// a request-id mismatch by `recover_delete` rather than falling through to the
+/// `TaskResponseV1` path and surfacing as an unrelated `TaskNotFound`.
+///
+/// The identity compared here is the stored one, so a row can never be routed into
+/// the delete path by anything the caller supplies.
+fn is_delete_response(record: &crate::core_loop::persistence::IdempotencyRecord) -> bool {
+    if record.command_identity != DELETE_TASK_COMMAND_IDENTITY {
+        return false;
+    }
+    serde_json::from_str::<DeleteResponseV1>(&record.response_json)
+        .is_ok_and(|decoded| decoded.command == DELETE_TASK_COMMAND_IDENTITY)
+}
+
+/// Decode a stored DeleteTask response, refusing anything else.
+///
+/// The version is checked explicitly rather than defaulted: a stored response this
+/// build cannot read is an error the caller must see, not something to fall back
+/// from silently. `command` is checked too, so a create or transition response
+/// stored under the same key can never be mistaken for a delete.
+fn decode_delete_response(raw: &str) -> Result<DeleteResponseV1, TaskCommandError> {
+    let decoded: DeleteResponseV1 = serde_json::from_str(raw)
+        .map_err(|error| TaskCommandError::Persistence(format!("delete response decode: {error}")))?;
+    if decoded.schema_version != DELETE_RESPONSE_SCHEMA {
+        return Err(TaskCommandError::Persistence(format!(
+            "delete response schema version {} unsupported",
+            decoded.schema_version
+        )));
+    }
+    if decoded.command != DELETE_TASK_COMMAND_IDENTITY {
+        return Err(TaskCommandError::Persistence(format!(
+            "stored response is {:?}, not a delete response",
+            decoded.command
+        )));
+    }
+    Ok(decoded)
+}
+
 /// Recompute the canonical payload fingerprint exactly as the processor would
 /// build it, so a stored row can be compared before entering the transaction.
 fn payload_fingerprint_fallback(
@@ -317,7 +476,8 @@ fn payload_fingerprint_fallback(
 fn payload_for(command: &TaskCommand) -> Result<Value, TaskCommandError> {
     let provenance_json = match command {
         TaskCommand::CreateTask { provenance, .. }
-        | TaskCommand::TransitionTask { provenance, .. } => provenance_json(provenance)?,
+        | TaskCommand::TransitionTask { provenance, .. }
+        | TaskCommand::DeleteTask { provenance, .. } => provenance_json(provenance)?,
     };
     let provenance: Value = serde_json::from_str(&provenance_json)
         .map_err(|error| TaskCommandError::InvalidCommand(format!("provenance: {error}")))?;
@@ -327,6 +487,7 @@ fn payload_for(command: &TaskCommand) -> Result<Value, TaskCommandError> {
             run_id,
             agent_id,
             title,
+            description,
             ..
         } => json!({
             "command": "create_task",
@@ -334,6 +495,7 @@ fn payload_for(command: &TaskCommand) -> Result<Value, TaskCommandError> {
             "run_id": run_id,
             "agent_id": agent_id,
             "title": title,
+            "description": description,
             "provenance": provenance,
         }),
         TaskCommand::TransitionTask {
@@ -345,6 +507,16 @@ fn payload_for(command: &TaskCommand) -> Result<Value, TaskCommandError> {
             "command": "transition_task",
             "task_id": task_id,
             "target_status": status_wire(*target_status),
+            "expected_revision": expected_revision,
+            "provenance": provenance,
+        }),
+        TaskCommand::DeleteTask {
+            task_id,
+            expected_revision,
+            ..
+        } => json!({
+            "command": "delete_task",
+            "task_id": task_id,
             "expected_revision": expected_revision,
             "provenance": provenance,
         }),
@@ -393,6 +565,7 @@ impl TaskCommandProcessor {
                 run_id,
                 agent_id,
                 title,
+                description,
                 provenance,
             } => {
                 validate_origin(*origin)?;
@@ -410,7 +583,15 @@ impl TaskCommandProcessor {
                     ));
                 }
                 self.create_task(
-                    store, command, request_id, &task_id, run_id, agent_id, title, provenance,
+                    store,
+                    command,
+                    request_id,
+                    &task_id,
+                    run_id,
+                    agent_id,
+                    title,
+                    description,
+                    provenance,
                     now_ms,
                 )
             }
@@ -449,8 +630,239 @@ impl TaskCommandProcessor {
                     now_ms,
                 )
             }
+            TaskCommand::DeleteTask {
+                origin,
+                request_id,
+                idempotency_key,
+                task_id,
+                expected_revision,
+                provenance,
+            } => {
+                validate_origin(*origin)?;
+                validate_common(request_id, idempotency_key)?;
+                let task_id = TaskId::new(task_id.clone())
+                    .map_err(|error| TaskCommandError::InvalidCommand(error.to_string()))?;
+                self.delete_task(
+                    store,
+                    command,
+                    request_id,
+                    &task_id,
+                    *expected_revision,
+                    provenance,
+                    now_ms,
+                )
+            }
         }
     }
+
+    /// Execute a DeleteTask command.
+    ///
+    /// The command carries no agent-slot evidence: that check happens in
+    /// `CoreTaskApi::delete_task`, which is the only layer that can ask the runtime
+    /// loop. By the time this runs the caller has proven no attempt holds the run,
+    /// and this method re-validates everything still visible in the database --
+    /// existence, terminal status, and revision.
+    ///
+    /// # Why this does not use `pending_replay`
+    ///
+    /// `pending_replay` decodes `TaskResponseV1` and then reads the Task row back.
+    /// A delete removes that row, so the read would fail with `TaskNotFound` even
+    /// for a perfectly valid replay. This method therefore does its own replay: it
+    /// looks up the same idempotency row, verifies the same command identity and
+    /// payload fingerprint the shared path verifies, and decodes the delete
+    /// response instead.
+    ///
+    /// The returned `TaskCommandSuccess.task` is the **pre-delete snapshot**: the
+    /// last known state of a row that no longer exists. Callers must not treat it
+    /// as a live Task.
+    #[allow(clippy::too_many_arguments)]
+    fn delete_task(
+        &self,
+        store: &mut Store,
+        command: &TaskCommand,
+        request_id: &str,
+        task_id: &TaskId,
+        expected_revision: u64,
+        provenance: &RuntimeProvenance,
+        now_ms: u64,
+    ) -> Result<TaskCommandSuccess, TaskCommandError> {
+        let _ = provenance;
+        let payload = payload_for(command)?;
+        let request = command_request(command, payload);
+
+        // --- Replay, by the delete's own rules ------------------------------
+        //
+        // The stored row is verified exactly as the shared path verifies it: the
+        // command identity and payload fingerprint must match, so a different
+        // command reusing this key is a conflict rather than a replay.
+        if let Some(record) = store
+            .lookup_idempotency(&request.scope, &request.idempotency_key)
+            .map_err(|error| map_persistence_error(&error))?
+        {
+            let fingerprint = payload_fingerprint(&request.payload);
+            if record.command_identity != request.command_identity
+                || record.request_fingerprint != fingerprint
+            {
+                return Err(TaskCommandError::IdempotencyConflict {
+                    key: request.idempotency_key.clone(),
+                });
+            }
+            if record.status != "committed" {
+                return Err(TaskCommandError::Persistence(format!(
+                    "idempotency row for {:?} is {}",
+                    request.idempotency_key, record.status
+                )));
+            }
+            // Same verification the recovery path performs, so a replay and a
+            // recovery can never accept different things.
+            return self.recover_delete(&record, request_id, Some(task_id.as_str()));
+        }
+
+        // --- First execution --------------------------------------------------
+        //
+        // The snapshot is read before the cascade, so the success result describes
+        // exactly the row that is about to go rather than something reconstructed
+        // afterwards.
+        let mut snapshot = store
+            .task_state(task_id.as_str())
+            .map_err(|error| map_persistence_error(&error))?
+            .ok_or_else(|| TaskCommandError::TaskNotFound {
+                task_id: task_id.as_str().to_owned(),
+            })?;
+        snapshot.revision = expected_revision;
+
+        // Why this is checked here as well as inside the cascade:
+        //
+        // The cascade has to repeat these two checks, because it is the only thing
+        // that can see the row inside its own transaction. But it can only report
+        // them as a `PersistenceError`, which the shared mapping turns into a
+        // generic persistence failure -- and the transport answers that with 500.
+        // "You asked to delete a Task that is still running" is a client mistake,
+        // not a server fault, so the refusal has to be raised here where the typed
+        // command error is still available.
+        //
+        // A `changed` verdict from either check here does not weaken the cascade:
+        // it re-reads both values in its own transaction and refuses again if the
+        // world moved between the two reads.
+        let from = parse_status(&snapshot.status)?;
+        if !matches!(
+            from,
+            TaskStatus::Completed | TaskStatus::Cancelled | TaskStatus::Failed
+        ) {
+            return Err(TaskCommandError::InvalidTransition {
+                task_id: task_id.as_str().to_owned(),
+                from,
+                // A delete has no target status; the terminal state the Task would
+                // have needed to reach is the closest honest answer.
+                to: TaskStatus::Cancelled,
+            });
+        }
+        let stored_revision = store
+            .aggregate_revision(TASK_AGGREGATE_TYPE, task_id.as_str())
+            .map_err(|error| map_persistence_error(&error))?;
+        if stored_revision != expected_revision {
+            return Err(TaskCommandError::StaleRevision {
+                task_id: task_id.as_str().to_owned(),
+                expected: expected_revision,
+                actual: stored_revision,
+            });
+        }
+
+        let outcome = crate::core_loop::persistence::sqlite::execute_delete_task(
+            store,
+            &request,
+            task_id.as_str(),
+            &snapshot,
+            request_id,
+            expected_revision,
+            now_ms,
+        )
+        .map_err(|error| map_persistence_error(&error))?;
+
+        // `execute_delete_task` stores the response it will replay, so this decodes
+        // that one rather than building a second, potentially different, response.
+        let decoded = decode_delete_response(&outcome.response_json)?;
+        Ok(TaskCommandSuccess {
+            task: decoded.snapshot.into_state(),
+            revision: decoded.revision,
+            replayed: outcome.replayed,
+            response_json: outcome.response_json,
+        })
+    }
+
+    /// Read back a stored DeleteTask response.
+    ///
+    /// Used by both the replay path in [`Self::delete_task`] and by
+    /// [`Self::recover`], so the two can never disagree about what a stored delete
+    /// looks like.
+    ///
+    /// Three things are checked before the snapshot is handed back, none of them
+    /// optional:
+    ///
+    ///  * `expected_request_id` must equal the stored `request_id` exactly -- an
+    ///    empty or different value is a different command, not a replay;
+    ///  * `expected_task_id`, when supplied, must equal the stored `task_id`;
+    ///  * the envelope's `task_id`/`status`/`revision` must agree with the
+    ///    snapshot it carries, because a response whose halves disagree describes no
+    ///    Task at all and must not be returned as if it did.
+    fn recover_delete(
+        &self,
+        record: &crate::core_loop::persistence::IdempotencyRecord,
+        expected_request_id: &str,
+        expected_task_id: Option<&str>,
+    ) -> Result<TaskCommandSuccess, TaskCommandError> {
+        let decoded = decode_delete_response(&record.response_json)?;
+
+        // The stored request id is the only thing tying the response to the
+        // command that produced it, so it is compared exactly. `decode_delete_response`
+        // has already refused an unsupported version and a foreign command identity.
+        if decoded.request_id != expected_request_id {
+            return Err(TaskCommandError::Persistence(format!(
+                "delete response belongs to request {:?}, not {:?}",
+                decoded.request_id, expected_request_id
+            )));
+        }
+
+        if let Some(expected) = expected_task_id {
+            if decoded.task_id != expected {
+                return Err(TaskCommandError::Persistence(format!(
+                    "delete response names task {} but the caller asked for {expected}",
+                    decoded.task_id
+                )));
+            }
+        }
+
+        // The envelope and the snapshot are written from the same row, so they must
+        // agree. A mismatch means the stored response was assembled wrong (or
+        // tampered with), and returning either half would misreport the deleted Task.
+        if decoded.snapshot.task_id != decoded.task_id {
+            return Err(TaskCommandError::Persistence(format!(
+                "delete response is internally inconsistent: envelope task_id {} vs snapshot {}",
+                decoded.task_id, decoded.snapshot.task_id
+            )));
+        }
+        if decoded.snapshot.status != decoded.status {
+            return Err(TaskCommandError::Persistence(format!(
+                "delete response is internally inconsistent: envelope status {} vs snapshot {}",
+                decoded.status, decoded.snapshot.status
+            )));
+        }
+        if decoded.snapshot.revision != decoded.revision {
+            return Err(TaskCommandError::Persistence(format!(
+                "delete response is internally inconsistent: envelope revision {} vs snapshot {}",
+                decoded.revision, decoded.snapshot.revision
+            )));
+        }
+
+        Ok(TaskCommandSuccess {
+            task: decoded.snapshot.into_state(),
+            revision: decoded.revision,
+            replayed: true,
+            response_json: record.response_json.clone(),
+        })
+    }
+
+
 
     #[allow(clippy::too_many_arguments)]
     fn create_task(
@@ -462,6 +874,7 @@ impl TaskCommandProcessor {
         run_id: &str,
         agent_id: &str,
         title: &str,
+        description: &str,
         provenance: &RuntimeProvenance,
         now_ms: u64,
     ) -> Result<TaskCommandSuccess, TaskCommandError> {
@@ -478,6 +891,11 @@ impl TaskCommandProcessor {
             "run_id": run_id,
             "agent_id": agent_id,
             "title": title,
+            // P1-3A-12: must match `payload_for` exactly. The stored idempotency
+            // fingerprint is computed from THIS payload, while a replay compares
+            // against `payload_for`'s reconstruction -- if the two disagree, an
+            // identical retry is rejected as a conflict instead of replayed.
+            "description": description,
             "provenance": serde_json::from_str::<Value>(&provenance_json)
                 .map_err(|error| TaskCommandError::InvalidCommand(error.to_string()))?,
         });
@@ -491,6 +909,7 @@ impl TaskCommandProcessor {
                 run_id: run_id.to_owned(),
                 agent_id: agent_id.to_owned(),
                 title: title.to_owned(),
+                description: description.to_owned(),
                 status: status_wire(TaskStatus::Queued).to_owned(),
                 provenance_json: provenance_json.clone(),
                 created_at_ms: now_ms,
@@ -598,6 +1017,7 @@ impl TaskCommandProcessor {
                 run_id: current.run_id.clone(),
                 agent_id: current.agent_id.clone(),
                 title: current.title.clone(),
+                description: current.description.clone(),
                 status: status_wire(target_status).to_owned(),
                 provenance_json: provenance_json.clone(),
                 created_at_ms: current.created_at_ms,
@@ -678,6 +1098,21 @@ impl TaskCommandProcessor {
         else {
             return Ok(None);
         };
+
+        // A DeleteTask response is a different shape from `TaskResponseV1`: it
+        // carries the snapshot itself, because the row it describes is gone. The
+        // two are distinguished by the stored `command` identity, which is the same
+        // value `CommandId` cannot give us -- `CommandId::of` always uses the Task
+        // scope, so the identity has to come from the stored record.
+        //
+        // Routing on identity means every delete response is decided by
+        // `recover_delete`, including the ones that turn out not to belong to this
+        // caller: a request-id mismatch is reported as exactly that, instead of
+        // falling through and surfacing as a confusing `TaskNotFound`.
+        if is_delete_response(&record) {
+            return Ok(Some(self.recover_delete(&record, id.request_id(), None)?));
+        }
+
         let decoded: TaskResponseV1 = serde_json::from_str(&record.response_json)
             .map_err(|error| TaskCommandError::Persistence(format!("response decode: {error}")))?;
         if decoded.schema_version != RESPONSE_SCHEMA {

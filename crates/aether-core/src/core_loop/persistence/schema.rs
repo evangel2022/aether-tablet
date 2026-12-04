@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 /// Highest schema version this build understands.
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 
 /// Maximum accepted event payload size in bytes.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 1_048_576;
@@ -390,6 +390,12 @@ pub struct TaskStateDraft {
     pub run_id: String,
     pub agent_id: String,
     pub title: String,
+    /// The user's free-text description of the Task (P1-3A-12).
+    ///
+    /// Empty is a legitimate value: a Task may be described by its title alone,
+    /// and rows that predate schema v9 also read back as empty. Never synthesise
+    /// content here -- an invented description would be fabricated user intent.
+    pub description: String,
     pub status: String,
     pub provenance_json: String,
     pub created_at_ms: u64,
@@ -496,6 +502,8 @@ pub struct TaskState {
     pub run_id: String,
     pub agent_id: String,
     pub title: String,
+    /// The user's free-text description, or empty when none was given (P1-3A-12).
+    pub description: String,
     pub status: String,
     pub provenance_json: String,
     pub created_at_ms: u64,
@@ -522,6 +530,8 @@ pub struct TaskQueryItem {
     pub run_id: String,
     pub agent_id: String,
     pub title: String,
+    /// The stored user description (P1-3A-12); empty when none was given.
+    pub description: String,
     pub status: String,
     pub provenance_json: String,
     pub created_at_ms: u64,

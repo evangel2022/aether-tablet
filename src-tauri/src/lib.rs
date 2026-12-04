@@ -26,6 +26,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+
+mod artifact_open;
+mod commands;
+mod credentials;
+mod data_dir;
+mod settings_store;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -66,16 +72,13 @@ const HOST_GRACEFUL_TIMEOUT: Duration = Duration::from_secs(10);
 /*  Paths                                                                    */
 /* ------------------------------------------------------------------------- */
 
-/// Preview data directory: `%LOCALAPPDATA%\Aether Tablet Preview`.
+/// The product data directory, migrating a preview directory on first run.
 ///
-/// This is deliberately a DIFFERENT directory from the product default
-/// (`%LOCALAPPDATA%\AetherOS\Core`), so a preview session can never read or
-/// write a real database. The Host creates it through its normal
-/// `initialize_system` path; this code never copies or edits a database.
-fn preview_data_dir() -> Result<PathBuf, String> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
-    Ok(PathBuf::from(local).join("Aether Tablet Preview"))
+/// `%LOCALAPPDATA%\AetherOS\AetherTablet` is the live location. A directory left
+/// by an earlier build (`Aether Tablet Preview`) is copied into it once, verified,
+/// and then left in place; see `data_dir` for why the copy is never a move.
+fn product_data_dir() -> Result<data_dir::DataDirs, String> {
+    data_dir::resolve_data_dirs()
 }
 
 /// Locate the built UI. Preference order:
@@ -118,7 +121,13 @@ fn ui_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // P1-7B-3: an installed bundle places `bundle.resources` under
+            // `resources/`, so the UI lives one level down. Checked before the flat
+            // layout because a directory install has no `<exe>/ui`.
+            candidates.push(dir.join("resources").join("ui"));
             candidates.push(dir.join("ui"));
+            // The portable folder layout from `build-distribution.ps1`.
+            candidates.push(dir.join("resources").join("ui").join("ui"));
         }
     }
     if let Some(root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
@@ -161,6 +170,10 @@ fn host_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // P1-7B-3: an installed bundle places `bundle.resources` beside the
+            // executable in a `resources/` directory. Checked first because that is
+            // the layout a user actually runs.
+            candidates.push(dir.join("resources").join("aether-core.exe"));
             candidates.push(dir.join("aether-core.exe"));
         }
     }
@@ -240,7 +253,7 @@ fn redact(line: &str) -> String {
 /// a logging failure must never take down the app.
 fn log_line(label: &str, text: &str) {
     use std::io::Write as _;
-    let Some(dir) = preview_data_dir().ok().map(|dir| dir.join("logs")) else {
+    let Some(dir) = product_data_dir().ok().map(|dirs| dirs.logs()) else {
         return;
     };
     if std::fs::create_dir_all(&dir).is_err() {
@@ -261,15 +274,35 @@ fn log_line(label: &str, text: &str) {
 
 /// Emit a diagnostic line to both the log file and stdout (when a console
 /// happens to be attached, e.g. when launched from a terminal for debugging).
+///
+/// # Why the write is fallible rather than `println!`
+///
+/// This binary is linked with the `windows` subsystem, so a normally launched
+/// instance has no console and its standard output handle is not usable. The
+/// `println!` macro treats that as an error it cannot handle and panics -- and a
+/// panic raised while a `#[tauri::command]` is running unwinds into the FFI
+/// boundary, which Rust turns into `abort()`. That is exactly what happened when
+/// a shell launch succeeded but its follow-up diagnostic line was printed: the
+/// file opened, the app then exited with `0xc0000409`
+/// (`FAST_FAIL_FATAL_APP_EXIT`).
+///
+/// A diagnostic line is not worth terminating the process over, so the write is
+/// attempted and its error discarded. The log file, which is opened separately,
+/// remains the durable record.
 fn report(label: &str, text: &str) {
     log_line(label, text);
-    println!("[{label}] {text}");
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "[{label}] {text}");
 }
 
 /// Emit an error diagnostic to the log file and stderr.
+///
+/// Fallible for the same reason as [`report`]: with no console attached the
+/// stderr handle is unusable too, and `eprintln!` would panic in a GUI process.
 fn report_err(label: &str, text: &str) {
     log_line(label, text);
-    eprintln!("[{label}] {text}");
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "[{label}] {text}");
 }
 
 /// Pipe a child stream into our stdout, one redacted line at a time.
@@ -348,6 +381,35 @@ fn start_host(data_dir: &Path) -> Result<HostProcess, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    // P1-7B: hand the Host the provider selection the settings screen stored.
+    //
+    // Only the three non-secret fields travel here. The key does NOT: it lives in
+    // `credentials.bin` under DPAPI, and the Host opens that file itself with the
+    // current Windows user's protection. A key in an environment block would be
+    // readable by every process of the same user; a key on a command line would be
+    // readable by more than that.
+    //
+    // Absent configuration sets nothing, so the Host keeps its own default rather
+    // than starting against an empty provider name.
+    let paths = commands::SettingsPaths {
+        data_dir: data_dir.to_path_buf(),
+    };
+    match commands::host_environment(&paths) {
+        Some(pairs) => {
+            for (name, value) in &pairs {
+                command.env(name, value);
+            }
+            report(
+                "desktop",
+                &format!("provider from settings: {}", pairs[0].1),
+            );
+        }
+        None => report(
+            "desktop",
+            "provider not configured yet; the Host will use its deterministic default",
+        ),
+    }
     // P0-7.6: the Host is a console-subsystem binary; without this it would open
     // its own black terminal window beside the app.
     #[cfg(windows)]
@@ -690,6 +752,13 @@ struct AppState {
     /// Bound UI port once the static server is listening.\r
     server: Mutex<Option<u16>>,
     server_shutdown: Arc<AtomicBool>,
+    /// P1-7B: where the settings commands read and write.
+    ///
+    /// Held here rather than looked up per command so every command resolves
+    /// the same directory the Host was started on -- a settings save must land in
+    /// the directory the running Host reads, not whatever the environment says
+    /// at call time.
+    settings: commands::SettingsPaths,
 }
 
 impl AppState {
@@ -755,9 +824,232 @@ fn report_startup_failure(_app: &tauri::AppHandle, message: &str) {
 /*  Entry point                                                              */
 /* ------------------------------------------------------------------------- */
 
+/* ------------------------------------------------------------------------- */
+/*  Settings commands                                                        */
+/* ------------------------------------------------------------------------- */
+
+/// The current provider selection and whether a key is stored.
+///
+/// Returns no secret: `hasApiKey` is the whole truth a renderer needs.
+#[tauri::command]
+fn get_provider_status(state: tauri::State<'_, AppState>) -> commands::ProviderStatus {
+    commands::status_of(&state.settings)
+}
+
+/// Persist the non-secret provider selection.
+#[tauri::command]
+fn save_provider_config(
+    state: tauri::State<'_, AppState>,
+    input: commands::ProviderConfigInput,
+) -> Result<commands::ProviderStatus, String> {
+    commands::save_config(&state.settings, input)
+}
+
+/// DPAPI-protect and store an API key.
+///
+/// The key crosses this boundary exactly once, on the way in. Nothing returns it.
+#[tauri::command]
+fn save_api_key(
+    state: tauri::State<'_, AppState>,
+    key: String,
+) -> Result<commands::ProviderStatus, String> {
+    commands::save_api_key(&state.settings, key)
+}
+
+/// Delete the stored key.
+#[tauri::command]
+fn clear_api_key(state: tauri::State<'_, AppState>) -> Result<commands::ProviderStatus, String> {
+    commands::clear_api_key(&state.settings)
+}
+
+/* ------------------------------------------------------------------------- */
+/*  Single instance                                                          */
+/* ------------------------------------------------------------------------- */
+
+/// A named mutex held for the whole process lifetime.
+///
+/// Windows releases the object when the last handle closes, which happens
+/// automatically when the process exits -- including on a crash. That is what
+/// makes this preferable to a lock file, which a killed process would leave
+/// behind and which every later launch would then have to reason about.
+///
+/// The name is derived from the product identifier rather than being a fixed
+/// global string, so this application cannot collide with an unrelated program
+/// that happened to pick the same name.
+struct SingleInstance {
+    #[cfg(windows)]
+    handle: *mut std::ffi::c_void,
+}
+
+// SAFETY: the handle is a kernel object owned solely by this struct and only
+// read by `Drop`. It is never sent between threads.
+#[cfg(windows)]
+unsafe impl Send for SingleInstance {}
+
+#[cfg(windows)]
+impl SingleInstance {
+    const MUTEX_NAME: &'static str = "Local\\com.aether.tablet.instance";
+
+    /// Try to become the only instance.
+    ///
+    /// `Ok(Some(_))` means this process now owns the name; the value must be kept
+    /// alive for the lifetime of the app. `Ok(None)` means another instance
+    /// already holds it.
+    fn acquire() -> Result<Option<Self>, String> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(
+                attributes: *mut std::ffi::c_void,
+                initial_owner: i32,
+                name: *const u16,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        let wide: Vec<u16> = Self::MUTEX_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err("could not create the single-instance mutex".to_owned());
+        }
+        // `ERROR_ALREADY_EXISTS` (183) is reported for a name that already had an
+        // object. Crucially it is reported *after* our own handle was created, so
+        // both handles must be closed or the name would outlive both processes.
+        let last_error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if last_error == 183 {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Ok(None);
+        }
+        Ok(Some(Self { handle }))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct SingleInstance;
+
+#[cfg(not(windows))]
+impl SingleInstance {
+    fn acquire() -> Result<Option<Self>, String> {
+        Ok(Some(Self))
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/*  Artifact open                                                            */
+/* ------------------------------------------------------------------------- */
+
+/// Open a delivered file with whatever program Windows associates with it.
+///
+/// The renderer fetches the bytes first, through the Host's own authenticated
+/// download route, and passes them here. This command therefore never resolves an
+/// artifact id, never reads the artifact store, and never accepts a path: it
+/// writes into a directory it chooses itself and hands that one path to the shell.
+#[tauri::command]
+fn open_artifact(
+    state: tauri::State<'_, AppState>,
+    filename: String,
+    bytes_base64: String,
+) -> Result<String, String> {
+    let bytes = decode_base64(&bytes_base64)?;
+    let dir = artifact_open::staging_dir(&state.settings.data_dir);
+    let path = artifact_open::write_and_open(&dir, &filename, &bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(path.display().to_string())
+}
+
+/// Decode standard base64 (RFC 4648 §4).
+///
+/// A local decoder because the shell has no base64 dependency and adding one for a
+/// single call site would enlarge the dependency surface for no benefit. Padding is
+/// optional: the renderer uses a data URL whose payload is padded, but a caller
+/// that omits it is still understood.
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let mut out = Vec::with_capacity(cleaned.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0_u32;
+    for byte in cleaned {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return Err("the file payload is not valid base64".to_owned()),
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/* ------------------------------------------------------------------------- */
+/*  Entry point                                                              */
+/* ------------------------------------------------------------------------- */
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // P1-7B-3: only one instance may own the data directory. A second launch must
+    // not race the first for the UI port or the Host's writer lock; it exits before
+    // starting anything.
+    let _instance = match SingleInstance::acquire() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => {
+            report_err(
+                "desktop",
+                "another Aether Tablet instance is already running; exiting",
+            );
+            return;
+        }
+        Err(message) => {
+            // A mutex failure is not a reason to refuse to start: the data
+            // directory's own writer lock still protects the database.
+            report_err("desktop", &format!("single-instance check failed: {message}"));
+            return;
+        }
+    };
+
     tauri::Builder::default()
+        // P1-7B: the only four commands the renderer may call. Everything else it
+        // needs travels over loopback HTTP under the Host's own authentication; see
+        // `commands` for why provider settings are the exception.
+        .invoke_handler(tauri::generate_handler![
+            get_provider_status,
+            save_provider_config,
+            save_api_key,
+            clear_api_key,
+            open_artifact,
+        ])
         .setup(|app| {
             // --- 1. UI build must exist -------------------------------------
             let ui_dir = match resolve_ui_dir() {
@@ -798,14 +1090,14 @@ pub fn run() {
             };
 
             // --- 3. Start the Host and wait for real readiness ---------------
-            let data_dir = match preview_data_dir() {
+            let data_dirs = match product_data_dir() {
                 Ok(dir) => dir,
                 Err(message) => {
                     report_startup_failure(app.handle(), &message);
                     return Ok(());
                 }
             };
-            let host = match start_host(&data_dir) {
+            let host = match start_host(&data_dirs.data) {
                 Ok(host) => host,
                 Err(message) => {
                     report_startup_failure(app.handle(), &message);
@@ -817,6 +1109,9 @@ pub fn run() {
                 host: Mutex::new(Some(host)),
                 server: Mutex::new(Some(server_port)),
                 server_shutdown,
+                settings: commands::SettingsPaths {
+                    data_dir: data_dirs.data.clone(),
+                },
             };
             app.manage(state);
 
@@ -829,7 +1124,31 @@ pub fn run() {
                 return Ok(());
             }
             report("desktop", &format!("host ready on port {host_port}"));
-            report("desktop", &format!("preview data dir: {}", data_dir.display()));
+            match &data_dirs.outcome {
+                data_dir::DataDirOutcome::Existing => {
+                    report("desktop", &format!("data dir: {}", data_dirs.data.display()));
+                }
+                data_dir::DataDirOutcome::CreatedEmpty => {
+                    report("desktop", &format!("data dir created: {}", data_dirs.data.display()));
+                }
+                data_dir::DataDirOutcome::Migrated { files } => {
+                    report(
+                        "desktop",
+                        &format!(
+                            "migrated {files} file(s) from the preview directory into {}",
+                            data_dirs.data.display()
+                        ),
+                    );
+                }
+                data_dir::DataDirOutcome::MigrationFailed(reason) => {
+                    // The destination is empty and usable, so the app starts; the
+                    // old data is still on disk and will be retried next launch.
+                    report_err(
+                        "desktop",
+                        &format!("preview migration failed ({reason}); starting with an empty data dir"),
+                    );
+                }
+            }
 
             let allowed = UI_ORIGIN.to_owned();
             // Navigation guard is attached to the BUILDER in Tauri v2: the
@@ -885,4 +1204,62 @@ pub fn run() {
 
     // Belt and braces: if the event loop returns for any reason, tear down.
     // (`AppState` is dropped with the app; this covers a clean run() return.)
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    /// The regression this file exists for: a diagnostic line must never be able
+    /// to terminate the process.
+    ///
+    /// `report` and `report_err` are called from the `#[tauri::command]` path. In a
+    /// `windows`-subsystem build there is no console, so the standard handles are
+    /// unusable; the previous `println!` panicked, the panic crossed the FFI
+    /// boundary, and the process aborted with `0xc0000409`. These calls must
+    /// return normally regardless of the handle state.
+    ///
+    /// The test cannot make a handle unusable on demand, so it asserts the weaker
+    /// but sufficient property: the functions complete without panicking for a
+    /// variety of inputs, including ones that would trip a formatter.
+    #[test]
+    fn report_never_panics() {
+        report("desktop", "a plain line");
+        report("desktop!", "a line with punctuation: {braces} and %s");
+        report("", "");
+        report("a-very-long-label-".repeat(40).as_str(), &"x".repeat(4096));
+    }
+
+    #[test]
+    fn report_err_never_panics() {
+        report_err("desktop!", "an error line");
+        report_err("desktop!", "with {braces} %s and unicode: 中文");
+        report_err("", "");
+    }
+
+    /// The log file is the durable record and must survive even when the console
+    /// handles do not. Writing through `report` must produce a line on disk.
+    #[test]
+    fn report_reaches_the_log_file() {
+        let marker = format!(
+            "fix003-report-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        report("desktop", &marker);
+
+        let Some(dirs) = product_data_dir().ok() else {
+            eprintln!("no data directory available; skipping the file assertion");
+            return;
+        };
+        let log = dirs.logs().join("desktop.log");
+        let Ok(contents) = std::fs::read_to_string(&log) else {
+            eprintln!("log file not readable; skipping the file assertion");
+            return;
+        };
+        assert!(contents.contains(&marker), "the marker was not logged");
+    }
 }

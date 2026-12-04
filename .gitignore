@@ -52,3 +52,9 @@ pnpm-debug.log*
 # P0-6.5-TAURI: Tauri desktop shell build output
 src-tauri/target/
 src-tauri/gen/
+
+# RELEASE-AUDIT-001: local artifacts that are not part of the source baseline
+/dist-desktop/
+/scripts/b2-5/__pycache__/
+/=ro
+/.uat/vite-preview.config.mjs

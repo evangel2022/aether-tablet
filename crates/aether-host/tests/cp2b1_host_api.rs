@@ -38,6 +38,7 @@ fn create(api: &CoreTaskApi, task_id: &str, key: &str) -> CommandOutcome {
         run_id: "run-1".to_owned(),
         agent_id: "agent-1".to_owned(),
         title: format!("Title {task_id}"),
+        description: String::new(),
         idempotency_key: key.to_owned(),
         request_id: format!("req-{key}"),
     })
@@ -304,6 +305,7 @@ fn cp2b1_shutdown_rejects_new_business_commands() {
         run_id: "run-1".to_owned(),
         agent_id: "agent-1".to_owned(),
         title: "Refused".to_owned(),
+        description: String::new(),
         idempotency_key: "after-key".to_owned(),
         request_id: "after-req".to_owned(),
     });
@@ -313,3 +315,181 @@ fn cp2b1_shutdown_rejects_new_business_commands() {
     );
     let _ = std::fs::remove_file(path);
 }
+
+/* -------------------------------------------------------------------------- */
+/*  P1-3A-12: the Task description crosses the host API boundary             */
+/* -------------------------------------------------------------------------- */
+//
+// The description must be *accepted* by the facade and *persisted*. It is read
+// back from the store directly rather than through `TaskView`: the view is the
+// wire contract for the UI, and widening it is a separate decision from making
+// the executor able to see the description. Widening it here would change an API
+// shape nothing in this phase needs.
+
+fn create_with_description(
+    api: &CoreTaskApi,
+    task_id: &str,
+    key: &str,
+    description: &str,
+) -> CommandOutcome {
+    api.create_task(TaskCreateRequest {
+        task_id: task_id.to_owned(),
+        run_id: format!("run-{task_id}"),
+        agent_id: "agent-1".to_owned(),
+        title: format!("Title {task_id}"),
+        description: description.to_owned(),
+        idempotency_key: key.to_owned(),
+        request_id: format!("req-{key}"),
+    })
+    .expect("create_task call")
+}
+
+#[test]
+fn cp2b1_a_description_is_persisted_for_a_created_task() {
+    let (core, path) = admitted_core("description");
+    let runtime = start_application_runtime(core);
+    let api = runtime.api();
+
+    let (tx, rx) = mpsc::channel();
+    let shutdown_api = api.clone();
+    let runner = std::thread::spawn(move || {
+        let report = runtime.run();
+        let _ = tx.send(report);
+    });
+
+    let started = Instant::now();
+    while !api.is_available() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "runtime never became available"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let body = "Explain the three checks for the local agent chain.";
+    create_with_description(&api, "task-desc", "key-desc", body);
+
+    assert!(shutdown_api.request_shutdown("test finished"));
+    let _ = rx.recv_timeout(Duration::from_secs(20));
+    runner.join().expect("runtime thread");
+
+    // Read the row after the runtime has closed, so no write is in flight.
+    let connection = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("read-only connection");
+    let (title, description): (String, String) = connection
+        .query_row(
+            "SELECT title, description FROM task_state WHERE task_id = ?1",
+            ["task-desc"],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the created Task row");
+    assert_eq!(title, "Title task-desc");
+    assert_eq!(
+        description, body,
+        "the description must be persisted, not dropped at the facade"
+    );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  P1-3A-12 phase 3: the description reads back through the API             */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn cp2b1_the_description_is_returned_by_a_task_query() {
+    let (core, _path) = admitted_core("desc-read");
+    let runtime = start_application_runtime(core);
+    let api = runtime.api();
+
+    let (tx, rx) = mpsc::channel();
+    let shutdown_api = api.clone();
+    let runner = std::thread::spawn(move || {
+        let report = runtime.run();
+        let _ = tx.send(report);
+    });
+
+    let started = Instant::now();
+    while !api.is_available() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "runtime never became available"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let body = "第一行\nSecond line\n第三行";
+    create_with_description(&api, "task-read", "key-read", body);
+
+    let fetched = api.get_task("task-read").expect("get_task");
+    assert_eq!(fetched.title, "Title task-read");
+    assert_eq!(
+        fetched.description, body,
+        "the query path must return the stored description"
+    );
+
+    assert!(shutdown_api.request_shutdown("done"));
+    let _ = rx.recv_timeout(Duration::from_secs(20));
+    runner.join().expect("runtime thread");
+}
+
+#[test]
+fn cp2b1_a_task_without_a_description_reads_back_empty() {
+    let (core, _path) = admitted_core("desc-empty");
+    let runtime = start_application_runtime(core);
+    let api = runtime.api();
+
+    let (tx, rx) = mpsc::channel();
+    let shutdown_api = api.clone();
+    let runner = std::thread::spawn(move || {
+        let report = runtime.run();
+        let _ = tx.send(report);
+    });
+
+    let started = Instant::now();
+    while !api.is_available() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    create_with_description(&api, "task-none", "key-none", "");
+
+    let fetched = api.get_task("task-none").expect("get_task");
+    assert_eq!(fetched.description, "", "an absent description stays empty");
+
+    assert!(shutdown_api.request_shutdown("done"));
+    let _ = rx.recv_timeout(Duration::from_secs(20));
+    runner.join().expect("runtime thread");
+}
+
+#[test]
+fn cp2b1_an_unknown_task_is_not_found() {
+    let (core, _path) = admitted_core("desc-missing");
+    let runtime = start_application_runtime(core);
+    let api = runtime.api();
+
+    let (tx, rx) = mpsc::channel();
+    let shutdown_api = api.clone();
+    let runner = std::thread::spawn(move || {
+        let report = runtime.run();
+        let _ = tx.send(report);
+    });
+
+    let started = Instant::now();
+    while !api.is_available() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let error = api.get_task("no-such-task").expect_err("must not exist");
+    assert!(
+        matches!(error, CoreApiError::TaskNotFound { .. }),
+        "an unknown task must be reported as not found, not as an empty one"
+    );
+
+    assert!(shutdown_api.request_shutdown("done"));
+    let _ = rx.recv_timeout(Duration::from_secs(20));
+    runner.join().expect("runtime thread");
+}
+

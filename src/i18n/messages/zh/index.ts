@@ -5,6 +5,7 @@ import shell from './shell';
 import home from './home';
 import command from './command';
 import assistant from './assistant';
+import chat from './chat';
 import agents from './agents';
 import tasks from './tasks';
 import apps from './apps';
@@ -20,6 +21,7 @@ export const zhCN = {
   ...home,
   ...command,
   ...assistant,
+  ...chat,
   ...agents,
   ...tasks,
   ...apps,

@@ -327,6 +327,7 @@ fn an_uncertain_attempt_stays_non_terminal_with_its_attempt() {
                     run_id: "run-1".to_owned(),
                     agent_id: "agent-1".to_owned(),
                     title: "task-1".to_owned(),
+                    description: String::new(),
                     status: "queued".to_owned(),
                     provenance_json: "{}".to_owned(),
                     created_at_ms: 1_000,
@@ -414,3 +415,95 @@ fn an_uncertain_attempt_stays_non_terminal_with_its_attempt() {
         .expect("recovery state");
     assert_eq!(recovery.as_deref(), Some("outcome_unknown"));
 }
+
+/* -------------------------------------------------------------------------- */
+/*  P1-3A-12 phase 2: v8 -> v9 adds the Task description                      */
+/* -------------------------------------------------------------------------- */
+
+#[test]
+fn a_real_v8_database_upgrades_to_v9_and_keeps_its_tasks() {
+    let path = unique_path("v8-to-v9");
+    {
+        let mut connection = Connection::open(&path).expect("open");
+        migrate_to_version(&mut connection, 8).expect("build v8");
+        connection
+            .execute(
+                "INSERT INTO task_state
+                    (task_id, run_id, agent_id, title, status, provenance_json,
+                     created_at_ms, updated_at_ms)
+                 VALUES ('task-old', 'run-old', 'agent-1', 'A pre-existing task',
+                         'queued', '{}', 1, 1)",
+                [],
+            )
+            .expect("seed a v8 task");
+    }
+
+    // Reopen through the real runner: this is the upgrade under test. The chain
+    // now continues past v8 all the way to the current version.
+    let store = Store::open(&path).expect("upgrade to the current version");
+    assert_eq!(
+        schema_version(&open_readonly(&path)).expect("version"),
+        CURRENT_SCHEMA_VERSION
+    );
+
+    // The old row survives, and its description is genuinely empty rather than
+    // invented: the column did not exist when the user created this Task.
+    let task = store.task_state("task-old").expect("read").expect("exists");
+    assert_eq!(task.title, "A pre-existing task");
+    assert_eq!(
+        task.description, "",
+        "a pre-existing Task must not acquire a fabricated description"
+    );
+    drop(store);
+}
+
+#[test]
+fn the_v9_upgrade_is_idempotent_on_reopen() {
+    let path = unique_path("v9-idempotent");
+    {
+        let mut connection = Connection::open(&path).expect("open");
+        migrate_to_version(&mut connection, 8).expect("build v8");
+    }
+    // First open applies v9.
+    drop(Store::open(&path).expect("first upgrade"));
+    // Second open must observe v9 already applied and change nothing.
+    let store = Store::open(&path).expect("second open");
+    let connection = open_readonly(&path);
+    assert_eq!(
+        schema_version(&connection).expect("version"),
+        CURRENT_SCHEMA_VERSION
+    );
+    let history: i64 = connection
+        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+        .expect("history count");
+    drop(store);
+    assert_eq!(
+        history,
+        i64::from(CURRENT_SCHEMA_VERSION),
+        "exactly one history row per applied migration"
+    );
+}
+
+#[test]
+fn a_description_written_after_the_upgrade_round_trips() {
+    let path = unique_path("v9-roundtrip");
+    {
+        let mut connection = Connection::open(&path).expect("open");
+        migrate_to_version(&mut connection, 8).expect("build v8");
+    }
+    let store = Store::open(&path).expect("upgrade");
+    Connection::open(&path)
+        .expect("writable connection")
+        .execute(
+            "INSERT INTO task_state
+                (task_id, run_id, agent_id, title, description, status,
+                 provenance_json, created_at_ms, updated_at_ms)
+             VALUES ('task-new', 'run-new', 'agent-1', 'New task', ?1, 'queued',
+                     '{}', 1, 1)",
+            rusqlite::params!["第一行\n第二行 with ASCII and 中文"],
+        )
+        .expect("insert with a description");
+    let task = store.task_state("task-new").expect("read").expect("exists");
+    assert_eq!(task.description, "第一行\n第二行 with ASCII and 中文");
+}
+

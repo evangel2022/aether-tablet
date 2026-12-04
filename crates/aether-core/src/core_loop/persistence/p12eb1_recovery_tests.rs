@@ -45,6 +45,7 @@ fn seed_task(store: &mut Store, task_id: &str) {
             run_id: "run-1".to_owned(),
             agent_id: "agent-1".to_owned(),
             title: task_id.to_owned(),
+            description: String::new(),
             status: "queued".to_owned(),
             provenance_json: "{}".to_owned(),
             created_at_ms: 1_000,
@@ -123,11 +124,17 @@ fn open_store(label: &str) -> (Store, PathBuf) {
 #[test]
 fn fresh_database_reaches_current_schema_version() {
     let (store, path) = open_store("fresh");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+    // The test asserts "a fresh database is at the current version", so it names
+    // the constant rather than a literal: a literal would have to be edited on
+    // every schema bump and would silently stop testing anything once forgotten.
     let version: i64 = inspect(&path)
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 8, "a fresh database is at schema version 8");
+    assert_eq!(
+        version,
+        i64::from(CURRENT_SCHEMA_VERSION),
+        "a fresh database is at the current schema version"
+    );
     drop(store);
 }
 
@@ -165,7 +172,11 @@ fn migration_is_not_reapplied_on_reopen() {
             row.get(0)
         })
         .expect("history count");
-    assert_eq!(history, 8, "exactly one history row per applied migration");
+    assert_eq!(
+        history,
+        i64::from(CURRENT_SCHEMA_VERSION),
+        "exactly one history row per applied migration"
+    );
     // The store is usable after reopen.
     seed_task(&mut reopened, "task-1");
     create_run(&mut reopened, "run-1", "task-1");

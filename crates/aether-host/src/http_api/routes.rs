@@ -130,10 +130,225 @@ impl ErrorKind {
     }
 }
 
+/* -------------------------------------------------------------------------- */
+/*  P1-5: conversation, message and artifact helpers                          */
+/* -------------------------------------------------------------------------- */
+
+/// Serialize a conversation view.
+fn conversation_json(view: &aether_core::host_api::ConversationView) -> Value {
+    json!({
+        "conversation_id": view.conversation_id,
+        "title": view.title,
+        "created_at_ms": view.created_at_ms,
+        "updated_at_ms": view.updated_at_ms,
+    })
+}
+
+/// P1-8-4: the response to a conversation delete.
+///
+/// `deleted: false` is the replay-safe "there was nothing there" answer: a delete
+/// of an absent conversation is a request whose goal already holds, so it is not a
+/// 404. The counters describe what the cascade removed and what it queued for the
+/// cleanup worker, and `request_id` echoes the caller's so a retry can be tied to
+/// the response it is replaying.
+fn conversation_delete_response(
+    report: &aether_core::ConversationDeleteReport,
+) -> HttpOutcome {
+    let deleted = !report.deleted_task_ids.is_empty()
+        || report.deleted_runs > 0
+        || report.deleted_results > 0
+        || report.deleted_recoveries > 0
+        || report.deleted_messages > 0
+        || report.deleted_artifacts > 0
+        || report.queued_cleanups > 0;
+    HttpOutcome::json(
+        200,
+        json!({
+            "outcome": "deleted",
+            "deleted": deleted,
+            "conversation_id": report.conversation_id,
+            "request_id": report.request_id,
+            "deleted_task_ids": report.deleted_task_ids,
+            "deleted_runs": report.deleted_runs,
+            "deleted_results": report.deleted_results,
+            "deleted_recoveries": report.deleted_recoveries,
+            "deleted_messages": report.deleted_messages,
+            "deleted_artifacts": report.deleted_artifacts,
+            "queued_cleanups": report.queued_cleanups,
+        }),
+    )
+}
+
+/// Serialize a message view.
+fn message_json(view: &aether_core::host_api::MessageView) -> Value {
+    json!({
+        "message_id": view.message_id,
+        "conversation_id": view.conversation_id,
+        "role": view.role,
+        "content": view.content,
+        "agent_run_id": view.agent_run_id,
+        "created_at_ms": view.created_at_ms,
+    })
+}
+
+/// Serialize an artifact view.
+///
+/// Deliberately omits `storage_key`: the key is the one server-side fact that
+/// keeps payload names unguessable, so it never crosses to a client. The
+/// download URL is derived from the artifact id instead.
+fn artifact_json(view: &aether_core::host_api::ArtifactView) -> Value {
+    json!({
+        "artifact_id": view.artifact_id,
+        "agent_run_id": view.agent_run_id,
+        "originating_message_id": view.originating_message_id,
+        "filename": view.filename,
+        "media_type": view.media_type,
+        "size_bytes": view.size_bytes,
+        "digest": view.digest,
+        "created_at_ms": view.created_at_ms,
+    })
+}
+
+/// Run one conversation command and return the conversation it produced.
+fn execute_conversation(
+    context: &HttpContext,
+    command: aether_core::ConversationCommand,
+) -> Result<aether_core::host_api::ConversationView, ErrorKind> {
+    match context.api.submit_conversation_command(command) {
+        Ok(aether_core::ConversationCommandSuccess::Conversation(view)) => {
+            Ok(aether_core::host_api::ConversationView::from(view))
+        }
+        Ok(other) => Err(ErrorKind::Core(aether_core::host_api::CoreApiError::ReadFailed(
+            format!("unexpected conversation command result: {other:?}"),
+        ))),
+        Err(error) => Err(ErrorKind::Core(error)),
+    }
+}
+
+/// Run one conversation command and return the message it produced.
+fn execute_message(
+    context: &HttpContext,
+    command: aether_core::ConversationCommand,
+) -> Result<aether_core::host_api::MessageView, ErrorKind> {
+    match context.api.submit_conversation_command(command) {
+        Ok(aether_core::ConversationCommandSuccess::Message(view)) => {
+            Ok(aether_core::host_api::MessageView::from(view))
+        }
+        Ok(other) => Err(ErrorKind::Core(aether_core::host_api::CoreApiError::ReadFailed(
+            format!("unexpected conversation command result: {other:?}"),
+        ))),
+        Err(error) => Err(ErrorKind::Core(error)),
+    }
+}
+
+/// Build the download response for one verified artifact.
+///
+/// The filename is sanitized again here even though the schema and the Core both
+/// refuse unsafe names: this is the last place before it becomes a header value,
+/// and a header containing a newline would be a response-splitting bug.
+/// Decode standard base64 (RFC 4648 §4) into bytes.
+///
+/// Deliberately local rather than a dependency: this is the only place the Host
+/// accepts opaque bytes from a client, so keeping the decoder here means the
+/// accepted alphabet and padding rules are visible next to the call site that
+/// enforces the size bound. Whitespace is rejected rather than skipped -- a body
+/// that needs cleaning up is a body this surface should not be guessing about.
+fn base64_decode(input: &str) -> Result<Vec<u8>, ()> {
+    fn value(byte: u8) -> Result<u8, ()> {
+        match byte {
+            b'A'..=b'Z' => Ok(byte - b'A'),
+            b'a'..=b'z' => Ok(byte - b'a' + 26),
+            b'0'..=b'9' => Ok(byte - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(()),
+        }
+    }
+
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let pad = match (chunk[2], chunk[3]) {
+            (b'=', b'=') => 2,
+            (_, b'=') => 1,
+            _ => 0,
+        };
+        let a = u32::from(value(chunk[0])?);
+        let b = u32::from(value(chunk[1])?);
+        let c = if pad == 2 { 0 } else { u32::from(value(chunk[2])?) };
+        let d = if pad >= 1 { 0 } else { u32::from(value(chunk[3])?) };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((triple >> 16) as u8);
+        if pad < 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(triple as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn artifact_download_outcome(
+    download: &aether_core::host_api::ArtifactDownload,
+) -> HttpOutcome {
+    let filename = if aether_core::api_is_safe_filename(&download.view.filename) {
+        download.view.filename.clone()
+    } else {
+        format!("artifact-{}", download.view.artifact_id)
+    };
+    // RFC 6266: an ASCII `filename` plus a UTF-8 `filename*` so a CJK name
+    // survives, and the fallback stays readable for a client that ignores it.
+    let ascii = filename
+        .chars()
+        .map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' { c } else { '_' })
+        .collect::<String>();
+    let encoded = filename
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect::<String>();
+    HttpOutcome {
+        status: 200,
+        headers: vec![
+            Header::from_bytes("Content-Type", download.view.media_type.as_str())
+                .expect("media type is stored ASCII"),
+            Header::from_bytes(
+                "Content-Disposition",
+                format!(
+                    "attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"
+                ),
+            )
+            .expect("disposition is ASCII"),
+            Header::from_bytes("Content-Length", download.bytes.len().to_string())
+                .expect("length is ASCII"),
+            Header::from_bytes("X-Content-Type-Options", "nosniff").expect("static header"),
+        ],
+        body: download.bytes.clone(),
+    }
+}
+
 fn core_status(error: &CoreApiError) -> u16 {
     match error {
         CoreApiError::InvalidRequest(_) => 400,
-        CoreApiError::TaskNotFound { .. } | CoreApiError::AgentRunNotFound { .. } => 404,
+        CoreApiError::TaskNotFound { .. }
+        | CoreApiError::AgentRunNotFound { .. }
+        | CoreApiError::ConversationNotFound { .. }
+        | CoreApiError::ArtifactNotFound { .. } => 404,
+        // P1-5: the artifact row is real but its bytes are gone or damaged.
+        // 410 rather than 404: the caller asked for something that should exist,
+        // and "gone" is the honest answer.
+        CoreApiError::ArtifactUnavailable { .. } => 410,
+        // P1-3A-3-B2: the run exists (or not) but offers no delivered result.
+        CoreApiError::AgentResultNotFound { .. } => 404,
         // P1-2D-B: the id belongs to another Task - a conflict, not a bad request.
         CoreApiError::AgentRunOwnershipConflict { .. }
         // P1-2E-B2-4B: the worker holds the attempt, or the decision clashes
@@ -159,6 +374,10 @@ fn core_code(error: &CoreApiError) -> &'static str {
         CoreApiError::InvalidRequest(_) => "INVALID_REQUEST",
         CoreApiError::TaskNotFound { .. } => "TASK_NOT_FOUND",
         CoreApiError::AgentRunNotFound { .. } => "AGENT_RUN_NOT_FOUND",
+        CoreApiError::ConversationNotFound { .. } => "CONVERSATION_NOT_FOUND",
+        CoreApiError::ArtifactNotFound { .. } => "ARTIFACT_NOT_FOUND",
+        CoreApiError::ArtifactUnavailable { .. } => "ARTIFACT_UNAVAILABLE",
+        CoreApiError::AgentResultNotFound { .. } => "AGENT_RESULT_NOT_FOUND",
         CoreApiError::AgentRunOwnershipConflict { .. } => "AGENT_RUN_OWNERSHIP_CONFLICT",
         CoreApiError::AgentRunWorkerActive { .. } => "AGENT_RUN_WORKER_ACTIVE",
         CoreApiError::AgentRunNotRecoverable { .. } => "AGENT_RUN_NOT_RECOVERABLE",
@@ -371,6 +590,19 @@ fn required_str(map: &Map<String, Value>, field: &str) -> Result<String, ErrorKi
     }
 }
 
+/// Read an optional string field.
+///
+/// Absent and `null` both mean "not supplied"; anything else that is not a
+/// string is rejected rather than coerced, so a client sending `{"description":
+/// 42}` is told its body is wrong instead of silently losing the value.
+fn optional_str(map: &Map<String, Value>, field: &str) -> Result<Option<String>, ErrorKind> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ErrorKind::InvalidBody),
+    }
+}
+
 fn required_u64(map: &Map<String, Value>, field: &str) -> Result<u64, ErrorKind> {
     match map.get(field) {
         Some(Value::Number(number)) => number.as_u64().ok_or(ErrorKind::MissingField),
@@ -385,6 +617,10 @@ fn parse_create_body(body: &[u8]) -> Result<TaskCreateRequest, ErrorKind> {
         run_id: required_str(&map, "run_id")?,
         agent_id: required_str(&map, "agent_id")?,
         title: required_str(&map, "title")?,
+        // P1-3A-12: optional by contract. An older client that does not send it
+        // is a Task described by its title alone, not an error -- the same shape
+        // the Core stores for rows created before schema v9.
+        description: optional_str(&map, "description")?.unwrap_or_default(),
         idempotency_key: required_str(&map, "idempotency_key")?,
         request_id: required_str(&map, "request_id")?,
     })
@@ -469,7 +705,7 @@ pub fn dispatch(
 
     if verb == "POST" && path == "/api/v1/bootstrap" {
         // P1-2E-B2-8.1-R1: admission, rotation and idle renewal form ONE
-        // critical section, held by the bootstrap limiter's guard.
+        // critical section, held by the bootstrap rotation lock.
         //
         // Linearization point: the moment `rotate` installs the new token while
         // this guard is held. Two concurrent bootstraps therefore serialise --
@@ -477,24 +713,32 @@ pub fn dispatch(
         // afterwards. Note that the ORDER OF RESPONSE ARRIVAL says nothing about
         // the rotation order: a client must not infer which token is live from
         // who answered first. The server state is the authority.
-        let Ok(mut limiter) = context.bootstrap.lock() else {
+        // The lock serialises rotation; it no longer counts requests. This is a
+        // single-user desktop process on loopback, so a rate limit only ever
+        // punished the legitimate user reloading the window.
+        let Ok(_rotation) = context.bootstrap.lock() else {
             return Err(ErrorKind::Internal);
         };
-        if !limiter.allow(std::time::Instant::now()) {
-            return Err(ErrorKind::RateLimited);
-        }
-        // Rotate BEFORE renewing: on entropy or lock failure this returns an
-        // error with the idle window and the token both untouched, so a failed
-        // bootstrap can never extend a session or resurrect an old credential.
-        let fresh = match context.token.rotate() {
+        // Hand out the token that is already live instead of rotating it.
+        //
+        // This process mints one token per lifetime and every page load asks for
+        // it. Rotating here made a plain reload invalidate the token a second
+        // window -- or the operator's own script -- was holding, which surfaced
+        // as `UNAUTHORIZED` for a session nobody had attacked. The token is still
+        // 256 bits from the OS CSPRNG, still compared in constant time, still
+        // dead when the process exits; only the per-request rotation is gone.
+        let current = match context.token.reveal_current() {
             Ok(token) => token,
+            // `reveal_current` never generates, so entropy cannot fail here; both
+            // arms are kept so a future change to the helper cannot silently
+            // turn a failure into a successful bootstrap.
             Err(RotationError::NoEntropy | RotationError::Poisoned) => {
                 return Err(ErrorKind::Internal)
             }
         };
         context.session.renew(std::time::Instant::now());
         // Only the NEW token is returned. There is no fallback path.
-        return Ok(bootstrap_response(fresh.reveal_to_bootstrap().to_owned()));
+        return Ok(bootstrap_response(current.reveal_to_bootstrap().to_owned()));
     }
 
     if verb == "POST" && path == "/api/v1/tasks" {
@@ -605,6 +849,25 @@ pub fn dispatch(
         if rest.contains('/') {
             return Err(ErrorKind::NotFound);
         }
+
+        // P1-8-4: DELETE /api/v1/tasks/{id}
+        //
+        // The body carries the same three fields every mutating Task route takes,
+        // because a delete is a revision-fenced command like the rest: the caller
+        // names the revision it believes the Task is at, its idempotency key and
+        // its request id. The handler does nothing but call the Core, which owns
+        // the worker-slot check and the cascade -- a Host that queried anything
+        // first would be a second opinion about whether the delete is safe.
+        if verb == "DELETE" {
+            let task_id = decode_task_id(rest)?;
+            let (revision, key, request_id) = parse_transition_body(body)?;
+            let outcome = context
+                .api
+                .delete_task(&task_id, revision, &key, &request_id)
+                .map_err(ErrorKind::Core)?;
+            return command_outcome_response(outcome, false);
+        }
+
         if verb != "GET" {
             return Err(ErrorKind::MethodNotAllowed);
         }
@@ -693,6 +956,351 @@ pub fn dispatch(
                 .submit_agent_run_for_execution(&agent_run_id, expected_revision)
                 .map_err(ErrorKind::Core)?;
             return Ok(HttpOutcome::json(200, agent_run_json(&run)));
+        }
+    }
+
+    // POST /api/v1/agent-runs/{id}/cancel
+    //
+    /* ---------------------------------------------------------------- */
+    /*  P1-5: conversations, messages and artifacts                      */
+    /* ---------------------------------------------------------------- */
+
+    // POST /api/v1/agent-runs/{id}/attach
+    //
+    // Binds a run to the conversation and the exact message that asked for it.
+    // The association is a column pair set at this moment; nothing downstream
+    // infers it from a timestamp or the text of a prompt. The Core command owns
+    // the rules (a run may not be re-homed, a message must belong to the
+    // conversation), so this handler only parses and forwards.
+    if let Some(raw_id) = path.strip_prefix("/api/v1/agent-runs/") {
+        if let Some(id_segment) = raw_id.strip_suffix("/attach") {
+            if verb != "POST" {
+                return Err(ErrorKind::MethodNotAllowed);
+            }
+            let agent_run_id = decode_agent_run_id(id_segment)?;
+            let map = parse_json_body(body)?;
+            let conversation_id = required_str(&map, "conversation_id")?;
+            let originating_message_id = optional_str(&map, "originating_message_id")?;
+            match context.api.submit_conversation_command(
+                aether_core::ConversationCommand::AttachRun {
+                    agent_run_id: agent_run_id.clone(),
+                    conversation_id: conversation_id.clone(),
+                    originating_message_id: originating_message_id.clone(),
+                },
+            ) {
+                Ok(_) => {
+                    return Ok(HttpOutcome::json(
+                        200,
+                        json!({
+                            "agent_run_id": agent_run_id,
+                            "conversation_id": conversation_id,
+                            "originating_message_id": originating_message_id,
+                        }),
+                    ))
+                }
+                Err(error) => return Err(ErrorKind::Core(error)),
+            }
+        }
+    }
+
+    // POST /api/v1/conversations/{id}/deliver
+    //
+    // Commits one delivery: the assistant message plus its files. Idempotent at
+    // the storage layer -- `messages_one_delivery_per_run` makes a second call
+    // for the same run return the rows that already exist instead of writing a
+    // second answer. The bytes never travel back: `storage_key` is server-side
+    // only and the response carries artifact metadata, addressed by id.
+    // GET /api/v1/conversations/{id}/artifacts
+    //
+    // Every file delivered into one conversation, each naming the message it came
+    // with. Read-only: this is what lets a chat re-open with its files still under
+    // the requests that produced them. The conversation is resolved first so an
+    // unknown id is a 404 rather than an empty list -- "this chat has no files"
+    // and "this chat does not exist" must not look the same to a client.
+    if let Some(rest) = path.strip_prefix("/api/v1/conversations/") {
+        if let Some(id_segment) = rest.strip_suffix("/artifacts") {
+            if verb != "GET" {
+                return Err(ErrorKind::MethodNotAllowed);
+            }
+            let conversation_id = decode_agent_run_id(id_segment)?;
+            let _ = context
+                .api
+                .get_conversation(&conversation_id)
+                .map_err(ErrorKind::Core)?;
+            let items = context
+                .api
+                .list_artifacts(&conversation_id)
+                .map_err(ErrorKind::Core)?;
+            return Ok(HttpOutcome::json(
+                200,
+                json!({
+                    "conversation_id": conversation_id,
+                    "items": items.iter().map(artifact_json).collect::<Vec<_>>(),
+                }),
+            ));
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/v1/conversations/") {
+        if let Some(id_segment) = rest.strip_suffix("/deliver") {
+            if verb != "POST" {
+                return Err(ErrorKind::MethodNotAllowed);
+            }
+            let conversation_id = decode_agent_run_id(id_segment)?;
+            let map = parse_json_body(body)?;
+            let agent_run_id = required_str(&map, "agent_run_id")?;
+            let message_id = required_str(&map, "message_id")?;
+            let content = optional_str(&map, "content")?.unwrap_or_default();
+
+            // Artifact payloads arrive base64-encoded: the body is JSON, so raw
+            // bytes would have to be escaped. Decoding here is the only place a
+            // client-supplied byte string enters the delivery path, and it is
+            // bounded before the Core sees it.
+            let mut artifacts = Vec::new();
+            if let Some(items) = map.get("artifacts") {
+                let Some(array) = items.as_array() else {
+                    return Err(ErrorKind::InvalidBody);
+                };
+                for item in array {
+                    let Some(record) = item.as_object() else {
+                        return Err(ErrorKind::InvalidBody);
+                    };
+                    let filename = required_str(record, "filename")?;
+                    let media_type = required_str(record, "media_type")?;
+                    let encoded = required_str(record, "content_base64")?;
+                    let Ok(bytes) = base64_decode(&encoded) else {
+                        return Err(ErrorKind::InvalidBody);
+                    };
+                    artifacts.push(aether_core::ArtifactPayload {
+                        filename,
+                        media_type,
+                        bytes,
+                    });
+                }
+            }
+
+            match context.api.submit_conversation_command(
+                aether_core::ConversationCommand::Deliver {
+                    draft: Box::new(aether_core::DeliveryDraft {
+                        message_id,
+                        conversation_id,
+                        agent_run_id,
+                        content,
+                        artifacts,
+                    }),
+                },
+            ) {
+                Ok(aether_core::ConversationCommandSuccess::Delivered(outcome)) => {
+                    return Ok(HttpOutcome::json(
+                        200,
+                        json!({
+                            "message": message_json(&aether_core::host_api::MessageView::from(
+                                outcome.message().clone(),
+                            )),
+                            "artifacts": outcome
+                                .artifacts()
+                                .iter()
+                                .map(|artifact| artifact_json(&aether_core::host_api::ArtifactView::from(artifact)))
+                                .collect::<Vec<_>>(),
+                            "already_delivered": !outcome.was_inserted(),
+                        }),
+                    ))
+                }
+                Ok(other) => {
+                    return Err(ErrorKind::Core(aether_core::host_api::CoreApiError::ReadFailed(
+                        format!("unexpected delivery result: {other:?}"),
+                    )))
+                }
+                Err(error) => return Err(ErrorKind::Core(error)),
+            }
+        }
+    }
+
+    // GET /api/v1/conversations
+    if verb == "GET" && path == "/api/v1/conversations" {
+        // `limit` is optional; an unparsable value simply means "use the default"
+        // rather than an error, because a bad query string is not worth failing a
+        // listing the user can still read.
+        let limit = url
+            .split_once('?')
+            .and_then(|(_, query)| {
+                query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("limit="))
+            })
+            .and_then(|raw| raw.parse::<u32>().ok());
+        let items = context.api.list_conversations(limit).map_err(ErrorKind::Core)?;
+        return Ok(HttpOutcome::json(
+            200,
+            json!({
+                "items": items.iter().map(conversation_json).collect::<Vec<_>>(),
+            }),
+        ));
+    }
+
+    // POST /api/v1/conversations
+    //
+    // The title is optional: a conversation exists from the moment a user types,
+    // which is before anything could summarise it.
+    if verb == "POST" && path == "/api/v1/conversations" {
+        let map = parse_json_body(body)?;
+        let conversation_id = required_str(&map, "conversation_id")?;
+        let title = map
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let created = execute_conversation(
+            context,
+            aether_core::ConversationCommand::CreateConversation {
+                conversation_id,
+                title,
+            },
+        )?;
+        return Ok(HttpOutcome::json(201, conversation_json(&created)));
+    }
+
+    // GET /api/v1/conversations/{id} and /messages
+    if let Some(rest) = path.strip_prefix("/api/v1/conversations/") {
+        if let Some(id_segment) = rest.strip_suffix("/messages") {
+            if verb == "GET" {
+                let conversation_id = decode_agent_run_id(id_segment)?;
+                // Tell "no such conversation" from "no messages" first: the message
+                // query itself cannot distinguish them.
+                let _ = context
+                    .api
+                    .get_conversation(&conversation_id)
+                    .map_err(ErrorKind::Core)?;
+                let items = context
+                    .api
+                    .list_messages(&conversation_id)
+                    .map_err(ErrorKind::Core)?;
+                return Ok(HttpOutcome::json(
+                    200,
+                    json!({
+                        "conversation_id": conversation_id,
+                        "items": items.iter().map(message_json).collect::<Vec<_>>(),
+                    }),
+                ));
+            }
+            if verb == "POST" {
+                let conversation_id = decode_agent_run_id(id_segment)?;
+                let map = parse_json_body(body)?;
+                let message_id = required_str(&map, "message_id")?;
+                let content = required_str(&map, "content")?;
+                let created = execute_message(
+                    context,
+                    aether_core::ConversationCommand::AppendUserMessage {
+                        message_id,
+                        conversation_id,
+                        content,
+                    },
+                )?;
+                return Ok(HttpOutcome::json(201, message_json(&created)));
+            }
+            return Err(ErrorKind::MethodNotAllowed);
+        }
+        if verb == "GET" {
+            let conversation_id = decode_agent_run_id(rest)?;
+            let conversation = context
+                .api
+                .get_conversation(&conversation_id)
+                .map_err(ErrorKind::Core)?;
+            return Ok(HttpOutcome::json(200, conversation_json(&conversation)));
+        }
+        // P1-8-4: DELETE /api/v1/conversations/{id}
+        //
+        // Conversations carry no revision, so the body names only the idempotency
+        // key and the request id. Everything that decides whether the delete is
+        // safe -- which Tasks this chat owns, whether any of them is still
+        // schedulable, whether a worker slot is held -- runs inside the one Core
+        // command. Splitting it into several reads here would open a window in
+        // which the scheduler could start an attempt.
+        if verb == "DELETE" {
+            let conversation_id = decode_agent_run_id(rest)?;
+            let map = parse_json_body(body)?;
+            let key = required_str(&map, "idempotency_key")?;
+            let request_id = required_str(&map, "request_id")?;
+            let report = context
+                .api
+                .delete_conversation(&conversation_id, &key, &request_id)
+                .map_err(ErrorKind::Core)?;
+            return Ok(conversation_delete_response(&report));
+        }
+        return Err(ErrorKind::MethodNotAllowed);
+    }
+
+    // GET /api/v1/artifacts/{id} and /download
+    if let Some(rest) = path.strip_prefix("/api/v1/artifacts/") {
+        if verb != "GET" {
+            return Err(ErrorKind::MethodNotAllowed);
+        }
+        if let Some(id_segment) = rest.strip_suffix("/download") {
+            let artifact_id = decode_agent_run_id(id_segment)?;
+            let download = context
+                .api
+                .read_artifact_bytes(&artifact_id)
+                .map_err(ErrorKind::Core)?;
+            return Ok(artifact_download_outcome(&download));
+        }
+        let artifact_id = decode_agent_run_id(rest)?;
+        let artifact = context
+            .api
+            .get_artifact(&artifact_id)
+            .map_err(ErrorKind::Core)?;
+        return Ok(HttpOutcome::json(200, artifact_json(&artifact)));
+    }
+
+    // P1-3A-7B-R2: record a cooperative cancellation request for one run.
+    //
+    // The handler decides nothing about status: it forwards the caller's revision
+    // expectation to the Core, which records the intent on the row. The Runtime
+    // observes that intent and signals the in-flight executor. Moving the run to
+    // `cancelled` is the attempt's own terminal outcome, committed by the Runtime
+    // — this route never writes a status.
+    //
+    // Declared before the plain detail route for the same reason `/result` is:
+    // that route would otherwise treat `/cancel` as part of the id.
+    if let Some(raw_id) = path.strip_prefix("/api/v1/agent-runs/") {
+        if let Some(id_segment) = raw_id.strip_suffix("/cancel") {
+            if verb != "POST" {
+                return Err(ErrorKind::MethodNotAllowed);
+            }
+            let agent_run_id = decode_agent_run_id(id_segment)?;
+            let expected_revision = parse_submit_body(body)?;
+            let run = context
+                .api
+                .request_agent_run_cancellation(&agent_run_id, expected_revision)
+                .map_err(ErrorKind::Core)?;
+            return Ok(HttpOutcome::json(200, agent_run_json(&run)));
+        }
+    }
+
+    // GET /api/v1/agent-runs/{id}/result
+    //
+    // P1-3A-3-B2: the delivered AgentResult of one run. Declared BEFORE the
+    // plain detail route below, which would otherwise swallow `/result` as part
+    // of the id and answer 404 AGENT_RUN_NOT_FOUND for a perfectly valid id.
+    if let Some(raw_id) = path.strip_prefix("/api/v1/agent-runs/") {
+        if let Some(id_segment) = raw_id.strip_suffix("/result") {
+            if verb != "GET" {
+                return Err(ErrorKind::MethodNotAllowed);
+            }
+            let agent_run_id = decode_agent_run_id(id_segment)?;
+            // A run that is missing entirely and a run with nothing delivered
+            // are different facts; only the latter is this endpoint's "no
+            // result". The Core call distinguishes them, so a typo in the id
+            // still reports AGENT_RUN_NOT_FOUND.
+            let result = context
+                .api
+                .agent_run_result(&agent_run_id)
+                .map_err(ErrorKind::Core)?;
+            let Some(result) = result else {
+                return Err(ErrorKind::Core(
+                    aether_core::host_api::CoreApiError::AgentResultNotFound { agent_run_id },
+                ));
+            };
+            return Ok(HttpOutcome::json(200, agent_result_json(&result)));
         }
     }
 
@@ -898,6 +1506,38 @@ fn agent_run_json(run: &aether_core::host_api::AgentRunView) -> Value {
     })
 }
 
+/// P1-3A-3-B2: one delivered AgentResult as JSON.
+///
+/// The content and its digest travel together so a client can recompute the
+/// digest instead of trusting the server. `model_id` is `null` for deterministic
+/// deliveries; the field is always present so a client never has to guess
+/// between absent and empty.
+fn agent_result_json(result: &aether_core::host_api::AgentResultView) -> Value {
+    json!({
+        "result_id": result.result_id,
+        "agent_run_id": result.agent_run_id,
+        "task_id": result.task_id,
+        "attempt_id": result.attempt_id,
+        "result_status": result.result_status,
+        "content_kind": result.content_kind,
+        "content": result.content,
+        "digest": result.digest,
+        "verification": result.verification,
+        "executor_kind": result.executor_kind,
+        "model_id": result.model_id,
+        // P1-3A-7C: where the content came from, exactly as stored.
+        //
+        // Emitted as the raw JSON **string** the runtime persisted, matching the
+        // convention every other opaque JSON column in this API follows
+        // (`metadata_json`, `evidence_json`). The server does not parse, reshape
+        // or re-serialise it: whatever the runtime wrote is what a client sees,
+        // so a value can never be altered in transit. A client that wants the
+        // fields parses it; one that does not is unaffected.
+        "provenance_json": result.provenance_json,
+        "created_at_ms": result.created_at_ms,
+    })
+}
+
 /// P1-2C: one AgentRun list as JSON.
 fn agent_run_list_json(list: &aether_core::host_api::AgentRunListView) -> Value {
     json!({
@@ -949,7 +1589,32 @@ fn preflight(path: &str) -> HttpOutcome {
             && (path.ends_with("/start")
                 || path.ends_with("/cancel")
                 || path.ends_with("/events")
-                || !path.trim_end_matches('/').split('/').nth(3).is_none()));
+                || !path.trim_end_matches('/').split('/').nth(3).is_none()))
+        // P1-3A-7B-R2: the AgentRun surface, including the new cancel route.
+        // Listed explicitly rather than by prefix so an unannounced sub-path
+        // still fails the preflight closed.
+        || (path.starts_with("/api/v1/agent-runs/")
+            && (path.ends_with("/submit")
+                || path.ends_with("/cancel")
+                || path.ends_with("/result")
+                || path.ends_with("/recovery")
+                || path.ends_with("/recovery-history")
+                || path.ends_with("/attach")
+                || path.trim_end_matches('/').split('/').nth(4).is_none()))
+        // P1-5: the conversation and artifact surfaces. Listed as explicit
+        // sub-paths for the same reason as the AgentRun block: an unannounced
+        // path must still fail the preflight closed.
+        || path == "/api/v1/conversations"
+        // `/api/v1/conversations/<id>` splits into 5 parts where the 5th is the
+        // id; `/api/v1/conversations/<id>/messages` has 6 with the 7th empty.
+        || (path.starts_with("/api/v1/conversations/")
+            && (path.ends_with("/messages")
+                || path.ends_with("/deliver")
+                || path.ends_with("/artifacts")
+                || path.trim_end_matches('/').split('/').count() == 5))
+        || (path.starts_with("/api/v1/artifacts/")
+            && (path.ends_with("/download")
+                || path.trim_end_matches('/').split('/').count() == 5));
     if !known {
         return error_response(&ErrorKind::NotFound);
     }

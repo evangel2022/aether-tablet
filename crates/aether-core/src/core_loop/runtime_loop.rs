@@ -29,7 +29,12 @@ use crate::core_loop::execution::{
     AgentExecutor, ClaimedAgentExecution, ClaimedExecution, DeterministicLocalExecutor,
     DispatchReport, ExecutionCommitOutcome, Executor, EXECUTION_CLAIM_LIMIT,
 };
+use crate::core_loop::cleanup_worker::{self, CleanupTask};
 use crate::core_loop::persistence::schema::{TaskPageQuery, TaskStatusFilter};
+use crate::core_loop::persistence::sqlite::{
+    claim_due, finish_done, finish_failed, requeue_expired_claim, DEFAULT_LEASE_MS,
+    MAX_CLEANUP_ATTEMPTS,
+};
 use crate::core_loop::task_command::{
     CommandOrigin, TaskCommand, TaskCommandError, TaskCommandProcessor, TaskCommandSuccess,
 };
@@ -47,11 +52,37 @@ pub const SCHEDULER_BATCH: u32 = 4;
 /// Coordinator.
 pub const EXECUTION_DRAIN_GRACE_MS: u64 = 2_000;
 
+/// P1-8-5-1-B1: how long the shutdown drain waits for the cleanup worker.
+///
+/// Same reasoning as `EXECUTION_DRAIN_GRACE_MS`: a thread parked in a system call
+/// cannot be interrupted, so the wait is a deadline. Shorter than the execution
+/// window because a single `remove_file` has far less to do than one agent attempt.
+pub const CLEANUP_DRAIN_GRACE_MS: u64 = 1_000;
+
 /// P1-2B: wall-clock budget handed to one AgentRun attempt.
 ///
 /// Bounds the deterministic pipeline so a stuck agent cannot hold the single
 /// worker thread indefinitely.
-pub const AGENT_EXECUTION_BUDGET_MS: u64 = 5_000;
+///
+/// P1-3A-13-FIX-002: raised from 5_000 ms.
+///
+/// This is a budget for a *single AgentExecution*, not for the application's
+/// lifetime: it is stamped onto `AgentExecutionRequest.deadline`, the executor
+/// clamps its provider timeout to it, and nothing else reads it. The previous
+/// 5 s value was chosen for the deterministic pipeline, which finishes in
+/// milliseconds, and it silently became a hard ceiling on the *model* call once
+/// a real provider was wired in: a short Chinese answer from DeepSeek takes
+/// roughly 8-20 s, so every real run failed with `agent.llm.request_timeout`
+/// while the network itself was healthy (measured: `HEAD api.deepseek.com`
+/// answered 401 in 248 ms).
+///
+/// 120 s covers a normal completion with headroom for a slow tail. It does NOT
+/// make the wait unbounded -- the executor still takes
+/// `min(gateway.request_timeout, deadline)`, and the gateway's default
+/// `request_timeout` is 60 s, so a real provider call is capped at 60 s and a
+/// hung connection still fails. Cancellation, the failure path and recovery are
+/// unchanged: they never consulted this constant.
+pub const AGENT_EXECUTION_BUDGET_MS: u64 = 120_000;
 
 /// P1-1F-R3: command-queue capacity for the owner-guarded worker.
 ///
@@ -69,6 +100,52 @@ pub struct SchedulerReport {
     pub skipped: u64,
     /// Genuine failures (unknown commit outcome, persistence errors).
     pub errors: u64,
+}
+
+/// P1-8-5: observation counters for the artifact cleanup worker.
+///
+/// Kept separate from [`DispatchReport`]: removing an orphan file is not a
+/// dispatch, and mixing the two would make "how many Task attempts ran" a number
+/// polluted by filesystem work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// Attempts this loop made (one per claimed row).
+    pub attempts: u64,
+    /// Rows marked `done` -- the key is gone.
+    pub deleted: u64,
+    /// Rows marked `failed`, now waiting for their backoff.
+    pub retried: u64,
+    /// Leases returned to the queue because their owner stopped answering.
+    pub reclaimed: u64,
+    /// Attempts that could not be claimed, finished, or fenced out.
+    pub errors: u64,
+}
+
+/// P1-8-5-1-B1: the cleanup attempt currently owned by the worker.
+///
+/// `attempts` is carried from the claim because the backoff depends on it, and the
+/// row is already `claimed` by the time the result arrives -- re-reading it would
+/// add a query for a value this loop already knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CleanupInFlight {
+    claim_id: i64,
+    claim_token: String,
+    attempts: i64,
+}
+
+/// P1-8-5: how long to wait before retrying a failed cleanup.
+///
+/// `attempts` is the value *after* the claim incremented it, so the first failure
+/// is attempt 1 and waits 1s. The sequence is 1s, 2s, 4s, 8s, 16s -- `2^(n-1)`
+/// seconds -- and it never exceeds the maximum attempt count, because the queue
+/// stops handing out rows at that point anyway.
+#[must_use]
+pub fn cleanup_backoff_ms(attempts: i64) -> i64 {
+    // A zero or negative count cannot come from a claim (which increments before
+    // reading), but a negative shift is undefined, so it is clamped rather than
+    // trusted.
+    let exponent = attempts.clamp(1, 16) as u32 - 1;
+    1_000_i64.saturating_mul(1_i64 << exponent)
 }
 
 /// Provenance stamped on scheduler-issued transitions.
@@ -146,6 +223,19 @@ impl fmt::Display for RuntimeRejection {
     }
 }
 
+/// P1-8-3: idempotency scope for conversation deletes.
+///
+/// Separate from the Task scope so the two command families can never collide on a
+/// key, and so a stored conversation delete is never decoded as a Task response.
+pub const CONVERSATION_DELETE_SCOPE: &str = "aether.conversation";
+
+/// P1-8-3: the identity recorded for a conversation delete.
+pub const CONVERSATION_DELETE_COMMAND_IDENTITY: &str = "aether.conversation.delete/v1";
+/// P1-8-3: internal markers carrying a typed refusal out of a `PersistenceError`
+/// transaction closure. Private to this module; never surfaced to a caller.
+const TASK_NOT_TERMINAL_PREFIX: &str = "p183:task_not_terminal|";
+const TASK_NOT_OWNED_PREFIX: &str = "p183:task_not_owned|";
+
 /// Internal runtime events. Business commands are deliberately absent: no
 /// Dispatch or Agent Runtime exists yet.
 #[derive(Debug)]
@@ -176,6 +266,21 @@ pub enum RuntimeCommand {
     Recover {
         id: CommandId,
         response: mpsc::Sender<Result<Option<TaskCommandSuccess>, TaskCommandError>>,
+    },
+    /// P1-5: a conversation/message command executed on the loop thread.
+    ///
+    /// Conversation writes go through the runtime for the same reason Task and
+    /// AgentRun writes do: the loop owns the Store, so it is the only place a
+    /// command can commit. Nothing here writes a run's status -- a delivery
+    /// records what the runtime already settled.
+    Conversation {
+        command: Box<crate::core_loop::conversation_command::ConversationCommand>,
+        response: mpsc::Sender<
+            Result<
+                crate::core_loop::conversation_command::ConversationCommandSuccess,
+                crate::core_loop::conversation_command::ConversationCommandError,
+            >,
+        >,
     },
     /// Request controlled shutdown of the loop.
     Shutdown { reason: String },
@@ -630,6 +735,14 @@ impl RuntimeHandle {
 /// Core runtime loop.
 pub struct RuntimeLoop {
     core: PersistentCore,
+    /// P1-5: where delivered payloads are written.
+    ///
+    /// A trait object rather than a concrete store: `aether-core` is a `core`
+    /// role crate with no filesystem capability, so the implementation lives in
+    /// the composition root. `None` means the runtime was built without delivery
+    /// support, in which case a `Deliver` command is refused rather than
+    /// silently committing metadata that points at no file.
+    artifact_store: Option<std::sync::Arc<dyn crate::core_loop::artifact_store::ArtifactStore>>,
     receiver: Receiver<RuntimeCommand>,
     handle: RuntimeHandle,
     queue: VecDeque<RuntimeCommand>,
@@ -677,6 +790,29 @@ pub struct RuntimeLoop {
     dispatch: DispatchReport,
     /// Accumulated queued-Task scheduler counters (observation only).
     scheduler: SchedulerReport,
+    /// P1-8-5: accumulated artifact cleanup counters (observation only).
+    ///
+    /// Separate from `dispatch` because cleanup is a different budget: a loop that
+    /// removed eleven orphan files has not dispatched anything.
+    cleanup: CleanupReport,
+    /// P1-8-5-1-B1: the thread that performs the actual file removals.
+    ///
+    /// `None` when the runtime was built without a delivery store, in which case
+    /// there is nothing to clean up either. The thread is the *only* caller of
+    /// `ArtifactStore::remove`; this loop never touches the filesystem.
+    cleanup_worker: Option<cleanup_worker::CleanupWorker>,
+    /// P1-8-5-1-B1: the cleanup attempt currently handed to the worker.
+    ///
+    /// Occupied from the successful dispatch until its result has been written to
+    /// the database -- not merely until the result arrives. Holding the slot is
+    /// what guarantees at most one claim is outstanding: a second `claim_due`
+    /// cannot happen while this is `Some`.
+    cleanup_in_flight: Option<CleanupInFlight>,
+    /// P1-8-5-1-B1: a cleanup worker that did not stop within the drain window.
+    ///
+    /// Retained rather than dropped so its liveness stays observable and `Drop`
+    /// makes one more bounded attempt to stop it.
+    abandoned_cleanup_worker: Option<cleanup_worker::CleanupWorker>,
     /// Recorded Store-close result of the shutdown sequence.
     shutdown_outcome: Option<ShutdownOutcome>,
     /// Test-only switch selecting the failing close path (feature gated).
@@ -733,6 +869,14 @@ fn release_pending(handle: &RuntimeHandle) {
         });
 }
 
+/// What a finishing attempt is allowed to settle against (P1-3A-24).
+///
+/// A committed `revision` plus the `target` status the settlement must use.
+struct SettlementTarget {
+    revision: u64,
+    target: aether_agent::AgentRunStatus,
+}
+
 impl RuntimeLoop {
     /// Create a runtime loop over an already-admitted `PersistentCore`.
     ///
@@ -783,6 +927,7 @@ impl RuntimeLoop {
         };
         Self {
             core,
+            artifact_store: None,
             receiver,
             handle,
             queue: VecDeque::with_capacity(RUNTIME_QUEUE_CAPACITY),
@@ -796,6 +941,10 @@ impl RuntimeLoop {
             abandoned_worker: None,
             dispatch: DispatchReport::default(),
             scheduler: SchedulerReport::default(),
+            cleanup: CleanupReport::default(),
+            cleanup_worker: None,
+            cleanup_in_flight: None,
+            abandoned_cleanup_worker: None,
             shutdown_outcome: None,
             #[cfg(feature = "test-close-failure")]
             fail_close_next: false,
@@ -973,7 +1122,20 @@ impl RuntimeLoop {
 
         // Oldest `ready` run first, so a stream of newly-ready runs cannot starve
         // an older one.
-        let candidate = {
+        //
+        // P1-3A-12: the candidate and its Task's title are read together, in one
+        // borrow, so the pair cannot describe two different Tasks. A run whose
+        // Task cannot be read is *not* dispatched: the executor needs a real
+        // title to prompt with, and there is deliberately no fallback to the id.
+        enum DispatchPick {
+            Ready {
+                run: aether_agent::AgentRun,
+                title: String,
+                description: String,
+            },
+            Unusable { run: aether_agent::AgentRun, reason: &'static str },
+        }
+        let picked = {
             let Some(store) = self.core.store_mut() else {
                 return;
             };
@@ -981,19 +1143,68 @@ impl RuntimeLoop {
                 .agent_runs_by_status(aether_agent::AgentRunStatus::Ready.as_str())
                 .ok()
                 .and_then(|runs| runs.into_iter().next())
+                .map(|run| {
+                    let task_id = run.task_id.clone();
+                    match store.task_state(&task_id) {
+                        Ok(Some(state)) if !state.title.trim().is_empty() => {
+                            DispatchPick::Ready {
+                                run,
+                                title: state.title,
+                                description: state.description,
+                            }
+                        }
+                        Ok(Some(_)) => DispatchPick::Unusable {
+                            run,
+                            reason: "task_title_empty",
+                        },
+                        Ok(None) => DispatchPick::Unusable {
+                            run,
+                            reason: "task_missing",
+                        },
+                        Err(_) => DispatchPick::Unusable {
+                            run,
+                            reason: "task_read_failed",
+                        },
+                    }
+                })
         };
-        let Some(candidate) = candidate else {
-            return;
+        let (candidate, task_title, task_description) = match picked {
+            None => return,
+            Some(DispatchPick::Ready {
+                run,
+                title,
+                description,
+            }) => (run, title, description),
+            Some(DispatchPick::Unusable { run, reason }) => {
+                // Nothing was executed, so the run must not sit in `ready`
+                // forever with no explanation. Fail it with a specific code
+                // using the existing revision-fenced dispatch-failure path.
+                self.dispatch.errors += 1;
+                eprintln!(
+                    "agent_run_dispatch_refused agent_run_id={} reason={}",
+                    run.agent_run_id, reason
+                );
+                self.fail_agent_run_unusable_task(&run, reason, now_ms);
+                return;
+            }
         };
 
         let claim = ClaimedAgentExecution {
             request: crate::core_loop::execution::AgentExecutionRequest {
                 agent_run_id: candidate.agent_run_id.clone(),
                 task_id: candidate.task_id.clone(),
+                task_title,
+                task_description,
                 expected_agent_run_revision: candidate.revision,
                 metadata_json: candidate.metadata_json.clone(),
                 deadline: Duration::from_millis(AGENT_EXECUTION_BUDGET_MS),
                 started_at_ms: now_ms,
+                // P1-3A-7B: the Runtime owns the cancellation signal. It starts
+                // false and this loop sets it when a cancellation request is
+                // observed for the in-flight run (see `observe_agent_cancellation`).
+                cancel: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    false,
+                ))),
             },
         };
 
@@ -1221,6 +1432,156 @@ impl RuntimeLoop {
         }
     }
 
+    /// P1-3A-12: fail a `ready` run whose Task cannot supply a usable title.
+    ///
+    /// The executor is handed a real title from the Task row, and there is no
+    /// sanctioned substitute: prompting a model about an opaque id is exactly the
+    /// defect this replaced. So when the Task is missing, its title is blank, or
+    /// the store read fails, the attempt is failed *before* any worker sees it —
+    /// no provider call happens, and the run records why.
+    ///
+    /// Unlike `fail_agent_run_dispatch_lost` the run has NOT been moved to
+    /// `running`, so the fence is the current revision rather than `+ 1`.
+    fn fail_agent_run_unusable_task(
+        &mut self,
+        run: &aether_agent::AgentRun,
+        reason: &'static str,
+        now_ms: u64,
+    ) -> bool {
+        let failure_code = format!("agent.task_context_unavailable.{reason}");
+        let command = crate::core_loop::agent_run::AgentRunCommand::Transition(
+            crate::core_loop::agent_run::AgentRunTransition {
+                agent_run_id: run.agent_run_id.clone(),
+                expected_revision: run.revision,
+                target: aether_agent::AgentRunStatus::Failed,
+                failure_code: Some(failure_code.clone()),
+                cancel_requested: false,
+                now_ms,
+                provenance_json: agent_provenance(),
+                attempt: crate::core_loop::agent_run::AttemptDirective::ClearIf(format!(
+                    "{}:{}",
+                    run.agent_run_id, run.revision
+                )),
+                result_json: None,
+                recovery_state: None,
+            },
+        );
+        let Some(store) = self.core.store_mut() else {
+            self.dispatch.errors += 1;
+            eprintln!(
+                "agent_run_task_context_failed agent_run_id={} reason=store_closed",
+                run.agent_run_id
+            );
+            return false;
+        };
+        match crate::core_loop::agent_run::AgentRunProcessor.execute(store, &command) {
+            Ok(_) => true,
+            Err(error) => {
+                self.dispatch.errors += 1;
+                eprintln!(
+                    "agent_run_task_context_rejected agent_run_id={} error={error}",
+                    run.agent_run_id
+                );
+                false
+            }
+        }
+    }
+
+    /// Decide which revision one finished attempt may settle against.
+    ///
+    /// P1-3A-24. Two shapes are accepted, and nothing else:
+    ///
+    /// * **Untouched** -- the row is still at `dispatch + 1`, the revision
+    ///   `mark_agent_run_running` wrote. The attempt settles at the requested
+    ///   target exactly as before.
+    ///
+    /// * **Cancelled while in flight** -- the row is at `dispatch + 2`, still
+    ///   `running`, still owned by this attempt, and `cancel_requested` is set.
+    ///   That extra revision can only have come from
+    ///   `AgentRunProcessor::request_cancellation`, which (see the lifecycle
+    ///   matrix) is the one command allowed to move a `running` run without
+    ///   ending it. The settlement must then be `cancelled`: the user asked for a
+    ///   stop and the executor agreed by reporting `Cancelled`. Accepting the
+    ///   new revision with any other target would let a stop be recorded as a
+    ///   success or an unrelated failure.
+    ///
+    /// Everything else is refused rather than guessed at:
+    ///
+    /// * a row that vanished, or is terminal, means this attempt is no longer
+    ///   the owner of that run;
+    /// * a revision beyond `+ 2` means some other writer moved it, and this
+    ///   attempt cannot prove what happened;
+    /// * `+ 2` without `cancel_requested` (or with a different status) is an
+    ///   unexplained jump.
+    ///
+    /// A refusal parks the attempt as `outcome_unknown` -- the same treatment a
+    /// rejected settlement already got -- but using the *current* revision so the
+    /// marker write cannot deadlock on the stale fence the way the old code did.
+    fn settlement_revision(
+        &mut self,
+        claim: &ClaimedAgentExecution,
+        requested: aether_agent::AgentRunStatus,
+    ) -> Option<SettlementTarget> {
+        let agent_run_id = claim.request.agent_run_id.clone();
+        let running_revision = claim.request.expected_agent_run_revision + 1;
+        let cancelled_revision = running_revision + 1;
+
+        let row = {
+            let Some(store) = self.core.store_mut() else {
+                eprintln!("agent_run_settle_lookup_failed agent_run_id={agent_run_id} reason=store_unavailable");
+                return None;
+            };
+            match store.agent_run(&agent_run_id) {
+                Ok(row) => row,
+                Err(error) => {
+                    eprintln!(
+                        "agent_run_settle_lookup_failed agent_run_id={agent_run_id} error={error}"
+                    );
+                    None?
+                }
+            }
+        };
+
+        let Some(row) = row else {
+            eprintln!("agent_run_settle_refused agent_run_id={agent_run_id} reason=missing");
+            return None;
+        };
+
+        // The attempt's own `running` row, untouched since dispatch.
+        if row.revision == running_revision {
+            if row.status != aether_agent::AgentRunStatus::Running {
+                eprintln!(
+                    "agent_run_settle_refused agent_run_id={agent_run_id} reason=status_moved status={}",
+                    row.status
+                );
+                return None;
+            }
+            return Some(SettlementTarget {
+                revision: running_revision,
+                target: requested,
+            });
+        }
+
+        // One further revision, still running, still ours, with a cancellation on
+        // record: the only legal explanation is a cooperative cancellation.
+        if row.revision == cancelled_revision
+            && row.status == aether_agent::AgentRunStatus::Running
+            && row.cancel_requested
+        {
+            return Some(SettlementTarget {
+                revision: cancelled_revision,
+                target: aether_agent::AgentRunStatus::Cancelled,
+            });
+        }
+
+        eprintln!(
+            "agent_run_settle_refused agent_run_id={agent_run_id} reason=unexpected_revision \
+             revision={} running_revision={running_revision} status={} cancel_requested={}",
+            row.revision, row.status, row.cancel_requested
+        );
+        None
+    }
+
     /// P1-2B: reap one finished agent attempt.
     fn finish_agent_attempt(
         &mut self,
@@ -1266,7 +1627,24 @@ impl RuntimeLoop {
             ),
         };
 
-        let expected = claim.request.expected_agent_run_revision + 1;
+        // P1-3A-24: settle against a revision this attempt can prove it owns.
+        //
+        // `claim.request.expected_agent_run_revision` is the dispatch-time
+        // snapshot and never changes, so `+ 1` is the revision `mark_agent_run_running`
+        // committed. That is the only value the old code used, which broke the moment
+        // anything else moved the row while the attempt was in flight: an HTTP cancel
+        // bumps the revision once more, the CAS against `+ 1` fails with a revision
+        // conflict, and the follow-up `outcome_unknown` write fails the same way --
+        // leaving the run `running` forever with no recovery marker.
+        //
+        // The fix is NOT "use whatever revision is current": that would discard the
+        // fence and let a stale attempt overwrite a state someone else moved. It
+        // reads the row and accepts exactly two shapes.
+        let Some(settlement) = self.settlement_revision(&claim, target) else {
+            return;
+        };
+        let expected = settlement.revision;
+        let target = settlement.target;
         // P1-2E-B2-2: an attempt identity reserved at dispatch is
         // `{run_id}:{revision}` for exactly this revision, so the transition into
         // `verifying` can name the attempt it closes.
@@ -1379,6 +1757,116 @@ impl RuntimeLoop {
                     "agent_run_complete_rejected agent_run_id={} error={error}",
                     claim.request.agent_run_id
                 );
+            } else {
+                // P1-6B: the run is `completed` and its text result is committed.
+                // Only now may any file it produced be stored: a delivery that
+                // happened before the completion would let a failed run leave a
+                // file behind, and the user would see an artifact for work that
+                // never finished.
+                self.deliver_attempt_files(&claim, record, now_ms);
+            }
+        }
+    }
+
+    /// P1-6B: hand an attempt's files to the conversation it answers.
+    ///
+    /// Runs only for a `Completed` record whose delivery carried files, and only
+    /// once the run has moved to `completed`. The order matters: the artifacts
+    /// are a *consequence* of the run succeeding, so nothing is stored before the
+    /// success is committed. A failed or cancelled attempt never reaches here and
+    /// therefore never leaves a file behind.
+    ///
+    /// Everything after this call is the existing delivery machinery --
+    /// `deliver_run_result` owns idempotency, the filename rule, the size bound,
+    /// the conversation-ownership check and the rollback of any payload it wrote
+    /// before failing. This function only decides *whether* to ask it, and it
+    /// asks with the run's own recorded conversation, so a delivery cannot be
+    /// aimed at a chat the run does not belong to.
+    ///
+    /// A failure is reported on stderr and swallowed: the run already completed
+    /// and its text result is committed, so a storage problem must not be turned
+    /// into "the run failed". It does mean the user sees the answer without the
+    /// files, which is the honest degradation -- the alternative would be a
+    /// completed-looking run with no trace of the file it promised.
+    fn deliver_attempt_files(
+        &mut self,
+        claim: &ClaimedAgentExecution,
+        record: &crate::core_loop::execution::AgentExecutionRecord,
+        now_ms: u64,
+    ) {
+        use crate::core_loop::execution::AgentExecutionOutcome;
+
+        if !matches!(record.outcome, AgentExecutionOutcome::Completed) {
+            return;
+        }
+        let Some(delivery) = record.delivery.as_ref() else {
+            return;
+        };
+        if delivery.artifacts.is_empty() {
+            return;
+        }
+
+        let run_id = claim.request.agent_run_id.clone();
+        let Some(store) = self.core.store_mut() else {
+            return;
+        };
+
+        // The conversation and the message this run answers were recorded when it
+        // was attached. Reading them back rather than accepting them from the
+        // record is what makes the association a persisted fact.
+        let binding = match store.agent_run_conversation(&run_id) {
+            Ok(binding) => binding,
+            Err(error) => {
+                eprintln!(
+                    "agent_run_file_delivery_skipped agent_run_id={run_id} reason={error}"
+                );
+                return;
+            }
+        };
+        let Some((Some(conversation_id), originating)) = binding else {
+            // A run that was never attached has no chat to deliver into. Its text
+            // result is still served by the AgentResult API; only the files need
+            // a conversation.
+            return;
+        };
+
+        let Some(artifact_store) = self.artifact_store.clone() else {
+            eprintln!(
+                "agent_run_file_delivery_skipped agent_run_id={run_id} reason=no_store"
+            );
+            return;
+        };
+
+        // A deterministic message id derived from the run: the schema allows one
+        // assistant message per run, so a retry of this same step finds the row it
+        // already wrote instead of creating a second answer.
+        let draft = crate::core_loop::conversation::DeliveryDraft {
+            message_id: format!("msg-files-{run_id}"),
+            conversation_id,
+            agent_run_id: run_id.clone(),
+            // The files ride with the text the run already produced, so the answer
+            // and its downloads stay one message. `content` is intentionally the
+            // same text the result row holds.
+            content: delivery.content.clone(),
+            artifacts: delivery
+                .artifacts
+                .iter()
+                .map(|artifact| crate::core_loop::conversation::ArtifactPayload {
+                    filename: artifact.filename.clone(),
+                    media_type: artifact.media_type.clone(),
+                    bytes: artifact.bytes.clone(),
+                })
+                .collect(),
+        };
+
+        let _ = originating;
+        let _ = now_ms;
+        match store.deliver_run_result(artifact_store.as_ref(), &draft) {
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!(
+                    "agent_run_file_delivery_failed agent_run_id={run_id} reason={error}"
+                );
             }
         }
     }
@@ -1399,20 +1887,68 @@ impl RuntimeLoop {
         if !matches!(record.outcome, AgentExecutionOutcome::Completed) {
             return None;
         }
-        // The provider decides the text; the runtime only decides where it goes.
-        let proposed = crate::core_loop::deterministic_delivery::deterministic_short_article(
-            &claim.request.task_id,
-        );
-        let content = proposed.content;
+
+        // P1-3A-4: the executor decides the content, the runtime only decides
+        // where it goes. A model-produced delivery arrives in the record; the
+        // legacy deterministic path has no delivery and falls back to its
+        // template, which is exactly what keeps the deterministic executor
+        // working unchanged.
+        let (content, content_kind, executor_kind, model_id, provenance_json) =
+            match record.delivery.as_ref() {
+                Some(delivery) => {
+                    let provenance = &delivery.provenance;
+                    (
+                        delivery.content.clone(),
+                        delivery.content_kind.to_owned(),
+                        provenance.executor_kind().to_owned(),
+                        provenance.model_id().map(str::to_owned),
+                        delivery_provenance_json(provenance),
+                    )
+                }
+                None => {
+                    let proposed =
+                        crate::core_loop::deterministic_delivery::deterministic_short_article(
+                            &claim.request.task_id,
+                        );
+                    let kind = self.agent_executor.as_ref().map_or(
+                        crate::core_loop::execution::EXECUTOR_KIND_DETERMINISTIC,
+                        |executor| executor.executor_kind(),
+                    );
+                    (
+                        proposed.content,
+                        proposed.content_kind.to_owned(),
+                        kind.to_owned(),
+                        None,
+                        format!(
+                            r#"{{"provider":"{}","stage":"finish"}}"#,
+                            crate::core_loop::deterministic_delivery::DETERMINISTIC_PROVIDER_ID
+                        ),
+                    )
+                }
+            };
+
+        if content.trim().is_empty() {
+            // An empty body is never a deliverable, whatever produced it.
+            return None;
+        }
+
         let digest = format!(
             "sha256:{}",
             crate::core_loop::persistence::hashing::sha256_hex(content.as_bytes())
         );
-        // Typed by the executor that actually ran, never inferred.
-        let executor_kind = self.agent_executor.as_ref().map_or(
-            crate::core_loop::execution::EXECUTOR_KIND_DETERMINISTIC,
-            |executor| executor.executor_kind(),
-        );
+
+        // P1-3A-4: the verification column records what the RUNTIME proved, not
+        // what the provider claimed. `verifies_cleanly` only proves the seven
+        // stages are present and in order with a successful outcome, so the
+        // honest value is `unverified`: the content passed structural checks and
+        // nothing more. A future, independent content verifier is what would
+        // justify `verified`.
+        let verification = "unverified";
+
+        // A truncated model answer is a partial delivery, not a complete one.
+        let truncated = record.notes.iter().any(|note| note == "output_truncated");
+        let result_status = if truncated { "partial" } else { "complete" };
+
         let attempt_id = format!(
             "{}:{}",
             claim.request.agent_run_id,
@@ -1425,20 +1961,17 @@ impl RuntimeLoop {
             content_digest: digest,
             content,
             attempt_id,
-            result_status: "complete".to_owned(),
-            content_kind: proposed.content_kind.to_owned(),
-            verification: "verified".to_owned(),
-            executor_kind: executor_kind.to_owned(),
-            model_id: None,
-            provenance_json: format!(
-                r#"{{"provider":"{}","stage":"finish"}}"#,
-                crate::core_loop::deterministic_delivery::DETERMINISTIC_PROVIDER_ID
-            ),
+            result_status: result_status.to_owned(),
+            content_kind,
+            verification: verification.to_owned(),
+            executor_kind,
+            model_id,
+            provenance_json,
             created_at_ms: now_ms,
             schema_version: 1,
         })
     }
-    /// P1-2E-B2-2-R1: record that an attempt ran but its outcome cannot be
+/// P1-2E-B2-2-R1: record that an attempt ran but its outcome cannot be
     /// represented.
     ///
     /// The executor has already executed, so the absence of an encodable record
@@ -1469,10 +2002,43 @@ impl RuntimeLoop {
         now_ms: u64,
         reason: &str,
     ) {
+        // P1-3A-24: fence on the row's *current* revision, not the dispatch
+        // snapshot. This method exists precisely because a commit was rejected --
+        // usually because something moved the revision -- so re-using the stale
+        // `+ 1` would have it fail for the identical reason and leave the attempt
+        // parked nowhere. That was the deadlock: `finish_agent_attempt` failed,
+        // then this failed, and the run stayed `running` with no marker at all.
+        //
+        // Reading first keeps the fence honest: the write is still a CAS, just
+        // against the revision observed immediately before it. A racing writer
+        // between the read and the write still wins and this still fails closed.
+        let expected_revision = {
+            let Some(store) = self.core.store_mut() else {
+                eprintln!("{reason}_lookup_failed agent_run_id={} reason=store_unavailable", claim.request.agent_run_id);
+                return;
+            };
+            match store.agent_run(&claim.request.agent_run_id) {
+                Ok(Some(row)) => row.revision,
+                Ok(None) => {
+                    eprintln!(
+                        "{reason}_rejected agent_run_id={} reason=missing",
+                        claim.request.agent_run_id
+                    );
+                    return;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "{reason}_lookup_failed agent_run_id={} error={error}",
+                        claim.request.agent_run_id
+                    );
+                    return;
+                }
+            }
+        };
         let transition = crate::core_loop::agent_run::AgentRunCommand::Transition(
             crate::core_loop::agent_run::AgentRunTransition {
                 agent_run_id: claim.request.agent_run_id.clone(),
-                expected_revision: claim.request.expected_agent_run_revision + 1,
+                expected_revision,
                 target: aether_agent::AgentRunStatus::Running,
                 failure_code: None,
                 cancel_requested: false,
@@ -1513,7 +2079,36 @@ impl RuntimeLoop {
         if is_current {
             self.agent_in_flight = None;
         }
-        let revision = claim.request.expected_agent_run_revision + 1;
+        // P1-3A-24: same correction as `mark_agent_attempt_outcome_unknown`.
+        // A panic is reported after the attempt ran, so the row may already have
+        // moved (a cancellation, for instance). Fencing on the dispatch snapshot
+        // would fail closed forever and leave the attempt unmarked; fencing on the
+        // revision read here keeps the CAS while letting the marker land.
+        let Some(revision) = ({
+            let Some(store) = self.core.store_mut() else {
+                eprintln!("agent_run_panic_finish_rejected agent_run_id={} reason=store_unavailable", claim.request.agent_run_id);
+                return;
+            };
+            match store.agent_run(&claim.request.agent_run_id) {
+                Ok(Some(row)) => Some(row.revision),
+                Ok(None) => {
+                    eprintln!(
+                        "agent_run_panic_finish_rejected agent_run_id={} reason=missing",
+                        claim.request.agent_run_id
+                    );
+                    None
+                }
+                Err(error) => {
+                    eprintln!(
+                        "agent_run_panic_finish_rejected agent_run_id={} error={error}",
+                        claim.request.agent_run_id
+                    );
+                    None
+                }
+            }
+        }) else {
+            return;
+        };
         let transition = crate::core_loop::agent_run::AgentRunCommand::Transition(
             crate::core_loop::agent_run::AgentRunTransition {
                 agent_run_id: claim.request.agent_run_id.clone(),
@@ -1543,7 +2138,422 @@ impl RuntimeLoop {
         }
     }
 
+    /// P1-3A-7B: turn a recorded cancellation request into a live signal.
+    ///
+    /// `AgentRunCommand::RequestCancellation` sets `cancel_requested` on the row
+    /// but by design does not move the status. This is the other half: when the
+    /// worker owns a run whose row says cancellation was requested, set the
+    /// flag the executor is polling.
+    ///
+    /// Called on every tick rather than once, because the request can arrive at
+    /// any time — including after the attempt already started.
+    ///
+    /// A row that is already `cancelled` needs nothing: either the attempt
+    /// finished cooperatively or it was terminal before dispatch.
+    fn observe_agent_cancellation(&mut self) {
+        let Some(claim) = self.agent_in_flight.as_ref() else {
+            return;
+        };
+        // Already signalled: nothing to do, and no need to touch the store.
+        if claim.request.is_cancelled() {
+            return;
+        }
+        let run_id = claim.request.agent_run_id.clone();
+
+        // A failed read is not fatal: the signal simply is not set this tick and
+        // the next tick tries again. Losing a tick delays cancellation, while
+        // treating a transient read error as "cancelled" would abort work the
+        // user never asked to stop.
+        let Some(store) = self.core.store_mut() else {
+            return;
+        };
+        let requested = store
+            .agent_run(&run_id)
+            .ok()
+            .and_then(|run| run.map(|run| run.cancel_requested))
+            .unwrap_or(false);
+        if !requested {
+            return;
+        }
+
+        if let Some(flag) = self
+            .agent_in_flight
+            .as_ref()
+            .and_then(|claim| claim.request.cancel.as_ref())
+        {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    /// P1-8-5-1-B1: run one artifact cleanup step, if anything is due.
+    ///
+    /// # Why this is split in two
+    ///
+    /// `ArtifactStore::remove` is a blocking system call. Running it here -- on
+    /// the loop thread -- meant a slow removal (network share, real-time
+    /// antivirus, a faulty disk) stalled every command, the agent dispatch, the
+    /// tick schedule and shutdown. So the *work* moved to
+    /// [`cleanup_worker::CleanupWorker`], and what remains on this thread is only
+    /// bookkeeping: it never calls `remove` and never waits on the filesystem.
+    ///
+    /// # The two halves
+    ///
+    /// 1. [`Self::reap_cleanup_events`] -- apply whatever the worker finished,
+    ///    then release the claim slot. Reaping first is deliberate: until the
+    ///    result is persisted the slot stays occupied, so this is what makes room
+    ///    for the next task.
+    /// 2. [`Self::offer_cleanup_task`] -- take a `Ready` permit, and only if one
+    ///    is actually held, claim a row and hand it over.
+    ///
+    /// # Why the order of the handshake matters
+    ///
+    /// The permit is acquired **before** the claim, not after. Acquiring it after
+    /// would mean claiming a row and then discovering the worker is busy -- and a
+    /// claim nobody can act on is a lease burning down for no reason. With the
+    /// permit first there is no window in which a row is `claimed` with no worker
+    /// to remove its file: either the permit is held (so the task is dispatched in
+    /// the same call) or no row is claimed at all.
+    ///
+    /// # Lease recovery
+    ///
+    /// `requeue_expired_claim` runs every tick. Without it a claim whose owner
+    /// died -- crashed, killed, or stuck past its window -- would sit `claimed`
+    /// forever and the file it named would never be looked at again.
+    fn run_cleanup_tick(&mut self, now_ms: u64) {
+        self.reap_cleanup_events(now_ms);
+        self.offer_cleanup_task(now_ms);
+    }
+
+    /// Apply every completed cleanup the worker has reported, then free the slot.
+    ///
+    /// This is also the shutdown drain path: results that arrive while the loop is
+    /// stopping must be written, otherwise a removal that genuinely succeeded would
+    /// be recorded as nothing and retried after a lease expiry.
+    fn reap_cleanup_events(&mut self, now_ms: u64) {
+        let Some(worker) = self.cleanup_worker.as_mut() else {
+            return;
+        };
+        let events = worker.drain_events();
+        if events.is_empty() {
+            return;
+        }
+        let Some(claim) = self.cleanup_in_flight.clone() else {
+            // A result with no claim: the worker outlived a slot reset (shutdown
+            // path). Its row is still fenced by the token, so writing it would be
+            // safe -- but there is no token to write with, and the lease recovery
+            // will converge the row. Nothing to do.
+            return;
+        };
+        for event in events {
+            let (claim_id, token, outcome) = match event {
+                cleanup_worker::CleanupEvent::Finished(result) => {
+                    let CleanupTask {
+                        claim_id,
+                        claim_token,
+                        storage_key: _,
+                    } = CleanupTask {
+                        claim_id: result.claim_id,
+                        claim_token: result.claim_token.clone(),
+                        storage_key: String::new(),
+                    };
+                    (claim_id, claim_token, result.outcome)
+                }
+                cleanup_worker::CleanupEvent::Panicked {
+                    claim_id,
+                    claim_token,
+                } => (
+                    claim_id,
+                    claim_token,
+                    Err("cleanup worker panicked".to_owned()),
+                ),
+                // An idle worker; nothing to apply.
+                cleanup_worker::CleanupEvent::Ready => continue,
+            };
+            if claim_id != claim.claim_id || token != claim.claim_token {
+                // A result for a different attempt. The fence would refuse it
+                // anyway; skipping here keeps the log honest about why.
+                eprintln!(
+                    "cleanup_result_mismatch expected_id={} got_id={} expected_token={} got_token={}",
+                    claim.claim_id, claim_id, claim.claim_token, token
+                );
+                continue;
+            }
+            self.apply_cleanup_result(claim_id, &token, outcome, now_ms);
+            self.cleanup_in_flight = None;
+        }
+    }
+
+    /// Claim one due row and hand it to the worker, if the worker is free.
+    ///
+    /// Returns without touching the queue when no permit is available, so a slow
+    /// removal delays the queue rather than growing it.
+    fn offer_cleanup_task(&mut self, now_ms: u64) {
+        if self.cleanup_in_flight.is_some() {
+            // The slot is occupied until the result is persisted. Claiming now
+            // would put a second lease on the clock with nobody to serve it.
+            return;
+        }
+        // A store that is closing has nothing to clean up: the next process start
+        // finds the same rows.
+        if self.core.business_admission().is_err() {
+            return;
+        }
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        if now <= 0 {
+            return;
+        }
+
+        // --- 1. Reclaim abandoned leases ------------------------------------
+        if let Some(store) = self.core.store_mut() {
+            if let Ok(count) = requeue_expired_claim(store, now, DEFAULT_LEASE_MS) {
+                if count > 0 {
+                    self.cleanup.reclaimed += u64::try_from(count).unwrap_or(0);
+                }
+            }
+        }
+
+        // --- 2. Take a permit BEFORE claiming -------------------------------
+        //
+        // The worker only offers `Ready` when it is parked in `recv`, so holding
+        // the permit proves the dispatch below cannot queue behind an earlier
+        // removal. That is what makes capacity-zero safe here.
+        let Some(permit) = self
+            .cleanup_worker
+            .as_mut()
+            .and_then(cleanup_worker::CleanupWorker::try_acquire_ready)
+        else {
+            if let Some(worker) = self.cleanup_worker.as_ref() {
+                worker.note_deferred();
+            }
+            return;
+        };
+
+        // --- 3. Claim exactly one row ---------------------------------------
+        let token = cleanup_worker::mint_cleanup_token(now_ms);
+        let claim = {
+            let Some(store) = self.core.store_mut() else {
+                permit.release();
+                return;
+            };
+            match claim_due(store, now, DEFAULT_LEASE_MS, &token) {
+                Ok(Some(item)) => item,
+                Ok(None) => {
+                    // Nothing due; give the permit back.
+                    permit.release();
+                    return;
+                }
+                Err(error) => {
+                    permit.release();
+                    self.cleanup.errors += 1;
+                    eprintln!("cleanup_claim_failed error={error} elapsed_ms={now_ms}");
+                    return;
+                }
+            }
+        };
+
+        // --- 4. Hand it over ------------------------------------------------
+        //
+        // The claim exists before this point, so a dispatch failure would strand
+        // it until the lease expired. That is why dispatch failure is handled
+        // explicitly: the row is released through the same persisted protocol
+        // rather than being dropped on the floor.
+        let task = CleanupTask::from_claim(&claim, &token);
+        match permit.dispatch(task) {
+            Ok(()) => {
+                if let Some(worker) = self.cleanup_worker.as_ref() {
+                    worker.note_dispatched();
+                }
+                self.cleanup.attempts += 1;
+                self.cleanup_in_flight = Some(CleanupInFlight {
+                    claim_id: claim.cleanup_id,
+                    claim_token: token,
+                    attempts: claim.attempts,
+                });
+            }
+            Err(dispatch) => {
+                // Never lose the row: record the attempt as failed so it comes
+                // back through the normal backoff path.
+                self.cleanup.errors += 1;
+                eprintln!(
+                    "cleanup_dispatch_failed claim_id={} error={dispatch:?}",
+                    claim.cleanup_id
+                );
+                self.apply_cleanup_result(
+                    claim.cleanup_id,
+                    &token,
+                    Err(format!("dispatch failed: {dispatch:?}")),
+                    now_ms,
+                );
+            }
+        }
+    }
+
+    /// Write one attempt's outcome, fenced on the token that claimed it.
+    fn apply_cleanup_result(
+        &mut self,
+        claim_id: i64,
+        token: &str,
+        outcome: Result<(), String>,
+        now_ms: u64,
+    ) {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let attempts = self
+            .cleanup_in_flight
+            .as_ref()
+            .filter(|claim| claim.claim_id == claim_id)
+            .map_or(1, |claim| claim.attempts);
+        let Some(store) = self.core.store_mut() else {
+            return;
+        };
+        match outcome {
+            Ok(()) => {
+                // `NotFound` inside `remove` already counts as success: the key is
+                // gone, which is what the caller wanted. Recording `done` is not a
+                // claim that this call deleted anything.
+                match finish_done(store, claim_id, token, now) {
+                    Ok(()) => self.cleanup.deleted += 1,
+                    Err(error) => {
+                        self.cleanup.errors += 1;
+                        eprintln!("cleanup_finish_failed claim_id={claim_id} error={error}");
+                    }
+                }
+            }
+            Err(message) => {
+                let backoff = cleanup_backoff_ms(attempts);
+                let next = now.saturating_add(backoff);
+                match finish_failed(store, claim_id, token, &message, next, now) {
+                    Ok(()) => self.cleanup.retried += 1,
+                    Err(fence) => {
+                        // The lease was taken over, so this attempt no longer owns
+                        // the row. The fence is what refused the write.
+                        self.cleanup.errors += 1;
+                        eprintln!(
+                            "cleanup_fence_rejected claim_id={claim_id} error={fence}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ask the cleanup worker to stop and collect whatever it finished.
+    ///
+    /// Bounded by `CLEANUP_DRAIN_GRACE_MS`, like the execution worker's drain: a
+    /// thread parked in a system call cannot be interrupted, so the window is a
+    /// deadline, not a promise. A thread that does not stop is kept in
+    /// `abandoned_cleanup_worker` (never dropped detached) and its late result is
+    /// dropped when the event channel closes; the row stays `claimed` and the
+    /// lease recovery converges it on the next start.
+    fn drain_cleanup_worker(&mut self) {
+        let Some(mut worker) = self.cleanup_worker.take() else {
+            return;
+        };
+        worker.request_shutdown();
+
+        let grace = Duration::from_millis(CLEANUP_DRAIN_GRACE_MS);
+        let deadline = Instant::now() + grace;
+        loop {
+            match worker.recv_timeout(Duration::from_millis(10)) {
+                Ok(event) => {
+                    self.apply_cleanup_event_now(event);
+                    if self.cleanup_in_flight.is_none() && worker.is_alive() == false {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline || worker.join_within(Duration::ZERO) {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+
+        let joined = worker.join_within(Duration::from_millis(1));
+        if !joined {
+            eprintln!(
+                "cleanup_worker_drain_timeout grace_ms={}",
+                CLEANUP_DRAIN_GRACE_MS
+            );
+            self.abandoned_cleanup_worker = Some(worker);
+        }
+        // Any claim still in flight stays `claimed` in the database: the lease is
+        // the durable record of it, and recovery reads that, not this field.
+        if self.cleanup_in_flight.is_some() {
+            eprintln!(
+                "cleanup_drain_unfinished claim_id={}",
+                self.cleanup_in_flight
+                    .as_ref()
+                    .map_or(-1, |claim| claim.claim_id)
+            );
+            self.cleanup_in_flight = None;
+        }
+    }
+
+    /// Apply one event during the shutdown drain (no batching, no deferral).
+    fn apply_cleanup_event_now(&mut self, event: cleanup_worker::CleanupEvent) {
+        let now_ms = now_ms_now();
+        let Some(claim) = self.cleanup_in_flight.clone() else {
+            return;
+        };
+        match event {
+            cleanup_worker::CleanupEvent::Finished(result) => {
+                if result.claim_id != claim.claim_id || result.claim_token != claim.claim_token {
+                    eprintln!(
+                        "cleanup_result_mismatch expected_id={} got_id={}",
+                        claim.claim_id, result.claim_id
+                    );
+                    return;
+                }
+                self.apply_cleanup_result(
+                    result.claim_id,
+                    &result.claim_token,
+                    result.outcome,
+                    now_ms,
+                );
+                self.cleanup_in_flight = None;
+            }
+            cleanup_worker::CleanupEvent::Panicked {
+                claim_id,
+                claim_token,
+            } => {
+                if claim_id != claim.claim_id || claim_token != claim.claim_token {
+                    return;
+                }
+                self.apply_cleanup_result(
+                    claim_id,
+                    &claim_token,
+                    Err("cleanup worker panicked".to_owned()),
+                    now_ms,
+                );
+                self.cleanup_in_flight = None;
+            }
+            cleanup_worker::CleanupEvent::Ready => {}
+        }
+    }
+
+
     fn dispatch_execution(&mut self, now_ms: u64) {
+        // P1-8-5: drain at most one artifact cleanup first.
+        //
+        // It runs before everything else on the tick for two reasons. It has to run
+        // on *every* tick, including the idle timeout one, because a deleted file
+        // has no other event that would come back for it -- and it must not be
+        // starved by agent work, which is exactly what would happen if it were
+        // placed after the guards below (`agent_in_flight`, `in_flight`, a missing
+        // worker, a missing executor). Doing it first also means a busy Agent never
+        // delays a file cleanup behind an arbitrarily long model call.
+        //
+        // It is bounded: one row per tick, and it never blocks on the filesystem
+        // beyond a single `remove_file`.
+        self.run_cleanup_tick(now_ms);
+
+        // P1-3A-7B: propagate a cancellation request to the attempt the worker is
+        // currently running, BEFORE anything else on this tick. The executor reads
+        // the same flag, so this is what actually stops a provider call waiting.
+        self.observe_agent_cancellation();
         // P1-2B: the agent channel rides on the same tick as the Task channel.
         self.dispatch_agent_run(now_ms);
         if self.worker.is_some() {
@@ -1671,6 +2681,34 @@ impl RuntimeLoop {
     /// production can never swap in a non-deterministic executor.
     #[cfg(any(test, feature = "agent-executor-injection"))]
     pub fn set_agent_executor_for_test(
+        &mut self,
+        executor: Box<dyn crate::core_loop::execution::AgentExecutor>,
+    ) {
+        assert!(
+            self.worker.is_none(),
+            "the agent executor must be installed before the worker starts"
+        );
+        self.agent_executor = Some(executor);
+    }
+
+    /// P1-3A-6: install an agent execution strategy from a sibling module.
+    ///
+    /// [`Self::set_agent_executor_for_test`] exists only under `cfg(test)` and
+    /// the injection feature, so the production entry point cannot use it. This
+    /// is the same operation, compiled unconditionally and scoped to the crate.
+    ///
+    /// `pub(crate)` is deliberate: `aether-host` must not be able to reach this.
+    /// Its single caller is
+    /// [`persistent_core::start_application_runtime_with_agent_executor`], which
+    /// keeps the ordering invariants (recovery first, then strategy, then worker)
+    /// in one place. Nothing about `RuntimeLoop` becomes public API, and the
+    /// test-only setter above is left exactly as it was.
+    ///
+    /// # Panics
+    /// If the worker is already running. `enable_execution_worker` moves an
+    /// installed strategy into the worker thread, so installing afterwards would
+    /// silently have no effect on the strategy the worker actually holds.
+    pub(crate) fn install_agent_executor(
         &mut self,
         executor: Box<dyn crate::core_loop::execution::AgentExecutor>,
     ) {
@@ -2065,6 +3103,10 @@ impl RuntimeLoop {
                     // exactly the same bounded, non-fabricating path as an
                     // explicit Shutdown.
                     let _ = self.transition(RuntimeState::ShuttingDown);
+                    // P1-8-5-1-B1: drain cleanup BEFORE the Store closes. A
+                    // removal that already succeeded must be written, or its row
+                    // stays `claimed` and gets retried after a lease expiry.
+                    self.drain_cleanup_worker();
                     self.drain_execution_worker();
                     let outcome = self.core.shutdown();
                     self.shutdown_outcome = Some(outcome);
@@ -2226,6 +3268,11 @@ impl RuntimeLoop {
                 self.dispatch_execution(now_ms);
                 None
             }
+            RuntimeCommand::Conversation { command, response } => {
+                let result = self.apply_conversation_command(&command);
+                let _ = response.send(result);
+                None
+            }
             RuntimeCommand::Query { request, response } => {
                 // Queries count as processed work but never change business
                 // state or RuntimeState.
@@ -2261,6 +3308,133 @@ impl RuntimeLoop {
                     // P1-2C: AgentRun reads. They only call the Core read API,
                     // so the loop stays the single writer and the handler gains
                     // no direct Store access.
+                    // P1-5: conversation reads. Like the AgentRun reads above,
+                    // these only call the Core read API, so the loop stays the
+                    // single writer and no handler gains Store access.
+                    QueryRequest::Conversations { limit } => {
+                        let core = &mut self.core;
+                        core.store_mut().map_or_else(
+                            || {
+                                Err(crate::core_query::QueryError::NotAvailable(
+                                    "store is closed".to_owned(),
+                                ))
+                            },
+                            |store| {
+                                store
+                                    .conversations(limit.unwrap_or(100))
+                                    .map(QueryResponse::Conversations)
+                                    .map_err(|error| {
+                                        crate::core_query::QueryError::NotAvailable(
+                                            error.to_string(),
+                                        )
+                                    })
+                            },
+                        )
+                    }
+                    QueryRequest::Conversation { conversation_id } => {
+                        let core = &mut self.core;
+                        core.store_mut().map_or_else(
+                            || {
+                                Err(crate::core_query::QueryError::NotAvailable(
+                                    "store is closed".to_owned(),
+                                ))
+                            },
+                            |store| {
+                                store
+                                    .conversation(&conversation_id)
+                                    .map(QueryResponse::Conversation)
+                                    .map_err(|error| {
+                                        crate::core_query::QueryError::NotAvailable(
+                                            error.to_string(),
+                                        )
+                                    })
+                            },
+                        )
+                    }
+                    QueryRequest::Messages { conversation_id } => {
+                        let core = &mut self.core;
+                        core.store_mut().map_or_else(
+                            || {
+                                Err(crate::core_query::QueryError::NotAvailable(
+                                    "store is closed".to_owned(),
+                                ))
+                            },
+                            |store| {
+                                store
+                                    .messages(&conversation_id)
+                                    .map(QueryResponse::Messages)
+                                    .map_err(|error| {
+                                        crate::core_query::QueryError::NotAvailable(
+                                            error.to_string(),
+                                        )
+                                    })
+                            },
+                        )
+                    }
+                    QueryRequest::ArtifactsForConversation { conversation_id } => {
+                        let core = &mut self.core;
+                        core.store_mut().map_or_else(
+                            || {
+                                Err(crate::core_query::QueryError::NotAvailable(
+                                    "store is closed".to_owned(),
+                                ))
+                            },
+                            |store| {
+                                store
+                                    .artifacts_for_conversation(&conversation_id)
+                                    .map(QueryResponse::Artifacts)
+                                    .map_err(|error| {
+                                        crate::core_query::QueryError::NotAvailable(
+                                            error.to_string(),
+                                        )
+                                    })
+                            },
+                        )
+                    }
+                    QueryRequest::ArtifactStorageKey { artifact_id } => {
+                        let core = &mut self.core;
+                        core.store_mut().map_or_else(
+                            || {
+                                Err(crate::core_query::QueryError::NotAvailable(
+                                    "store is closed".to_owned(),
+                                ))
+                            },
+                            |store| {
+                                store
+                                    .artifact(&artifact_id)
+                                    .map(|found| {
+                                        QueryResponse::ArtifactStorageKey(
+                                            found.map(|artifact| artifact.storage_key),
+                                        )
+                                    })
+                                    .map_err(|error| {
+                                        crate::core_query::QueryError::NotAvailable(
+                                            error.to_string(),
+                                        )
+                                    })
+                            },
+                        )
+                    }
+                    QueryRequest::Artifact { artifact_id } => {
+                        let core = &mut self.core;
+                        core.store_mut().map_or_else(
+                            || {
+                                Err(crate::core_query::QueryError::NotAvailable(
+                                    "store is closed".to_owned(),
+                                ))
+                            },
+                            |store| {
+                                store
+                                    .artifact(&artifact_id)
+                                    .map(QueryResponse::Artifact)
+                                    .map_err(|error| {
+                                        crate::core_query::QueryError::NotAvailable(
+                                            error.to_string(),
+                                        )
+                                    })
+                            },
+                        )
+                    }
                     QueryRequest::AgentRun { agent_run_id } => self
                         .core
                         .agent_run(&agent_run_id)
@@ -2275,6 +3449,39 @@ impl RuntimeLoop {
                         .map_err(|error| {
                             crate::core_query::QueryError::NotAvailable(error.to_string())
                         }),
+                    // P1-8-3: the runs of one conversation, read on the loop thread
+                    // so the list and the in-flight answers below describe the same
+                    // moment. Read-only: it never changes business state.
+                    QueryRequest::AgentRunsForConversation { conversation_id } => {
+                        let answer = match self.core.store_mut() {
+                            Some(store) => store
+                                .agent_runs_for_conversation(&conversation_id)
+                                .map_err(|error| {
+                                    crate::core_query::QueryError::NotAvailable(error.to_string())
+                                })
+                                .and_then(|run_ids| {
+                                    let mut runs = Vec::with_capacity(run_ids.len());
+                                    for run_id in run_ids {
+                                        match store.agent_run(&run_id) {
+                                            Ok(Some(run)) => runs.push(run),
+                                            Ok(None) => {}
+                                            Err(error) => {
+                                                return Err(
+                                                    crate::core_query::QueryError::NotAvailable(
+                                                        error.to_string(),
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Ok(QueryResponse::AgentRuns(runs))
+                                }),
+                            None => Err(crate::core_query::QueryError::NotAvailable(
+                                "store is closed".to_owned(),
+                            )),
+                        };
+                        answer
+                    }
                     QueryRequest::AgentRunsByStatus { status } => self
                         .core
                         .agent_runs_by_status(status)
@@ -2393,6 +3600,50 @@ impl RuntimeLoop {
                             },
                         )
                     }
+                    // P1-3A-3-B2: the delivered result of one AgentRun.
+                    //
+                    // Served on the loop thread like every other query, and
+                    // delegated to the store's single selection query, so the
+                    // API can never disagree with the persisted ordering
+                    // (verified first, then newest).
+                    crate::core_query::QueryRequest::AgentRunResult { agent_run_id } => {
+                        let core = &mut self.core;
+                        core.store_mut().map_or_else(
+                            || {
+                                Err(crate::core_query::QueryError::NotAvailable(
+                                    "store is closed".to_owned(),
+                                ))
+                            },
+                            |store| match store.agent_result_for_run(&agent_run_id) {
+                                Ok(None) => Ok(QueryResponse::AgentRunResult(None)),
+                                Ok(Some(record)) => {
+                                    Ok(QueryResponse::AgentRunResult(Some(
+                                        crate::core_query::AgentResultSnapshot {
+                                            result_id: record.result_id,
+                                            agent_run_id: record.agent_run_id,
+                                            task_id: record.task_id,
+                                            attempt_id: record.attempt_id,
+                                            result_status: record.result_status,
+                                            content_kind: record.content_kind,
+                                            content: record.content,
+                                            content_digest: record.content_digest,
+                                            verification: record.verification,
+                                            executor_kind: record.executor_kind,
+                                            model_id: record.model_id,
+                                            provenance_json: record.provenance_json,
+                                            created_at_ms: record.created_at_ms,
+                                            schema_version: record.schema_version,
+                                        },
+                                    )))
+                                }
+                                Err(error) => {
+                                    Err(crate::core_query::QueryError::NotAvailable(
+                                        error.to_string(),
+                                    ))
+                                }
+                            },
+                        )
+                    }
                 };
                 let _ = response.send(result);
                 // P1-1G-R1: reaping the worker must not depend on the loop going
@@ -2460,6 +3711,9 @@ impl RuntimeLoop {
                 //    `delivery_started` and the startup Recovery Coordinator
                 //    converges it to `outcome_unknown`. We do NOT claim the
                 //    worker stopped, and we do NOT treat it as success.
+                // P1-8-5-1-B1: cleanup first, for the same reason -- its results
+                // are Store writes and must land before the Store closes.
+                self.drain_cleanup_worker();
                 self.drain_execution_worker();
                 // P2.2.3 shutdown sequence: business admission is already closed
                 // by the gate, then drain the Store (bounded, no waiting) and
@@ -2596,6 +3850,309 @@ impl RuntimeLoop {
 
     /// Test/diagnostic helper: drain every already-admitted command in FIFO
     /// order, then run until the deadline.
+    /// P1-5: install the artifact store deliveries write their payloads into.
+    ///
+    /// A trait object rather than a concrete store: `aether-core` is a `core`
+    /// role crate with no filesystem capability, so the implementation lives in
+    /// the composition root.
+    pub fn with_artifact_store(
+        mut self,
+        store: std::sync::Arc<dyn crate::core_loop::artifact_store::ArtifactStore>,
+    ) -> Self {
+        // The cleanup thread gets its own handle to the store and is the only
+        // caller of `remove`. The loop keeps a handle too, because `Deliver`
+        // writes bytes through it -- but it never removes anything.
+        self.cleanup_worker = Some(cleanup_worker::CleanupWorker::spawn(
+            std::sync::Arc::clone(&store),
+        ));
+        self.artifact_store = Some(store);
+        self
+    }
+
+    /// P1-5: apply one conversation command inside the loop's Store borrow.
+    fn apply_conversation_command(
+        &mut self,
+        command: &crate::core_loop::conversation_command::ConversationCommand,
+    ) -> Result<
+        crate::core_loop::conversation_command::ConversationCommandSuccess,
+        crate::core_loop::conversation_command::ConversationCommandError,
+    > {
+        use crate::core_loop::conversation_command::{
+            ConversationCommand as C, ConversationCommandError as E,
+            ConversationCommandSuccess as S,
+        };
+        let now_ms = now_ms_now();
+        let Some(store) = self.core.store_mut() else {
+            return Err(E::Persistence("store is closed".to_owned()));
+        };
+        match command {
+            C::CreateConversation {
+                conversation_id,
+                title,
+            } => store
+                .create_conversation(conversation_id, title, now_ms)
+                .map(S::Conversation)
+                .map_err(Into::into),
+            C::RenameConversation {
+                conversation_id,
+                title,
+            } => match store.rename_conversation(conversation_id, title, now_ms) {
+                Ok(Some(conversation)) => Ok(S::Conversation(conversation)),
+                Ok(None) => Err(E::ConversationNotFound),
+                Err(error) => Err(error.into()),
+            },
+            C::AppendUserMessage {
+                message_id,
+                conversation_id,
+                content,
+            } => store
+                .append_user_message(message_id, conversation_id, content, now_ms)
+                .map(S::Message)
+                .map_err(Into::into),
+            C::AttachRun {
+                agent_run_id,
+                conversation_id,
+                originating_message_id,
+            } => store
+                .attach_run_to_conversation(
+                    agent_run_id,
+                    conversation_id,
+                    originating_message_id.as_deref(),
+                )
+                .map(|()| S::Empty)
+                .map_err(Into::into),
+            C::Deliver { draft } => {
+                let Some(artifact_store) = self.artifact_store.as_ref() else {
+                    return Err(E::Persistence(
+                        "delivery is not available: no artifact store installed".to_owned(),
+                    ));
+                };
+                store
+                    .deliver_run_result(artifact_store.as_ref(), draft)
+                    .map(|outcome| S::Delivered(Box::new(outcome)))
+                    .map_err(Into::into)
+            }
+            C::Delete {
+                conversation_id,
+                idempotency_key,
+                request_id,
+            } => self.apply_conversation_delete(
+                conversation_id,
+                idempotency_key,
+                request_id,
+                now_ms,
+            ),
+        }
+    }
+
+    /// P1-8-3: delete one conversation, atomically, on the loop thread.
+    ///
+    /// # Why this is not dispatched like the other conversation writes
+    ///
+    /// Everything here must happen without a scheduling tick in between: read the
+    /// conversation's runs, ask each worker slot, check every related Task, then
+    /// commit. `apply_conversation_command` is called from `process`, and `process`
+    /// is called from `run_loop`'s `recv_timeout` arm -- the loop is a single
+    /// thread, and `tick_work` (which is what reaps worker events and dispatches
+    /// new attempts) runs only from the `Timeout` arm or after a committed Task
+    /// command. Nothing in this function yields, so no `Tick`, no `Timeout` and no
+    /// worker event can interleave between the slot check and the commit.
+    ///
+    /// That is the whole of the concurrency argument, and it rests on three facts
+    /// about the code rather than on an assumption about timing: the loop is one
+    /// thread; `agent_in_flight` is written only by that thread; and the worker
+    /// thread never writes the Store.
+    #[allow(clippy::too_many_lines)]
+    fn apply_conversation_delete(
+        &mut self,
+        conversation_id: &str,
+        idempotency_key: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<
+        crate::core_loop::conversation_command::ConversationCommandSuccess,
+        crate::core_loop::conversation_command::ConversationCommandError,
+    > {
+        use crate::core_loop::conversation_command::{
+            ConversationCommandError as E, ConversationCommandSuccess as S,
+            ConversationDeleteReport as Report,
+        };
+        use crate::core_loop::persistence::ConversationDeleteError as D;
+
+        if conversation_id.trim().is_empty() {
+            return Err(E::InvalidRequest(
+                "conversation_id must not be empty".to_owned(),
+            ));
+        }
+        if idempotency_key.trim().is_empty() {
+            return Err(E::InvalidRequest(
+                "idempotency_key must not be empty".to_owned(),
+            ));
+        }
+        if request_id.trim().is_empty() {
+            return Err(E::InvalidRequest("request_id must not be empty".to_owned()));
+        }
+
+        // --- 1. Request identity, and any stored replay ----------------------
+        //
+        // The fingerprint covers exactly what a delete names, so a different
+        // conversation (or a different request id) reusing this key is a conflict
+        // rather than a replay.
+        let payload = serde_json::json!({
+            "command": CONVERSATION_DELETE_COMMAND_IDENTITY,
+            "conversation_id": conversation_id,
+            "request_id": request_id,
+        });
+        let fingerprint = crate::core_loop::persistence::payload_fingerprint(&payload);
+        let stored = {
+            let Some(store) = self.core.store_mut() else {
+                return Err(E::Persistence("store is closed".to_owned()));
+            };
+            store
+                .lookup_idempotency(CONVERSATION_DELETE_SCOPE, idempotency_key)
+                .map_err(|error| E::Persistence(error.to_string()))?
+        };
+        if let Some(record) = stored {
+            if record.command_identity != CONVERSATION_DELETE_COMMAND_IDENTITY
+                || record.request_fingerprint != fingerprint
+            {
+                return Err(E::IdempotencyConflict {
+                    key: idempotency_key.to_owned(),
+                });
+            }
+            if record.status != "committed" {
+                return Err(E::Persistence(format!(
+                    "idempotency row for {idempotency_key:?} is {}",
+                    record.status
+                )));
+            }
+            let report: Report = serde_json::from_str(&record.response_json)
+                .map_err(|error| E::Persistence(format!("delete response decode: {error}")))?;
+            if report.request_id != request_id {
+                return Err(E::Persistence(format!(
+                    "delete response belongs to request {:?}, not {request_id:?}",
+                    report.request_id
+                )));
+            }
+            return Ok(S::Deleted(Box::new(report)));
+        }
+
+        // --- 2. Worker slots, before anything else ---------------------------
+        //
+        // Every run of this conversation is asked. One held slot refuses the whole
+        // delete: removing tables under a live attempt would strand it. Nothing can
+        // start a new attempt between here and the commit below, because the loop
+        // thread is executing this function.
+        let run_ids = {
+            let Some(store) = self.core.store_mut() else {
+                return Err(E::Persistence("store is closed".to_owned()));
+            };
+            store
+                .agent_runs_for_conversation(conversation_id)
+                .map_err(|error| E::Persistence(error.to_string()))?
+        };
+        for run_id in &run_ids {
+            if self
+                .agent_in_flight
+                .as_ref()
+                .is_some_and(|claim| &claim.request.agent_run_id == run_id)
+            {
+                return Err(E::WorkerActive {
+                    agent_run_id: run_id.clone(),
+                });
+            }
+        }
+
+        // --- 3. The transaction ----------------------------------------------
+        let conversation = conversation_id.to_owned();
+        let key = idempotency_key.to_owned();
+        let request = request_id.to_owned();
+        let at = i64::try_from(now_ms).map_err(|_| E::Persistence("timestamp overflow".to_owned()))?;
+        let attempt = {
+            let Some(store) = self.core.store_mut() else {
+                return Err(E::Persistence("store is closed".to_owned()));
+            };
+            store.with_write_transaction(|writable| {
+                // `with_write_transaction` commits or rolls back on its own result.
+                // Both refusal cases are carried out as a distinguishable
+                // `InvalidArgument` string, because the closure can only return a
+                // `PersistenceError`; the caller below maps the string back to the
+                // typed error. The prefix is a private contract between these two
+                // lines in this file, not a public format.
+                let outcome =
+                    match crate::core_loop::persistence::sqlite::Store::delete_conversation_cascade(
+                        writable,
+                        &conversation,
+                        at,
+                    ) {
+                        Ok(Some(outcome)) => outcome,
+                        Ok(None) => return Ok(None),
+                        Err(crate::core_loop::persistence::ConversationDeleteError::TaskNotTerminal {
+                            task_id,
+                            status,
+                        }) => {
+                            return Err(
+                                crate::core_loop::persistence::PersistenceError::InvalidArgument(
+                                    format!("{TASK_NOT_TERMINAL_PREFIX}{task_id}|{status}"),
+                                ),
+                            )
+                        }
+                        Err(crate::core_loop::persistence::ConversationDeleteError::TaskNotExclusivelyOwned {
+                            task_id,
+                        }) => {
+                            return Err(
+                                crate::core_loop::persistence::PersistenceError::InvalidArgument(
+                                    format!("{TASK_NOT_OWNED_PREFIX}{task_id}"),
+                                ),
+                            )
+                        }
+                        Err(crate::core_loop::persistence::ConversationDeleteError::Persistence(
+                            error,
+                        )) => return Err(error),
+                    };
+                let report = Report {
+                    conversation_id: outcome.conversation_id.clone(),
+                    deleted_task_ids: outcome.deleted_task_ids.clone(),
+                    deleted_runs: outcome.deleted_runs,
+                    deleted_results: outcome.deleted_results,
+                    deleted_recoveries: outcome.deleted_recoveries,
+                    deleted_messages: outcome.deleted_messages,
+                    deleted_artifacts: outcome.deleted_artifacts,
+                    queued_cleanups: outcome.queued_cleanups,
+                    request_id: request.clone(),
+                };
+                let response_json = serde_json::to_string(&report).map_err(|error| {
+                    crate::core_loop::persistence::PersistenceError::InvalidArgument(format!(
+                        "delete response: {error}"
+                    ))
+                })?;
+                writable.insert_idempotency(&crate::core_loop::persistence::sqlite::IdempotencyValues {
+                    scope: CONVERSATION_DELETE_SCOPE,
+                    idempotency_key: &key,
+                    command_identity: CONVERSATION_DELETE_COMMAND_IDENTITY,
+                    request_fingerprint: &fingerprint,
+                    response_json: &response_json,
+                    committed_revision: u64::try_from(outcome.updated_at_ms).unwrap_or(0),
+                    created_at_ms: now_ms,
+                    fingerprint_version: crate::core_loop::persistence::FINGERPRINT_VERSION,
+                    canonicalization_version:
+                        crate::core_loop::persistence::CANONICALIZATION_VERSION,
+                    response_schema_version: crate::core_loop::persistence::RESPONSE_SCHEMA_VERSION,
+                })?;
+                Ok(Some(report))
+            })
+        };
+
+        match attempt {
+            Ok(Some(report)) => Ok(S::Deleted(Box::new(report))),
+            // Already gone: the caller's stated goal holds, and the response says so
+            // rather than pretending a second cascade ran.
+            Ok(None) => Ok(S::Empty),
+            Err(error) => Err(map_conversation_delete_error(error)),
+        }
+    }
+
+
     pub fn drain_until(&mut self, deadline: Duration) -> RuntimeState {
         while let Ok(command) = self.receiver.try_recv() {
             if let Some(state) = self.process(command) {
@@ -2622,6 +4179,30 @@ fn agent_provenance() -> String {
     s.push_str("\"kind\":\"simulated\",");
     s.push_str("\"provider_id\":\"aether-agent-runtime\"}");
     s
+}
+
+/// P1-8-3: turn a failed conversation-delete transaction back into the typed error.
+///
+/// The transaction closure can only hand back a `PersistenceError`, so the two
+/// refusal cases travel through it with a private prefix. Anything that is not one
+/// of those markers is a real persistence failure and is passed through unchanged.
+fn map_conversation_delete_error(
+    error: crate::core_loop::persistence::PersistenceError,
+) -> crate::core_loop::conversation_command::ConversationCommandError {
+    use crate::core_loop::conversation_command::ConversationCommandError as E;
+    let text = error.to_string();
+    if let Some(rest) = text.strip_prefix(&format!("invalid argument: {TASK_NOT_TERMINAL_PREFIX}")) {
+        let mut parts = rest.splitn(2, '|');
+        let task_id = parts.next().unwrap_or_default().to_owned();
+        let status = parts.next().unwrap_or_default().to_owned();
+        return E::TaskNotTerminal { task_id, status };
+    }
+    if let Some(rest) = text.strip_prefix(&format!("invalid argument: {TASK_NOT_OWNED_PREFIX}")) {
+        return E::TaskNotExclusivelyOwned {
+            task_id: rest.to_owned(),
+        };
+    }
+    E::Persistence(text)
 }
 
 fn now_ms_now() -> u64 {
@@ -2693,6 +4274,7 @@ mod p11f_worker_tests {
             run_id: "run-1".to_owned(),
             agent_id: "agent-1".to_owned(),
             title: format!("title-{task_id}"),
+            description: String::new(),
             provenance: provenance(),
         }
     }
@@ -3121,6 +4703,7 @@ mod p11f_r1_safety_tests {
             run_id: "run-1".to_owned(),
             agent_id: "agent-1".to_owned(),
             title: format!("title-{task_id}"),
+            description: String::new(),
             provenance: provenance(),
         }
     }
@@ -3542,6 +5125,7 @@ mod p11f_r1_safety_tests {
                 run_id: "run-1".to_owned(),
                 agent_id: "agent-1".to_owned(),
                 title: "long task".to_owned(),
+                description: String::new(),
                 provenance: provenance(),
             }, Duration::from_millis(500))
             .expect("create");
@@ -3733,6 +5317,7 @@ mod p11f_r2_boundary_tests {
                     run_id: "run-1".to_owned(),
                     agent_id: "agent-1".to_owned(),
                     title: format!("task {task_id}"),
+                    description: String::new(),
                     provenance: provenance(),
                 }),
                 response: mpsc::channel().0,
@@ -3964,6 +5549,7 @@ mod p11f_r2_boundary_tests {
                         run_id: "run-1".to_owned(),
                         agent_id: "agent-1".to_owned(),
                         title: "residue".to_owned(),
+                        description: String::new(),
                         provenance: provenance(),
                     },
                     1_000,
@@ -4231,6 +5817,7 @@ mod p11f_r3_guard_tests {
                     run_id: "run-1".to_owned(),
                     agent_id: "agent-1".to_owned(),
                     title: "r3c".to_owned(),
+                    description: String::new(),
                     provenance: aether_domain::RuntimeProvenance::simulated("r3").expect("prov"),
                 }),
                 response: std::sync::mpsc::channel().0,
@@ -4601,6 +6188,7 @@ mod p11f_r3_close_grace_tests {
                     run_id: "run-1".to_owned(),
                     agent_id: "agent-1".to_owned(),
                     title: task_id.to_owned(),
+                    description: String::new(),
                     provenance: provenance(),
                 }),
                 response: std::sync::mpsc::channel().0,
@@ -4857,6 +6445,7 @@ mod p11g_query_reaping_tests {
                     run_id: "run-1".to_owned(),
                     agent_id: "agent-1".to_owned(),
                     title: task_id.to_owned(),
+                    description: String::new(),
                     provenance: provenance(),
                 }),
                 response: std::sync::mpsc::channel().0,
@@ -5276,6 +6865,7 @@ mod p12b_agent_runtime_tests {
                 run_id: "run-1".to_owned(),
                 agent_id: "agent-1".to_owned(),
                 title: task_id.to_owned(),
+                description: String::new(),
                 provenance: RuntimeProvenance::simulated("aether.core.test").expect("provenance"),
             },
             1_000,
@@ -5356,10 +6946,13 @@ mod p12b_agent_runtime_tests {
             .execute_agent(&AgentExecutionRequest {
                 agent_run_id: "run-1".to_owned(),
                 task_id: "task-1".to_owned(),
+                task_title: "Quarterly accessibility review".to_owned(),
+                task_description: String::new(),
                 expected_agent_run_revision: 5,
                 metadata_json: "{}".to_owned(),
                 deadline: Duration::from_secs(5),
                 started_at_ms: 1_000,
+                cancel: None,
             })
             .expect("execute");
         assert_eq!(record.outcome, AgentExecutionOutcome::Completed);
@@ -5379,10 +6972,13 @@ mod p12b_agent_runtime_tests {
             .execute_agent(&AgentExecutionRequest {
                 agent_run_id: "run-1".to_owned(),
                 task_id: "task-1".to_owned(),
+                task_title: "Quarterly accessibility review".to_owned(),
+                task_description: String::new(),
                 expected_agent_run_revision: 5,
                 metadata_json: r#"{"profile":"policy_refuse"}"#.to_owned(),
                 deadline: Duration::from_secs(5),
                 started_at_ms: 1_000,
+                cancel: None,
             })
             .expect("execute");
         assert!(matches!(record.outcome, AgentExecutionOutcome::PolicyRefused { .. }));
@@ -5400,10 +6996,13 @@ mod p12b_agent_runtime_tests {
             .execute_agent(&AgentExecutionRequest {
                 agent_run_id: "run-1".to_owned(),
                 task_id: "task-1".to_owned(),
+                task_title: "Quarterly accessibility review".to_owned(),
+                task_description: String::new(),
                 expected_agent_run_revision: 5,
                 metadata_json: r#"{"profile":"act_fail"}"#.to_owned(),
                 deadline: Duration::from_secs(5),
                 started_at_ms: 1_000,
+                cancel: None,
             })
             .expect("execute");
         assert!(matches!(record.outcome, AgentExecutionOutcome::Failed { .. }));
@@ -5417,10 +7016,13 @@ mod p12b_agent_runtime_tests {
             .execute_agent(&AgentExecutionRequest {
                 agent_run_id: "run-1".to_owned(),
                 task_id: "task-1".to_owned(),
+                task_title: "Quarterly accessibility review".to_owned(),
+                task_description: String::new(),
                 expected_agent_run_revision: 5,
                 metadata_json: r#"{"profile":"verification_fail"}"#.to_owned(),
                 deadline: Duration::from_secs(5),
                 started_at_ms: 1_000,
+                cancel: None,
             })
             .expect("execute");
         assert!(!record.verifies_cleanly());
@@ -5437,10 +7039,13 @@ mod p12b_agent_runtime_tests {
             .execute_agent(&AgentExecutionRequest {
                 agent_run_id: "run-1".to_owned(),
                 task_id: "task-1".to_owned(),
+                task_title: "Quarterly accessibility review".to_owned(),
+                task_description: String::new(),
                 expected_agent_run_revision: 5,
                 metadata_json: r#"{"profile":"budget_exhausted"}"#.to_owned(),
                 deadline: Duration::from_secs(5),
                 started_at_ms: 1_000,
+                cancel: None,
             })
             .expect("execute");
         assert_eq!(record.outcome, AgentExecutionOutcome::BudgetExhausted);
@@ -5455,10 +7060,13 @@ mod p12b_agent_runtime_tests {
             .execute_agent(&AgentExecutionRequest {
                 agent_run_id: "run-1".to_owned(),
                 task_id: "task-1".to_owned(),
+                task_title: "Quarterly accessibility review".to_owned(),
+                task_description: String::new(),
                 expected_agent_run_revision: 5,
                 metadata_json: "{}".to_owned(),
                 deadline: Duration::from_secs(5),
                 started_at_ms: 1_000,
+                cancel: None,
             })
             .expect("execute");
         assert_eq!(record.outcome, AgentExecutionOutcome::Cancelled);
@@ -6094,6 +7702,7 @@ mod p12b_agent_runtime_tests {
                         run_id: "run-1".to_owned(),
                         agent_id: "agent-1".to_owned(),
                         title: "after panic".to_owned(),
+                        description: String::new(),
                         provenance: aether_domain::RuntimeProvenance::simulated(
                             "aether.core.test",
                         )
@@ -6148,4 +7757,1000 @@ mod p12b_agent_runtime_tests {
         );
     }
 
+}
+
+    /// P1-3A-4: describe where a delivery came from.
+///
+/// Bounded and secret-free by construction: it carries a provider token, a model
+/// id, the caller-side request id, token counts and a latency. There is no field
+/// that could hold a key, a header or a prompt.
+fn delivery_provenance_json(
+    provenance: &crate::core_loop::execution::DeliveryProvenance,
+) -> String {
+    use crate::core_loop::execution::DeliveryProvenance;
+    match provenance {
+        DeliveryProvenance::Deterministic { provider_id } => {
+            format!(r#"{{"provider":"{provider_id}","executor":"deterministic"}}"#)
+        }
+        DeliveryProvenance::Model {
+            provider_id,
+            model_id,
+            request_id,
+            input_tokens,
+            output_tokens,
+            latency_ms,
+        } => serde_json::json!({
+            "provider": provider_id,
+            "model": model_id,
+            "request_id": request_id,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "latency_ms": latency_ms,
+            "executor": "llm",
+        })
+        .to_string(),
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  P1-8-3-2: conversation delete on a real runtime loop                      */
+/* -------------------------------------------------------------------------- */
+//
+// The P1-8-3-1 cascade tests prove the database work. They cannot prove the two
+// things that make the delete safe: that a held worker slot refuses it, and that
+// no scheduling tick can slip between the slot check and the commit. Both live in
+// `RuntimeLoop`, in memory, so this module drives the real loop over a real Store
+// and a real SQLite file.
+//
+// # What is REAL here and what is not
+//
+// REAL: the `RuntimeLoop` thread, `run_loop`, `process`, `apply_conversation_delete`,
+// the `with_write_transaction` commit, and every row these tests assert on.
+//
+// SIMULATED: the agent strategy. A blocking executor stands in for a model call so
+// a run can be *observed* to be in flight. That is a controlled substitute for the
+// network, not for the runtime: the slot it occupies is the real `agent_in_flight`.
+//
+// NOT COVERED: a real language model, and multi-worker scheduling. There is one
+// worker and one slot, so "two attempts at once" is not a state this runtime can
+// reach; the tests below hold one attempt and prove the delete refuses it.
+
+#[cfg(test)]
+mod p183_runtime_delete_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use aether_domain::RuntimeProvenance;
+
+    use super::{
+        QuerySubmitOutcome, RuntimeHandle, RuntimeLoop, RuntimeState,
+        CONVERSATION_DELETE_SCOPE,
+    };
+    use crate::core_loop::conversation_command::{
+        ConversationCommand, ConversationCommandError, ConversationCommandSuccess,
+        ConversationDeleteReport,
+    };
+    use crate::core_loop::agent_executor::DeterministicAgentExecutor;
+    use crate::core_loop::execution::{
+        AgentExecutionRecord, AgentExecutionRequest, AgentExecutor, ExecutionError,
+    };
+    use crate::core_loop::persistence::test_platform::TestPlatform;
+    use crate::core_loop::task_command::{CommandOrigin, TaskCommand, TaskCommandProcessor};
+    use crate::persistent_core::PersistentCore;
+
+    /// One fresh database per call.
+    fn unique_db_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("aether-p183rt-{label}-{nanos}.sqlite"))
+    }
+
+    fn provenance() -> RuntimeProvenance {
+        RuntimeProvenance::simulated("aether.core.test").expect("provenance")
+    }
+
+    /// Initialize a fresh database and seed it *before* a Core opens it.
+    ///
+    /// The Store can only be written by its owner, and a Core takes ownership when
+    /// it admits. So anything a test needs that the command path cannot produce is
+    /// written here, first, and the Core is opened afterwards.
+    fn seeded_core(
+        label: &str,
+        seed: impl FnOnce(&mut crate::core_loop::Store),
+    ) -> PersistentCore {
+        use crate::core_gate::CoreQuarantineGate;
+        use crate::core_loop::persistence::process_owner::ProcessWriterOwner;
+        let path = unique_db_path(label);
+        let platform = TestPlatform::new();
+        PersistentCore::initialize(&platform, &path, "system-a", "0.1.0", 1).expect("initialize");
+        {
+            let owner = ProcessWriterOwner::acquire(&platform, &path).expect("writer owner");
+            let gate = CoreQuarantineGate::new();
+            let mut store = crate::core_loop::Store::open_with_owner(&path, 50, &owner, &gate)
+                .expect("open store");
+            seed(&mut store);
+            store.close().expect("close store");
+        }
+        PersistentCore::open(&platform, &path, "system-a", true).expect("admitted core")
+    }
+
+    fn admitted_core(label: &str) -> PersistentCore {
+        let path = unique_db_path(label);
+        let platform = TestPlatform::new();
+        PersistentCore::initialize(&platform, &path, "system-a", "0.1.0", 1).expect("initialize");
+        PersistentCore::open(&platform, &path, "system-a", true).expect("admitted core")
+    }
+
+    /// Start the real loop on its own thread and wait until it is accepting work.
+    fn spawn_loop(
+        core: PersistentCore,
+    ) -> (RuntimeHandle, std::thread::JoinHandle<super::RuntimeReport>) {
+        let runtime = RuntimeLoop::new(core);
+        let handle = runtime.handle();
+        let join = std::thread::spawn(move || runtime.run_with_report());
+        let start = Instant::now();
+        while handle.status().state != RuntimeState::Running {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "runtime never reached Running"
+            );
+            std::thread::yield_now();
+        }
+        (handle, join)
+    }
+
+    /// Stop the loop and wait for its thread.
+    fn stop(handle: &RuntimeHandle, join: std::thread::JoinHandle<super::RuntimeReport>) {
+        let _ = handle.request_shutdown("test done");
+        let _ = join.join();
+    }
+
+    /// Create a conversation directly, through the same command the API uses.
+    fn create_conversation(handle: &RuntimeHandle, conversation_id: &str, title: &str) {
+        let success = super::super::submit_conversation(
+            handle,
+            ConversationCommand::CreateConversation {
+                conversation_id: conversation_id.to_owned(),
+                title: title.to_owned(),
+            },
+            Duration::from_secs(5),
+        )
+        .expect("create conversation");
+        assert!(matches!(success, ConversationCommandSuccess::Conversation(_)));
+    }
+
+    /// Create a Task through the real command path.
+    fn create_task(handle: &RuntimeHandle, task_id: &str, key: &str) -> u64 {
+        let command = TaskCommand::CreateTask {
+            origin: CommandOrigin::LocalHost,
+            request_id: format!("req-{task_id}"),
+            idempotency_key: key.to_owned(),
+            task_id: task_id.to_owned(),
+            run_id: format!("{task_id}-run"),
+            agent_id: "agent-1".to_owned(),
+            title: format!("task {task_id}"),
+            description: String::new(),
+            provenance: provenance(),
+        };
+        match handle
+            .submit_task(command, Duration::from_secs(5))
+            .expect("submit create")
+        {
+            super::TaskSubmitOutcome::Committed(success) => success.revision,
+            other => panic!("create was not committed: {other:?}"),
+        }
+    }
+
+    /// Attach a run to a conversation, creating the run row through the real path.
+    ///
+    /// The run is created with `AgentRunCommand::Create`, then attached. Both go
+    /// through the runtime, so the rows are exactly what production would produce.
+    fn attach_run(handle: &RuntimeHandle, run_id: &str, task_id: &str, conversation_id: &str) {
+        use crate::core_loop::agent_run::AgentRunCommand;
+        let created = handle
+            .submit_agent_run(
+                AgentRunCommand::Create {
+                    agent_run_id: run_id.to_owned(),
+                    task_id: task_id.to_owned(),
+                    metadata_json: "{}".to_owned(),
+                    now_ms: 2_000,
+                    provenance_json: serde_json::to_string(&provenance()).expect("provenance"),
+                },
+                Duration::from_secs(5),
+            )
+            .expect("submit agent run create");
+        assert_eq!(created.agent_run.agent_run_id, run_id);
+
+        let attached = super::super::submit_conversation(
+            handle,
+            ConversationCommand::AttachRun {
+                agent_run_id: run_id.to_owned(),
+                conversation_id: conversation_id.to_owned(),
+                originating_message_id: None,
+            },
+            Duration::from_secs(5),
+        )
+        .expect("attach run");
+        assert!(matches!(attached, ConversationCommandSuccess::Empty));
+    }
+
+    /// Submit a conversation delete and return whatever came back.
+    fn submit_delete(
+        handle: &RuntimeHandle,
+        conversation_id: &str,
+        key: &str,
+        request_id: &str,
+    ) -> Result<ConversationCommandSuccess, ConversationCommandError> {
+        super::super::submit_conversation(
+            handle,
+            ConversationCommand::Delete {
+                conversation_id: conversation_id.to_owned(),
+                idempotency_key: key.to_owned(),
+                request_id: request_id.to_owned(),
+            },
+            Duration::from_secs(10),
+        )
+    }
+
+    /* -------------------------------------------------------------------- */
+    /*  A blocking agent strategy, so a slot can be held on purpose          */
+    /* -------------------------------------------------------------------- */
+
+    /// An agent strategy that blocks until released, then behaves normally.
+    ///
+    /// Used to put a real attempt in the real `agent_in_flight` slot and keep it
+    /// there while a delete is submitted. This is a controlled stand-in for a slow
+    /// model call; the slot it occupies is the runtime's own.
+    #[derive(Debug)]
+    struct GatedAgentExecutor {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl AgentExecutor for GatedAgentExecutor {
+        fn executor_kind(&self) -> &'static str {
+            crate::core_loop::execution::EXECUTOR_KIND_DETERMINISTIC
+        }
+
+        fn execute_agent(
+            &self,
+            request: &AgentExecutionRequest,
+        ) -> Result<AgentExecutionRecord, ExecutionError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !self.release.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            DeterministicAgentExecutor::new().execute_agent(request)
+        }
+    }
+
+    /// Wait until a predicate holds, without guessing at a fixed sleep.
+    fn wait_until(label: &str, mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /* -------------------------------------------------------------------- */
+    /*  A. Worker safety barrier                                            */
+    /* -------------------------------------------------------------------- */
+
+    /// A.1 — a held slot refuses the delete.
+    ///
+    /// REAL: the delete runs on the real loop thread and reads the real
+    /// `agent_in_flight`. SIMULATED: the attempt itself is a gated strategy.
+    #[test]
+    fn a_held_worker_slot_refuses_the_delete() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // A Task plus a `ready` run, seeded before the Core admits: this is the
+        // state the real scheduler will dispatch from.
+        let mut core = seeded_core("held-slot", |store| {
+            seed_task_row(store, "task-held", "running");
+            seed_ready_run_row(store, "task-held", "run-held");
+        });
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.set_agent_executor_for_test(Box::new(GatedAgentExecutor {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        }));
+        runtime.enable_execution_worker();
+        let handle = runtime.handle();
+        let join = std::thread::spawn(move || runtime.run_with_report());
+        wait_for_running(&handle);
+
+        create_conversation(&handle, "conv-held", "held");
+        attach_run(&handle, "run-held", "task-held", "conv-held");
+
+        // Wait for the scheduler to actually put the attempt in the slot.
+        wait_until("the agent attempt to be in flight", || {
+            entered.load(Ordering::SeqCst)
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let outcome = submit_delete(&handle, "conv-held", "k-held", "req-held");
+        match outcome {
+            Err(ConversationCommandError::WorkerActive { agent_run_id }) => {
+                assert_eq!(agent_run_id, "run-held");
+            }
+            other => panic!("expected WorkerActive, got {other:?}"),
+        }
+
+        // Nothing was removed.
+        assert!(
+            handle
+                .submit_query(
+                    crate::core_query::QueryRequest::Conversation {
+                        conversation_id: "conv-held".to_owned(),
+                    },
+                    Duration::from_secs(5),
+                )
+                .is_ok()
+        );
+        let conversation = read_conversation(&handle, "conv-held");
+        assert!(conversation.is_some(), "the conversation must survive");
+
+        release.store(true, Ordering::SeqCst);
+        stop(&handle, join);
+    }
+
+    /// A.2 — one active run among several still refuses the whole delete.
+    #[test]
+    fn any_active_run_refuses_the_delete() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let mut core = seeded_core("any-active", |store| {
+            seed_task_row(store, "task-busy", "running");
+            seed_task_row(store, "task-idle", "completed");
+            seed_ready_run_row(store, "task-busy", "run-busy");
+        });
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.set_agent_executor_for_test(Box::new(GatedAgentExecutor {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        }));
+        runtime.enable_execution_worker();
+        let handle = runtime.handle();
+        let join = std::thread::spawn(move || runtime.run_with_report());
+        wait_for_running(&handle);
+
+        create_conversation(&handle, "conv-any", "two tasks");
+        attach_run(&handle, "run-busy", "task-busy", "conv-any");
+        attach_run(&handle, "run-idle", "task-idle", "conv-any");
+        wait_until("the busy attempt", || entered.load(Ordering::SeqCst));
+
+        match submit_delete(&handle, "conv-any", "k-any", "req-any") {
+            Err(ConversationCommandError::WorkerActive { agent_run_id }) => {
+                assert_eq!(agent_run_id, "run-busy");
+            }
+            other => panic!("expected WorkerActive, got {other:?}"),
+        }
+        assert!(read_conversation(&handle, "conv-any").is_some());
+
+        release.store(true, Ordering::SeqCst);
+        stop(&handle, join);
+    }
+
+    /// A.3 — a non-terminal Task refuses the delete, with no worker involved.
+    ///
+    /// REAL: the refusal comes from the transaction's own `task_state` read.
+    #[test]
+    fn a_non_terminal_task_refuses_the_delete() {
+        let core = admitted_core("non-terminal");
+        let (handle, join) = spawn_loop(core);
+
+        create_conversation(&handle, "conv-nt", "queued work");
+        let revision = create_task(&handle, "task-nt", "k-nt");
+        assert_eq!(revision, 1, "a fresh Task is queued at revision 1");
+        attach_run(&handle, "task-nt-run", "task-nt", "conv-nt");
+
+        match submit_delete(&handle, "conv-nt", "k-nt-del", "req-nt") {
+            Err(ConversationCommandError::TaskNotTerminal { task_id, status }) => {
+                assert_eq!(task_id, "task-nt");
+                assert_eq!(status, "queued");
+            }
+            other => panic!("expected TaskNotTerminal, got {other:?}"),
+        }
+        assert!(read_conversation(&handle, "conv-nt").is_some());
+        assert!(read_task(&handle, "task-nt").is_some());
+
+        stop(&handle, join);
+    }
+
+    /// A.4 — the runtime refuses when its Store is gone (fail-closed).
+    ///
+    /// REAL: the loop is shut down, so every submit is refused by the runtime.
+    /// This is the closest observable state to "runtime cannot confirm".
+    #[test]
+    fn a_stopped_runtime_refuses_rather_than_allows() {
+        let core = admitted_core("stopped");
+        let (handle, join) = spawn_loop(core);
+        create_conversation(&handle, "conv-stop", "safe");
+        let revision = create_task(&handle, "task-stop", "k-stop");
+        assert_eq!(revision, 1);
+        attach_run(&handle, "task-stop-run", "task-stop", "conv-stop");
+
+        stop(&handle, join);
+
+        // With the loop stopped there is no path that could commit a delete.
+        let refused = submit_delete(&handle, "conv-stop", "k-stop-del", "req-stop");
+        assert!(
+            refused.is_err(),
+            "a stopped runtime must refuse, never allow: {refused:?}"
+        );
+    }
+
+    /// A.5 — a terminal Task whose run is still held is refused too.
+    ///
+    /// The slot check runs before the Task-state check, so a run that is still
+    /// executing is caught even when its Task has already been marked terminal.
+    #[test]
+    fn a_terminal_task_with_a_held_run_is_refused() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // The Task is terminal while its run is still `ready`, so the scheduler can
+        // still pick the run up: exactly the inconsistent state the slot check
+        // exists for.
+        let mut core = seeded_core("terminal-but-held", |store| {
+            seed_task_row(store, "task-tbh", "completed");
+            seed_ready_run_row(store, "task-tbh", "run-tbh");
+        });
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.set_agent_executor_for_test(Box::new(GatedAgentExecutor {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        }));
+        runtime.enable_execution_worker();
+        let handle = runtime.handle();
+        let join = std::thread::spawn(move || runtime.run_with_report());
+        wait_for_running(&handle);
+
+        create_conversation(&handle, "conv-tbh", "terminal but running");
+        attach_run(&handle, "run-tbh", "task-tbh", "conv-tbh");
+        wait_until("the attempt", || entered.load(Ordering::SeqCst));
+
+        match submit_delete(&handle, "conv-tbh", "k-tbh", "req-tbh") {
+            Err(ConversationCommandError::WorkerActive { agent_run_id }) => {
+                assert_eq!(agent_run_id, "run-tbh");
+            }
+            other => panic!("expected WorkerActive, got {other:?}"),
+        }
+        assert!(read_conversation(&handle, "conv-tbh").is_some());
+
+        release.store(true, Ordering::SeqCst);
+        stop(&handle, join);
+    }
+
+    /// A.6 — after a refusal the runtime keeps working and the slot is clean.
+    ///
+    /// REAL: the same loop that refused the delete serves a subsequent one.
+    #[test]
+    fn a_refused_delete_leaves_the_runtime_usable() {
+        let core = admitted_core("usable-after-refusal");
+        let (handle, join) = spawn_loop(core);
+
+        create_conversation(&handle, "conv-ok", "deletable");
+        create_conversation(&handle, "conv-bad", "not deletable");
+        create_task(&handle, "task-bad", "k-bad");
+        attach_run(&handle, "task-bad-run", "task-bad", "conv-bad");
+
+        // Refused: the Task is queued.
+        assert!(matches!(
+            submit_delete(&handle, "conv-bad", "k-bad-del", "req-bad"),
+            Err(ConversationCommandError::TaskNotTerminal { .. })
+        ));
+
+        // The loop still serves a delete that is allowed.
+        let deleted = submit_delete(&handle, "conv-ok", "k-ok", "req-ok")
+            .expect("the loop must still work");
+        assert!(matches!(deleted, ConversationCommandSuccess::Deleted(_)));
+        assert!(read_conversation(&handle, "conv-ok").is_none());
+
+        // And it still answers queries about the untouched conversation.
+        assert!(read_conversation(&handle, "conv-bad").is_some());
+
+        stop(&handle, join);
+    }
+
+    /* -------------------------------------------------------------------- */
+    /*  B. Scheduling atomicity                                             */
+    /* -------------------------------------------------------------------- */
+
+    /// B.1 — a delete is not starved or interleaved by the scheduling tick.
+    ///
+    /// REAL: the loop runs its normal `run_loop`, which forces a scheduling pass
+    /// every two commands. The assertion is that the delete still commits exactly
+    /// once and that the conversation's rows are gone in one step -- a tick that
+    /// landed inside the transaction could not produce that.
+    #[test]
+    fn a_scheduling_tick_does_not_interleave_with_the_delete() {
+        let core = admitted_core("tick-interleave");
+        let (handle, join) = spawn_loop(core);
+
+        create_conversation(&handle, "conv-tick", "tick");
+        let revision = create_task(&handle, "task-tick", "k-tick");
+        assert_eq!(revision, 1);
+        // Drive the Task to a terminal state through the real command path.
+        cancel_task(&handle, "task-tick");
+        attach_run(&handle, "task-tick-run", "task-tick", "conv-tick");
+
+        // Two extra commands first, so the next loop iteration is exactly the one
+        // that forces a scheduling pass.
+        let _ = read_task(&handle, "task-tick");
+        let _ = read_task(&handle, "task-tick");
+
+        let deleted = submit_delete(&handle, "conv-tick", "k-tick-del", "req-tick")
+            .expect("delete must not be starved");
+        let report = expect_deleted(&deleted);
+        assert_eq!(report.deleted_task_ids, vec!["task-tick".to_owned()]);
+        assert_eq!(report.deleted_runs, 1);
+        assert!(read_conversation(&handle, "conv-tick").is_none());
+        assert!(read_task(&handle, "task-tick").is_none());
+
+        stop(&handle, join);
+    }
+
+    /// B.2 — the delete completes and the loop keeps serving afterwards.
+    ///
+    /// REAL: this is the "did the loop stop?" check. A delete that corrupted the
+    /// loop's state would show up here as a second command that never answers.
+    #[test]
+    fn the_loop_keeps_serving_after_a_delete() {
+        let core = admitted_core("after-delete");
+        let (handle, join) = spawn_loop(core);
+
+        for n in 1..=3 {
+            let conv = format!("conv-{n}");
+            create_conversation(&handle, &conv, "x");
+            let task = format!("task-{n}");
+            create_task(&handle, &task, &format!("k{n}"));
+            cancel_task(&handle, &task);
+            attach_run(&handle, &format!("{task}-run"), &task, &conv);
+            let deleted = submit_delete(&handle, &conv, &format!("kd{n}"), &format!("rd{n}"))
+                .expect("delete");
+            assert!(matches!(deleted, ConversationCommandSuccess::Deleted(_)));
+        }
+
+        // A fourth conversation still works after three deletes.
+        create_conversation(&handle, "conv-last", "still alive");
+        assert!(read_conversation(&handle, "conv-last").is_some());
+
+        stop(&handle, join);
+    }
+
+    /// B.3 — a delete that fails inside the transaction leaves no residue.
+    ///
+    /// REAL: the transaction is refused by the cascade's own Task-state check, so
+    /// the whole write rolls back. The assertion is that the Task, the run and the
+    /// conversation are all still readable afterwards.
+    #[test]
+    fn a_failed_delete_leaves_no_partial_state() {
+        let core = admitted_core("failed-residue");
+        let (handle, join) = spawn_loop(core);
+
+        create_conversation(&handle, "conv-res", "residue");
+        create_task(&handle, "task-res", "k-res");
+        attach_run(&handle, "task-res-run", "task-res", "conv-res");
+
+        // Queued -> refused, and the transaction must not have removed anything.
+        assert!(matches!(
+            submit_delete(&handle, "conv-res", "k-res-del", "req-res"),
+            Err(ConversationCommandError::TaskNotTerminal { .. })
+        ));
+        assert!(read_conversation(&handle, "conv-res").is_some());
+        assert!(read_task(&handle, "task-res").is_some());
+
+        // And a later, allowed delete of a different conversation still works, so
+        // the failed transaction left the Store healthy.
+        create_conversation(&handle, "conv-clean", "clean");
+        let deleted = submit_delete(&handle, "conv-clean", "k-clean", "req-clean")
+            .expect("a clean delete must still work");
+        assert!(matches!(deleted, ConversationCommandSuccess::Deleted(_)));
+
+        stop(&handle, join);
+    }
+
+    /* -------------------------------------------------------------------- */
+    /*  C. Idempotency, end to end                                          */
+    /* -------------------------------------------------------------------- */
+
+    /// C.1 — the same key and payload replays the stored report.
+    #[test]
+    fn the_same_key_replays_the_stored_report() {
+        let core = admitted_core("replay");
+        let (handle, join) = spawn_loop(core);
+
+        create_conversation(&handle, "conv-rep", "replay");
+        let first = submit_delete(&handle, "conv-rep", "k-rep", "req-rep").expect("first");
+        let first_report = expect_deleted(&first);
+        assert_eq!(first_report.conversation_id, "conv-rep");
+        assert_eq!(first_report.request_id, "req-rep");
+
+        let second = submit_delete(&handle, "conv-rep", "k-rep", "req-rep").expect("replay");
+        let second_report = expect_deleted(&second);
+        assert_eq!(
+            second_report, first_report,
+            "a replay returns the stored report unchanged"
+        );
+
+        stop(&handle, join);
+    }
+
+    /// C.2 — the same key with a different conversation is a conflict.
+    #[test]
+    fn the_same_key_with_another_conversation_conflicts() {
+        let core = admitted_core("conflict");
+        let (handle, join) = spawn_loop(core);
+
+        create_conversation(&handle, "conv-c1", "first");
+        create_conversation(&handle, "conv-c2", "second");
+        submit_delete(&handle, "conv-c1", "shared-key", "req-c1").expect("first");
+
+        match submit_delete(&handle, "conv-c2", "shared-key", "req-c1") {
+            Err(ConversationCommandError::IdempotencyConflict { key }) => {
+                assert_eq!(key, "shared-key");
+            }
+            other => panic!("expected IdempotencyConflict, got {other:?}"),
+        }
+        // The second conversation is untouched by the conflict.
+        assert!(read_conversation(&handle, "conv-c2").is_some());
+
+        stop(&handle, join);
+    }
+
+    /// C.3 — a different request id under the same key is a conflict too.
+    #[test]
+    fn the_same_key_with_another_request_id_conflicts() {
+        let core = admitted_core("request-id-conflict");
+        let (handle, join) = spawn_loop(core);
+
+        create_conversation(&handle, "conv-rid", "rid");
+        submit_delete(&handle, "conv-rid", "k-rid", "req-original").expect("first");
+
+        match submit_delete(&handle, "conv-rid", "k-rid", "req-different") {
+            Err(ConversationCommandError::IdempotencyConflict { key }) => {
+                assert_eq!(key, "k-rid");
+            }
+            other => panic!("expected IdempotencyConflict, got {other:?}"),
+        }
+
+        stop(&handle, join);
+    }
+
+    /// C.4 — a replay neither re-journals nor re-queues anything.
+    #[test]
+    fn a_replay_writes_nothing_new() {
+        let core = admitted_core("replay-writes");
+        let (handle, join) = spawn_loop(core);
+
+        // The conversation must actually own something, or "the replay added
+        // nothing" would be true for a delete that did nothing either way.
+        create_conversation(&handle, "conv-rw", "replay writes");
+        create_task(&handle, "task-rw", "k-rw-task");
+        cancel_task(&handle, "task-rw");
+        attach_run(&handle, "task-rw-run", "task-rw", "conv-rw");
+
+        let first = expect_deleted(
+            &submit_delete(&handle, "conv-rw", "k-rw", "req-rw").expect("first"),
+        );
+        let replay = expect_deleted(
+            &submit_delete(&handle, "conv-rw", "k-rw", "req-rw").expect("replay"),
+        );
+        // A replay is answered from the stored row, so the report is byte-for-byte
+        // the first one: a second cascade would have found nothing to delete and
+        // reported zeros instead.
+        assert_eq!(replay, first, "a replay must return the stored report");
+        assert!(
+            !first.deleted_task_ids.is_empty() || first.deleted_runs > 0 || first.queued_cleanups > 0
+                || first.deleted_messages > 0,
+            "the first delete must have done some work, or this proves nothing: {first:?}"
+        );
+
+        stop(&handle, join);
+    }
+
+    /// C.5 — a delete of a conversation that never existed is not an error.
+    #[test]
+    fn deleting_an_absent_conversation_reports_empty() {
+        let core = admitted_core("absent");
+        let (handle, join) = spawn_loop(core);
+
+        let outcome = submit_delete(&handle, "conv-never", "k-never", "req-never")
+            .expect("an absent conversation is not a failure");
+        assert!(
+            matches!(outcome, ConversationCommandSuccess::Empty),
+            "expected Empty for an absent conversation, got {outcome:?}"
+        );
+
+        stop(&handle, join);
+    }
+
+    /* -------------------------------------------------------------------- */
+    /*  D. Sequence allocation                                              */
+    /* -------------------------------------------------------------------- */
+
+    /// A conversation delete and a Task command interleave without colliding.
+    ///
+    /// This is the regression for P1-8-3-2 defect 1: the delete used to mint its
+    /// `global_sequence` from `MAX(event_journal)+1`, while a `MutationPlan`
+    /// reserves one from `global_sequence.next_global_sequence` *before* inserting
+    /// its event. Running the two back to back made the second insert collide with
+    /// the first's reserved number.
+    #[test]
+    fn a_delete_and_a_task_command_do_not_collide_on_the_global_sequence() {
+        let core = admitted_core("seq-collide");
+        let (handle, join) = spawn_loop(core);
+
+        // A Task command first: its plan reserves a global sequence.
+        create_conversation(&handle, "conv-seq", "seq");
+        create_task(&handle, "task-seq", "k-seq");
+        cancel_task(&handle, "task-seq");
+        attach_run(&handle, "task-seq-run", "task-seq", "conv-seq");
+
+        // The delete appends its event in the same journal.
+        let deleted = expect_deleted(
+            &submit_delete(&handle, "conv-seq", "k-seq-del", "req-seq").expect("delete"),
+        );
+        assert_eq!(deleted.deleted_task_ids, vec!["task-seq".to_owned()]);
+
+        // And another Task command still works afterwards, so the counter is sane.
+        create_task(&handle, "task-after", "k-after");
+        assert!(read_task(&handle, "task-after").is_some());
+
+        stop(&handle, join);
+    }
+
+    /// Several deletes in a row get distinct, increasing sequences.
+    #[test]
+    fn consecutive_deletes_get_distinct_sequences() {
+        let core = admitted_core("seq-consecutive");
+        let (handle, join) = spawn_loop(core);
+
+        for n in 1..=4 {
+            let conv = format!("conv-seq{n}");
+            create_conversation(&handle, &conv, "x");
+            let task = format!("task-seq{n}");
+            create_task(&handle, &task, &format!("k-seq{n}"));
+            cancel_task(&handle, &task);
+            attach_run(&handle, &format!("{task}-run"), &task, &conv);
+            let deleted = expect_deleted(
+                &submit_delete(&handle, &conv, &format!("kd-seq{n}"), &format!("rd-seq{n}"))
+                    .expect("delete"),
+            );
+            assert_eq!(deleted.deleted_task_ids, vec![task]);
+        }
+
+        // If any two deletes had taken the same global sequence the insert would have
+        // failed, so reaching here at all is the uniqueness assertion. A further
+        // command still committing proves the counter is not stuck.
+        create_task(&handle, "task-final", "k-final");
+        assert!(read_task(&handle, "task-final").is_some());
+
+        stop(&handle, join);
+    }
+
+    /* -------------------------------------------------------------------- */
+    /*  Helpers                                                             */
+    /* -------------------------------------------------------------------- */
+
+    fn wait_for_running(handle: &RuntimeHandle) {
+        let start = Instant::now();
+        while handle.status().state != RuntimeState::Running {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "runtime never reached Running"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn expect_deleted(success: &ConversationCommandSuccess) -> ConversationDeleteReport {
+        match success {
+            ConversationCommandSuccess::Deleted(report) => (**report).clone(),
+            other => panic!("expected Deleted, got {other:?}"),
+        }
+    }
+
+    /// One query on the loop, unwrapped to its response.
+    ///
+    /// `submit_query` answers with a `QuerySubmitOutcome` because the loop may
+    /// refuse or time out; a test that treats either as "the answer" would be
+    /// asserting on a non-answer, so both are turned into a panic here.
+    fn ask(
+        handle: &RuntimeHandle,
+        request: crate::core_query::QueryRequest,
+    ) -> crate::core_query::QueryResponse {
+        match ask_or_error(handle, request) {
+            Ok(response) => response,
+            Err(error) => panic!("the loop refused the query: {error:?}"),
+        }
+    }
+
+    /// The same, but a typed rejection comes back as `Err` instead of a panic.
+    fn ask_or_error(
+        handle: &RuntimeHandle,
+        request: crate::core_query::QueryRequest,
+    ) -> Result<crate::core_query::QueryResponse, crate::core_query::QueryError> {
+        match handle
+            .submit_query(request, Duration::from_secs(5))
+            .expect("query submit")
+        {
+            QuerySubmitOutcome::Observed(response) => Ok(*response),
+            QuerySubmitOutcome::Rejected(error) => Err(error),
+            other => panic!("the loop did not answer the query: {other:?}"),
+        }
+    }
+
+    fn read_conversation(
+        handle: &RuntimeHandle,
+        conversation_id: &str,
+    ) -> Option<crate::core_loop::conversation::Conversation> {
+        match ask(
+            handle,
+            crate::core_query::QueryRequest::Conversation {
+                conversation_id: conversation_id.to_owned(),
+            },
+        ) {
+            crate::core_query::QueryResponse::Conversation(item) => item,
+            other => panic!("unexpected query response: {other:?}"),
+        }
+    }
+
+    fn read_task(
+        handle: &RuntimeHandle,
+        task_id: &str,
+    ) -> Option<crate::core_loop::persistence::TaskQueryItem> {
+        match ask_or_error(
+            handle,
+            crate::core_query::QueryRequest::Task {
+                task_id: task_id.to_owned(),
+            },
+        ) {
+            Ok(crate::core_query::QueryResponse::Task(item)) => Some(item),
+            // A deleted Task is reported as `TaskNotFound`, which is the "absent"
+            // this helper is asked about.
+            Err(crate::core_query::QueryError::TaskNotFound { .. }) => None,
+            Ok(other) => panic!("unexpected query response: {other:?}"),
+            Err(other) => panic!("unexpected query error: {other:?}"),
+        }
+    }
+
+    /// Drive a Task to `cancelled` through the real command path.
+    ///
+    /// `cancelled` is a terminal state a host may set: `completed` and `failed` are
+    /// execution outcomes and are reserved for the execution-result path
+    /// (`task_command.rs:377`), which is not what this test is about.
+    fn cancel_task(handle: &RuntimeHandle, task_id: &str) {
+        let revision = read_task(handle, task_id).expect("task").revision;
+        for (target, tag) in [(aether_domain::TaskStatus::Cancelled, "cancel")] {
+            let command = TaskCommand::TransitionTask {
+                origin: CommandOrigin::LocalHost,
+                request_id: format!("req-{task_id}-{tag}"),
+                idempotency_key: format!("k-{task_id}-{tag}"),
+                task_id: task_id.to_owned(),
+                target_status: target,
+                expected_revision: revision,
+                provenance: provenance(),
+            };
+            match handle
+                .submit_task(command, Duration::from_secs(5))
+                .expect("submit transition")
+            {
+                super::TaskSubmitOutcome::Committed(success) => {
+                    // The stored status is the wire word; compare against it so the
+                    // test fails on a wrong state rather than on a formatting change.
+                    assert_eq!(success.task.status, "cancelled");
+                }
+                other => panic!("transition to {target:?} was not committed: {other:?}"),
+            }
+        }
+    }
+
+    /* -------------------------------------------------------------------- */
+    /*  Direct seeding, for the states the command path cannot produce      */
+    /* -------------------------------------------------------------------- */
+
+    fn with_store(path: &std::path::Path, mutation: impl FnOnce(&mut crate::core_loop::Store)) {
+        use crate::core_gate::CoreQuarantineGate;
+        use crate::core_loop::persistence::process_owner::ProcessWriterOwner;
+        let platform = TestPlatform::new();
+        let owner = ProcessWriterOwner::acquire(&platform, path).expect("writer owner");
+        let gate = CoreQuarantineGate::new();
+        let mut store = crate::core_loop::Store::open_with_owner(path, 50, &owner, &gate)
+            .expect("open store");
+        mutation(&mut store);
+        store.close().expect("close store");
+    }
+
+    fn seed_task_row(store: &mut crate::core_loop::Store, task_id: &str, status: &str) {
+        use crate::core_loop::persistence::{MutationPlan, TaskStateDraft};
+        let plan = MutationPlan::new()
+            .allocate_sequences("task", task_id, 1_000)
+            .bump_aggregate_revision("task", task_id, 0, 1_000)
+            .upsert_task_state(TaskStateDraft {
+                task_id: task_id.to_owned(),
+                run_id: format!("{task_id}-run"),
+                agent_id: "agent-1".to_owned(),
+                title: task_id.to_owned(),
+                description: String::new(),
+                status: status.to_owned(),
+                provenance_json: "{}".to_owned(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            });
+        store.apply_plan(&plan).expect("seed task");
+    }
+
+    /// Seed a `ready` run for an already-seeded Task.
+    fn seed_ready_run_row(store: &mut crate::core_loop::Store, task_id: &str, run_id: &str) {
+        {
+            // Created through the real processor and walked to `ready`, so the real
+            // scheduler will dispatch it. The store-level processor is the same one
+            // the loop uses.
+            use crate::core_loop::agent_run::{AgentRunCommand, AgentRunProcessor};
+            AgentRunProcessor
+                .execute(
+                    store,
+                    &AgentRunCommand::Create {
+                        agent_run_id: run_id.to_owned(),
+                        task_id: task_id.to_owned(),
+                        metadata_json: "{}".to_owned(),
+                        now_ms: 2_000,
+                        provenance_json: "{}".to_owned(),
+                    },
+                )
+                .expect("seed run create");
+            walk_run_to_ready(store, run_id);
+        }
+    }
+
+    /// Walk a freshly created run to `created -> planning -> ready`.
+    fn walk_run_to_ready(store: &mut crate::core_loop::Store, run_id: &str) {
+        use crate::core_loop::agent_run::{
+            AgentRunCommand, AgentRunProcessor, AgentRunTransition, AttemptDirective,
+        };
+        use aether_agent::AgentRunStatus;
+        for (target, now) in [
+            (AgentRunStatus::Planning, 2_100),
+            (AgentRunStatus::Ready, 2_200),
+        ] {
+            let current = store.agent_run(run_id).expect("read").expect("run");
+            AgentRunProcessor
+                .execute(
+                    store,
+                    &AgentRunCommand::Transition(AgentRunTransition {
+                        agent_run_id: run_id.to_owned(),
+                        expected_revision: current.revision,
+                        target,
+                        failure_code: None,
+                        cancel_requested: false,
+                        now_ms: now,
+                        provenance_json: "{}".to_owned(),
+                        attempt: AttemptDirective::Preserve,
+                        result_json: None,
+                        recovery_state: None,
+                    }),
+                )
+                .unwrap_or_else(|error| panic!("walk to {target:?}: {error:?}"));
+        }
+    }
 }

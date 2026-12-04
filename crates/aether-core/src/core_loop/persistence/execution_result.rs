@@ -217,6 +217,7 @@ pub(crate) fn commit_execution_result_with_steps(
             run_id: task.run_id.clone(),
             agent_id: task.agent_id.clone(),
             title: task.title.clone(),
+            description: task.description.clone(),
             status: expected_status.to_owned(),
             provenance_json: task.provenance_json.clone(),
             created_at_ms: task.created_at_ms,

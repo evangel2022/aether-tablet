@@ -141,6 +141,11 @@ pub struct TaskView {
     pub run_id: String,
     pub agent_id: String,
     pub title: String,
+    /// The stored user description (P1-3A-12); empty when none was given.
+    ///
+    /// Never `None`: "no description" and "the row predates schema v9" are the
+    /// same observable thing to a reader, and both are honestly `""`.
+    pub description: String,
     /// `None` when the persisted status string is not a known status.
     pub status: Option<TaskStatusView>,
     /// Raw persisted status, always available for diagnostics.
@@ -251,6 +256,44 @@ pub struct AgentRunView {
     /// Persisted beside the lifecycle, not inside the domain `AgentRun`, so a
     /// reader that shows "which attempt is this" asks the view, not the domain.
     pub attempt_id: Option<String>,
+}
+
+/// P1-3A-3-B2: the delivered result of one AgentRun, as served to an API caller.
+///
+/// The content and its digest are both exposed so a reader can recompute the
+/// digest itself rather than trusting the server. `model_id` stays `None` for
+/// deterministic deliveries; the database CHECK constraint enforces that, and
+/// this view never invents a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentResultView {
+    pub result_id: String,
+    pub agent_run_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    /// `complete`, `partial`, `failed` or `empty`.
+    pub result_status: String,
+    /// `text`, `markdown` or `json`.
+    pub content_kind: String,
+    pub content: String,
+    /// `sha256:<hex>` over the exact UTF-8 bytes of `content`.
+    pub digest: String,
+    /// `verified`, `unverified` or `rejected`.
+    pub verification: String,
+    /// `deterministic` or `llm`.
+    pub executor_kind: String,
+    /// Always `null` when `executor_kind` is `deterministic`.
+    pub model_id: Option<String>,
+    /// P1-3A-7C: where the content came from, exactly as the runtime stored it.
+    ///
+    /// This is the persisted `agent_results.provenance_json` string — a small JSON
+    /// object naming the provider, model, request id and token counts for a model
+    /// delivery. It is carried as a **string**, matching how the column is stored
+    /// and how every other opaque JSON column in this API (`metadata_json`,
+    /// `evidence_json`) is exposed. A client parses it if it cares; a client that
+    /// does not is unaffected, and the server never invents or reshapes its
+    /// contents.
+    pub provenance_json: String,
+    pub created_at_ms: u64,
 }
 
 impl AgentRunView {
@@ -460,6 +503,16 @@ pub enum CoreApiError {
     TaskNotFound { task_id: String },
     /// P1-2C: the AgentRun does not exist.
     AgentRunNotFound { agent_run_id: String },
+    /// P1-5: the conversation does not exist.
+    ConversationNotFound { conversation_id: String },
+    /// P1-5: the artifact does not exist.
+    ArtifactNotFound { artifact_id: String },
+    /// P1-5: the artifact exists but its bytes are missing or damaged.
+    ///
+    /// Distinct from `ArtifactNotFound`: the metadata row is real, so the user
+    /// asked for something that should exist. Reporting "not found" would hide a
+    /// corrupted delivery.
+    ArtifactUnavailable { artifact_id: String, reason: String },
     /// P1-2D-B: the AgentRun id already belongs to a different Task.
     AgentRunOwnershipConflict {
         agent_run_id: String,
@@ -490,6 +543,12 @@ pub enum CoreApiError {
     AgentRunNotRecoverable { agent_run_id: String, reason: String },
     /// P1-2E-B2-4B: the decision was already recorded; the call changed nothing.
     AgentRunAlreadyDecided { agent_run_id: String },
+    /// P1-3A-3-B2: this AgentRun has no delivered result.
+    ///
+    /// Not an error in the Core's own terms -- a failed run, or one that
+    /// completed before results existed, legitimately has none -- but an API
+    /// caller asked for a thing that is not there, so it maps to 404.
+    AgentResultNotFound { agent_run_id: String },
     /// The runtime is not accepting work (not running, shutting down, failed).
     RuntimeUnavailable(String),
     /// Admission rejected the command (queue full, admission closed).
@@ -512,6 +571,16 @@ impl std::fmt::Display for CoreApiError {
             Self::AgentRunNotFound { agent_run_id } => {
                 write!(f, "agent run not found: {agent_run_id}")
             }
+            Self::ConversationNotFound { conversation_id } => {
+                write!(f, "conversation not found: {conversation_id}")
+            }
+            Self::ArtifactNotFound { artifact_id } => {
+                write!(f, "artifact not found: {artifact_id}")
+            }
+            Self::ArtifactUnavailable {
+                artifact_id,
+                reason,
+            } => write!(f, "artifact {artifact_id} is unavailable: {reason}"),
             Self::AgentRunOwnershipConflict {
                 agent_run_id,
                 expected_task_id,
@@ -542,6 +611,9 @@ impl std::fmt::Display for CoreApiError {
             Self::AgentRunAlreadyDecided { agent_run_id } => {
                 write!(f, "agent run {agent_run_id} already records this decision")
             }
+            Self::AgentResultNotFound { agent_run_id } => {
+                write!(f, "agent run {agent_run_id} has no delivered result")
+            }
             Self::RuntimeUnavailable(m) => write!(f, "runtime unavailable: {m}"),
             Self::AdmissionRejected { reason, retryable } => {
                 write!(f, "admission rejected: {reason} (retryable={retryable})")
@@ -567,6 +639,13 @@ pub struct TaskCreateRequest {
     pub run_id: String,
     pub agent_id: String,
     pub title: String,
+    /// The user's free-text description of the Task (P1-3A-12).
+    ///
+    /// Optional by design: a Task may be described by its title alone, in which
+    /// case this is empty. It is stored verbatim (subject to the schema's byte
+    /// bound) and later travels to an executor as context, never as an
+    /// instruction from the system.
+    pub description: String,
     /// Stable idempotency key; the same key with the same payload replays.
     pub idempotency_key: String,
     /// Stable request identity used for command correlation.
@@ -607,6 +686,12 @@ impl TaskTransitionRequest {
 pub struct CoreTaskApi {
     handle: RuntimeHandle,
     timeout: Duration,
+    /// P1-5: where delivered payloads are read back from.
+    ///
+    /// A trait object because `aether-core` has no filesystem capability under
+    /// TD-02. `None` means this handle cannot serve downloads, which is reported
+    /// as unavailable rather than as a missing artifact.
+    artifact_store: Option<std::sync::Arc<dyn crate::core_loop::artifact_store::ArtifactStore>>,
 }
 
 impl std::fmt::Debug for CoreTaskApi {
@@ -620,7 +705,18 @@ impl CoreTaskApi {
         Self {
             handle,
             timeout: DEFAULT_COMMAND_TIMEOUT,
+            artifact_store: None,
         }
+    }
+
+    /// P1-5: install the artifact store downloads read payloads from.
+    #[must_use]
+    pub fn with_artifact_store(
+        mut self,
+        store: std::sync::Arc<dyn crate::core_loop::artifact_store::ArtifactStore>,
+    ) -> Self {
+        self.artifact_store = Some(store);
+        self
     }
 
     /// Override the per-call command budget.
@@ -657,6 +753,7 @@ impl CoreTaskApi {
             run_id: request.run_id,
             agent_id: request.agent_id,
             title: request.title,
+            description: request.description,
             provenance: api_provenance()?,
         };
         self.submit_task(command)
@@ -720,6 +817,87 @@ impl CoreTaskApi {
             idempotency_key,
             request_id,
         )
+    }
+
+    /// Delete a terminal Task and everything that belongs exclusively to it.
+    ///
+    /// # Worker safety comes first
+    ///
+    /// The agent-slot check runs before anything else, and before the revision
+    /// fence, exactly as the human-recovery path does it. Three outcomes, all of
+    /// which are safe:
+    ///
+    /// * the slot is free -- the delete may proceed to its own checks;
+    /// * the slot is held -- refused, because a terminal row does not mean the
+    ///   attempt stopped (`cancel_requested` is a cooperative signal, and
+    ///   `status = cancelled` is written by the loop, not by the executor);
+    /// * the loop did not answer -- refused, because idleness was not proven. This
+    ///   is the case that matters most: treating "no answer" as "free" would let a
+    ///   delete race a live attempt.
+    ///
+    /// A Task with several runs is checked for every one of them: an agent slot can
+    /// only hold one attempt at a time, but the check costs nothing and a future
+    /// scheduler with more concurrency would be covered without revisiting this.
+    pub fn delete_task(
+        &self,
+        task_id: &str,
+        expected_revision: u64,
+        idempotency_key: &str,
+        request_id: &str,
+    ) -> Result<CommandOutcome, CoreApiError> {
+        if task_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "task_id must not be empty".to_owned(),
+            ));
+        }
+
+        // --- 1. Worker safety, fail-closed, before the fence ------------------
+        //
+        // A Task that no longer exists has no run that could be executing, so there
+        // is nothing for the barrier to protect -- and asking for its runs would
+        // fail with `TaskNotFound`, which is exactly the answer a legitimate replay
+        // must be allowed to get past. So the "no such Task" case is turned into an
+        // empty run list here.
+        //
+        // This does NOT make a repeat delete succeed on its own: the command still
+        // goes to the Core, which reads the Task, and only a stored, committed
+        // idempotency record lets it answer as a replay. With no such record the
+        // Core answers `TaskNotFound` and the caller sees 404. Any other read
+        // failure (runtime down, persistence error) is still propagated -- it is
+        // never treated as "absent".
+        //
+        // A Task that *does* exist always goes through the barrier below.
+        let runs = match self.list_agent_runs_for_task(task_id, None) {
+            Ok(list) => list.items,
+            Err(CoreApiError::TaskNotFound { .. }) => Vec::new(),
+            Err(other) => return Err(other),
+        };
+        for run in runs {
+            match self.handle.agent_run_in_flight(&run.agent_run_id, self.timeout) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(CoreApiError::AgentRunWorkerActive {
+                        agent_run_id: run.agent_run_id.clone(),
+                    })
+                }
+                Err(_) => {
+                    return Err(CoreApiError::RuntimeUnavailable(
+                        "runtime did not answer the in-flight query".to_owned(),
+                    ))
+                }
+            }
+        }
+
+        // --- 2. The command --------------------------------------------------
+        let command = TaskCommand::DeleteTask {
+            origin: CommandOrigin::LocalHost,
+            request_id: request_id.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+            task_id: task_id.to_owned(),
+            expected_revision,
+            provenance: api_provenance()?,
+        };
+        self.submit_task(command)
     }
 
     /// Read one Task.
@@ -936,6 +1114,74 @@ impl CoreTaskApi {
         }
     }
 
+    /// P1-3A-7B: record a cooperative cancellation request for one AgentRun.
+    ///
+    /// This sets the *intent* (`cancel_requested` on the row) without moving the
+    /// status. The runtime observes it and signals the in-flight executor, which
+    /// is what lets a running attempt stop waiting on a provider call.
+    ///
+    /// # Why intent, not a transition
+    ///
+    /// Moving an executing run straight to `cancelled` would rewrite the row
+    /// underneath a live worker. Recording intent lets the attempt itself finish
+    /// the transition: it returns `Cancelled`, and the runtime commits that as the
+    /// terminal state — the same path every other outcome takes.
+    ///
+    /// # Fencing
+    ///
+    /// A stale `expected_revision` is a 409, so a retry after a lost race cannot
+    /// mark a run cancelled that has already moved on.
+    pub fn request_agent_run_cancellation(
+        &self,
+        agent_run_id: &str,
+        expected_revision: u64,
+    ) -> Result<AgentRunView, CoreApiError> {
+        if agent_run_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "agent_run_id must not be empty".to_owned(),
+            ));
+        }
+        let current = self.get_agent_run(agent_run_id)?;
+        if current.revision != expected_revision {
+            return Err(CoreApiError::AgentRunRevisionConflict {
+                expected: expected_revision,
+                actual: current.revision,
+            });
+        }
+
+        // A run that already finished has nothing to cancel. Returning it
+        // unchanged is idempotent and avoids rewriting a terminal row.
+        match current.status {
+            aether_agent::AgentRunStatus::Completed
+            | aether_agent::AgentRunStatus::Failed
+            | aether_agent::AgentRunStatus::Cancelled => return Ok(current),
+            _ => {}
+        }
+
+        let command = crate::core_loop::agent_run::AgentRunCommand::RequestCancellation {
+            agent_run_id: current.agent_run_id.clone(),
+            expected_revision: current.revision,
+            now_ms: now_ms_epoch(),
+            provenance_json: serde_json::to_string(&api_provenance()?).map_err(|error| {
+                CoreApiError::InvalidRequest(format!(
+                    "cannot serialize command provenance: {error}"
+                ))
+            })?,
+        };
+        match self.handle.submit_agent_run(command, self.timeout) {
+            Ok(success) => agent_run_view(&success.agent_run, None),
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Rejected(error)) => {
+                Err(map_agent_run_error(error))
+            }
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Unavailable(reason)) => {
+                Err(CoreApiError::RuntimeUnavailable(reason))
+            }
+            Err(crate::core_loop::agent_run::AgentRunCommandWireError::Pending) => Err(
+                CoreApiError::RuntimeUnavailable("agent run command still pending".to_owned()),
+            ),
+        }
+    }
+
     /// P1-2E-B2-4B: record one human recovery decision about an unsettled run.
     ///
     /// # Worker safety
@@ -1075,6 +1321,231 @@ impl CoreTaskApi {
     }
 
     /// Read one AgentRun.
+    /* ---------------------------------------------------------------- */
+    /*  P1-5: conversations, messages and artifacts                      */
+    /* ---------------------------------------------------------------- */
+
+    /// Submit one conversation command and return what it produced.
+    pub fn submit_conversation_command(
+        &self,
+        command: crate::core_loop::conversation_command::ConversationCommand,
+    ) -> Result<
+        crate::core_loop::conversation_command::ConversationCommandSuccess,
+        CoreApiError,
+    > {
+        match crate::core_loop::submit_conversation(&self.handle, command, self.timeout) {
+            Ok(success) => Ok(success),
+            Err(error) => Err(map_conversation_error(error)),
+        }
+    }
+
+    /// P1-8-3: delete a conversation and everything that belongs exclusively to it.
+    ///
+    /// The worker-safety check, the Task-ownership check, the terminal-state check
+    /// and the cascade all run inside one runtime command. That is not a matter of
+    /// style: `task_state` has no conversation column, so "which Tasks are this
+    /// chat's" is only knowable through its runs, and asking several times from
+    /// here would leave a window in which a scheduler tick could start a new
+    /// attempt. One loop iteration closes it.
+    pub fn delete_conversation(
+        &self,
+        conversation_id: &str,
+        idempotency_key: &str,
+        request_id: &str,
+    ) -> Result<crate::core_loop::conversation_command::ConversationDeleteReport, CoreApiError> {
+        if conversation_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "conversation_id must not be empty".to_owned(),
+            ));
+        }
+        if idempotency_key.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "idempotency_key must not be empty".to_owned(),
+            ));
+        }
+        if request_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "request_id must not be empty".to_owned(),
+            ));
+        }
+        let command = crate::core_loop::conversation_command::ConversationCommand::Delete {
+            conversation_id: conversation_id.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+            request_id: request_id.to_owned(),
+        };
+        match self.submit_conversation_command(command)? {
+            crate::core_loop::conversation_command::ConversationCommandSuccess::Deleted(report) => {
+                Ok(*report)
+            }
+            // "Already gone": the conversation was not there. The caller asked for an
+            // end state, and the end state holds, so this is reported as an empty
+            // report rather than an error.
+            crate::core_loop::conversation_command::ConversationCommandSuccess::Empty => {
+                Ok(crate::core_loop::conversation_command::ConversationDeleteReport {
+                    conversation_id: conversation_id.to_owned(),
+                    deleted_task_ids: Vec::new(),
+                    deleted_runs: 0,
+                    deleted_results: 0,
+                    deleted_recoveries: 0,
+                    deleted_messages: 0,
+                    deleted_artifacts: 0,
+                    queued_cleanups: 0,
+                    request_id: request_id.to_owned(),
+                })
+            }
+            other => Err(CoreApiError::ReadFailed(format!(
+                "unexpected conversation delete result: {other:?}"
+            ))),
+        }
+    }
+
+    /// Every conversation, most recently touched first.
+    pub fn list_conversations(&self, limit: Option<u32>) -> Result<Vec<ConversationView>, CoreApiError> {
+        match self.submit_query(QueryRequest::Conversations { limit })? {
+            QueryResponse::Conversations(items) => {
+                Ok(items.into_iter().map(ConversationView::from).collect())
+            }
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// One conversation.
+    pub fn get_conversation(&self, conversation_id: &str) -> Result<ConversationView, CoreApiError> {
+        if conversation_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "conversation_id must not be empty".to_owned(),
+            ));
+        }
+        match self.submit_query(QueryRequest::Conversation {
+            conversation_id: conversation_id.to_owned(),
+        })? {
+            QueryResponse::Conversation(Some(conversation)) => Ok(ConversationView::from(conversation)),
+            QueryResponse::Conversation(None) => Err(CoreApiError::ConversationNotFound {
+                conversation_id: conversation_id.to_owned(),
+            }),
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// The messages of one conversation, oldest first.
+    ///
+    /// An unknown conversation yields an empty list; ask for the conversation
+    /// itself to tell "no messages" from "no such chat".
+    pub fn list_messages(&self, conversation_id: &str) -> Result<Vec<MessageView>, CoreApiError> {
+        if conversation_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "conversation_id must not be empty".to_owned(),
+            ));
+        }
+        match self.submit_query(QueryRequest::Messages {
+            conversation_id: conversation_id.to_owned(),
+        })? {
+            QueryResponse::Messages(items) => Ok(items.into_iter().map(MessageView::from).collect()),
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// Every artifact delivered into one conversation, oldest first.
+    ///
+    /// Read-only. Each entry names the message it was delivered with, which is
+    /// what lets a client put a file under the request that produced it -- and
+    /// what makes the panel survive a reload: the association is read back from
+    /// the Store rather than remembered in a page.
+    ///
+    /// The views carry no filesystem location and no storage key. A caller
+    /// downloads a payload by `artifact_id`; the Host resolves the key.
+    ///
+    /// An unknown conversation yields an empty list; the caller distinguishes it
+    /// from "no artifacts" with [`CoreTaskApi::get_conversation`], exactly as it
+    /// does for messages.
+    pub fn list_artifacts(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<ArtifactView>, CoreApiError> {
+        if conversation_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "conversation_id must not be empty".to_owned(),
+            ));
+        }
+        match self.submit_query(QueryRequest::ArtifactsForConversation {
+            conversation_id: conversation_id.to_owned(),
+        })? {
+            QueryResponse::Artifacts(items) => {
+                Ok(items.iter().map(ArtifactView::from).collect())
+            }
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// One artifact's metadata.
+    ///
+    /// The view carries no filesystem location: a caller addresses a payload by
+    /// id and the Host resolves it.
+    pub fn get_artifact(&self, artifact_id: &str) -> Result<ArtifactView, CoreApiError> {
+        if artifact_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "artifact_id must not be empty".to_owned(),
+            ));
+        }
+        match self.submit_query(QueryRequest::Artifact {
+            artifact_id: artifact_id.to_owned(),
+        })? {
+            QueryResponse::Artifact(Some(artifact)) => Ok(ArtifactView::from(&artifact)),
+            QueryResponse::Artifact(None) => Err(CoreApiError::ArtifactNotFound {
+                artifact_id: artifact_id.to_owned(),
+            }),
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// Read one artifact's bytes, verifying them against the stored digest.
+    ///
+    /// The bytes come from the artifact store this handle was built with; the
+    /// metadata comes from the Store. Both must agree, which is why this is one
+    /// call rather than two the caller might combine in the wrong order.
+    pub fn read_artifact_bytes(&self, artifact_id: &str) -> Result<ArtifactDownload, CoreApiError> {
+        let view = self.get_artifact(artifact_id)?;
+        let Some(store) = self.artifact_store.as_ref() else {
+            return Err(CoreApiError::RuntimeUnavailable(
+                "artifact storage is not installed".to_owned(),
+            ));
+        };
+        // The storage key is server-side only, so it is read here rather than
+        // through the view (which deliberately does not carry it).
+        let key = match self.submit_query(QueryRequest::ArtifactStorageKey {
+            artifact_id: artifact_id.to_owned(),
+        })? {
+            QueryResponse::ArtifactStorageKey(Some(key)) => key,
+            QueryResponse::ArtifactStorageKey(None) => {
+                return Err(CoreApiError::ArtifactNotFound {
+                    artifact_id: artifact_id.to_owned(),
+                })
+            }
+            _ => {
+                return Err(CoreApiError::ReadFailed(
+                    "unexpected query response shape".to_owned(),
+                ))
+            }
+        };
+        let bytes = store.read_verified(&key, &view.digest).map_err(|error| {
+            CoreApiError::ArtifactUnavailable {
+                artifact_id: artifact_id.to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
+        Ok(ArtifactDownload { view, bytes })
+    }
+
     pub fn get_agent_run(&self, agent_run_id: &str) -> Result<AgentRunView, CoreApiError> {
         if agent_run_id.trim().is_empty() {
             return Err(CoreApiError::InvalidRequest(
@@ -1180,6 +1651,53 @@ impl CoreTaskApi {
                 }))
             }
             crate::core_query::QueryResponse::AgentRunRecoveryHistory(None) => Ok(None),
+            _ => Err(CoreApiError::ReadFailed(
+                "unexpected query response shape".to_owned(),
+            )),
+        }
+    }
+
+    /// P1-3A-3-B2: read the delivered result of one AgentRun.
+    ///
+    /// Returns `None` when the run has no delivery. That is a normal state, not
+    /// a failure: a run that failed, or one that completed before results
+    /// existed, simply has nothing to hand back. The caller decides how to
+    /// present it (the HTTP layer maps `None` to 404).
+    ///
+    /// Read-only: serving this never writes and never changes run state.
+    pub fn agent_run_result(
+        &self,
+        agent_run_id: &str,
+    ) -> Result<Option<AgentResultView>, CoreApiError> {
+        if agent_run_id.trim().is_empty() {
+            return Err(CoreApiError::InvalidRequest(
+                "agent_run_id must not be empty".to_owned(),
+            ));
+        }
+        match self.submit_query(crate::core_query::QueryRequest::AgentRunResult {
+            agent_run_id: agent_run_id.to_owned(),
+        })? {
+            crate::core_query::QueryResponse::AgentRunResult(Some(snapshot)) => {
+                Ok(Some(AgentResultView {
+                    result_id: snapshot.result_id,
+                    agent_run_id: snapshot.agent_run_id,
+                    task_id: snapshot.task_id,
+                    attempt_id: snapshot.attempt_id,
+                    result_status: snapshot.result_status,
+                    content_kind: snapshot.content_kind,
+                    content: snapshot.content,
+                    digest: snapshot.content_digest,
+                    verification: snapshot.verification,
+                    executor_kind: snapshot.executor_kind,
+                    model_id: snapshot.model_id,
+                    // P1-3A-7C: carried, not dropped. The audit that produced this
+                    // fix found the snapshot had the value while the view quietly
+                    // discarded it, so the HTTP layer could never show it.
+                    provenance_json: snapshot.provenance_json,
+                    created_at_ms: snapshot.created_at_ms,
+                }))
+            }
+            crate::core_query::QueryResponse::AgentRunResult(None) => Ok(None),
             _ => Err(CoreApiError::ReadFailed(
                 "unexpected query response shape".to_owned(),
             )),
@@ -1354,6 +1872,7 @@ fn task_view(item: crate::core_loop::TaskQueryItem) -> Result<TaskView, CoreApiE
         run_id: item.run_id,
         agent_id: item.agent_id,
         title: item.title,
+        description: item.description,
         status_wire: item.status,
         provenance,
         created_at_ms: item.created_at_ms,
@@ -1369,6 +1888,7 @@ fn task_state_view(state: &crate::core_loop::TaskState) -> Result<TaskView, Core
         run_id: state.run_id.clone(),
         agent_id: state.agent_id.clone(),
         title: state.title.clone(),
+        description: state.description.clone(),
         status: TaskStatusView::from_wire(&state.status),
         status_wire: state.status.clone(),
         provenance,
@@ -1456,6 +1976,78 @@ fn map_query_error(error: QueryError) -> CoreApiError {
     }
 }
 
+/// Map a conversation command failure onto the application error model.
+///
+/// The command layer's codes are the contract; this keeps them (so a client sees
+/// `AGENT_RUN_ALREADY_ATTACHED` rather than a generic failure) while routing each
+/// one to the HTTP status its meaning deserves.
+fn map_conversation_error(
+    error: crate::core_loop::conversation_command::ConversationCommandError,
+) -> CoreApiError {
+    use crate::core_loop::conversation_command::ConversationCommandError as E;
+    match error {
+        E::ConversationNotFound => CoreApiError::ConversationNotFound {
+            conversation_id: String::new(),
+        },
+        E::MessageNotInConversation { message_id } => CoreApiError::InvalidRequest(format!(
+            "message {message_id} does not belong to this conversation"
+        )),
+        E::RunNotFound { agent_run_id } => CoreApiError::AgentRunNotFound { agent_run_id },
+        E::RunAlreadyAttached {
+            agent_run_id,
+            conversation_id,
+        } => CoreApiError::AgentRunOwnershipConflict {
+            agent_run_id,
+            expected_task_id: conversation_id,
+            actual_task_id: String::new(),
+        },
+        E::EmptyDelivery => CoreApiError::InvalidRequest("delivery is empty".to_owned()),
+        E::ArtifactTooLarge { size, limit } => CoreApiError::InvalidRequest(format!(
+            "artifact is {size} bytes, limit is {limit}"
+        )),
+        E::ArtifactStore(detail) => CoreApiError::ArtifactUnavailable {
+            artifact_id: String::new(),
+            reason: detail,
+        },
+        E::InvalidRequest(detail) => CoreApiError::InvalidRequest(detail),
+        E::Persistence(detail) => {
+            // A delivery aimed at a conversation the run does not belong to is a
+            // conflict on a well-formed request, not a storage failure. The store
+            // reports it as `Persistence` because that is the envelope it has for
+            // "refused", so the two messages it produces are recognised here and
+            // given the status their meaning deserves. Matching on the message is
+            // deliberate and narrow: the alternative is a new Core error variant,
+            // which would change the command layer's vocabulary for a mapping
+            // decision that belongs to the transport.
+            if detail.starts_with("run belongs to conversation ")
+                || detail == "run is not attached to a conversation"
+            {
+                CoreApiError::AgentRunOwnershipConflict {
+                    agent_run_id: String::new(),
+                    expected_task_id: String::new(),
+                    actual_task_id: String::new(),
+                }
+            } else {
+                CoreApiError::PersistenceFailure(detail)
+            }
+        }
+        // P1-8-3: the two conversation-delete refusals keep their own meaning
+        // rather than collapsing into a generic persistence failure: a caller has
+        // to be able to tell "cancel that Task first" from "another chat owns it".
+        E::TaskNotTerminal { task_id, status } => CoreApiError::InvalidRequest(format!(
+            "task {task_id} is not terminal (status={status}); cancel it before deleting the conversation"
+        )),
+        E::TaskNotExclusivelyOwned { task_id } => CoreApiError::InvalidRequest(format!(
+            "task {task_id} is also owned by another conversation"
+        )),
+        E::WorkerActive { agent_run_id } => CoreApiError::AgentRunWorkerActive { agent_run_id },
+        E::RuntimeUnavailable(detail) => CoreApiError::RuntimeUnavailable(detail),
+        E::IdempotencyConflict { key } => CoreApiError::InvalidRequest(format!(
+            "idempotency key {key} was used for a different request"
+        )),
+    }
+}
+
 fn map_rejection(rejection: RuntimeRejection) -> CoreApiError {
     match rejection {
         RuntimeRejection::NotRunning
@@ -1525,6 +2117,7 @@ pub fn task_snapshot_from_row(
         run_id: wire_run_id(&item.run_id)?,
         agent_id: wire_agent_id(&item.agent_id)?,
         title: item.title.clone(),
+        description: item.description.clone(),
         status: domain_status_of(status),
         provenance,
         revision,
@@ -1557,6 +2150,7 @@ pub fn task_snapshot_from_view(view: &TaskView) -> Result<aether_protocol::TaskS
         run_id: wire_run_id(&view.run_id)?,
         agent_id: wire_agent_id(&view.agent_id)?,
         title: view.title.clone(),
+        description: view.description.clone(),
         status: domain_status_of(status),
         provenance: view.provenance.clone(),
         revision,
@@ -1661,5 +2255,99 @@ fn decode_detail(record: &crate::core_loop::EventRecord) -> TaskEventDetail {
             reason: str_of("reason"),
         },
         _ => unsupported(),
+    }
+}
+
+
+/* -------------------------------------------------------------------------- */
+/*  P1-5: conversation, message and artifact views                            */
+/* -------------------------------------------------------------------------- */
+
+/// One artifact's metadata together with its verified bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactDownload {
+    pub view: ArtifactView,
+    /// The exact bytes stored, already verified against `view.digest`.
+    pub bytes: Vec<u8>,
+}
+
+/// One conversation as the API presents it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationView {
+    pub conversation_id: String,
+    /// `''` when the conversation has no title yet. Never invented.
+    pub title: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// One message as the API presents it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageView {
+    pub message_id: String,
+    pub conversation_id: String,
+    /// `user`, `assistant` or `system`.
+    pub role: String,
+    pub content: String,
+    /// The run that produced an assistant delivery; `None` for user messages.
+    pub agent_run_id: Option<String>,
+    pub created_at_ms: u64,
+}
+
+/// One delivered file as the API presents it.
+///
+/// Deliberately carries no filesystem location. A caller addresses a payload by
+/// `artifact_id` and the Host resolves it; the storage key stays server-side
+/// because exposing it would hand out the one thing the Core generates to keep
+/// paths unguessable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactView {
+    pub artifact_id: String,
+    pub agent_run_id: String,
+    pub originating_message_id: Option<String>,
+    pub filename: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+    /// `sha256:<hex>` over the exact bytes.
+    pub digest: String,
+    pub created_at_ms: u64,
+}
+
+impl From<crate::core_loop::conversation::Conversation> for ConversationView {
+    fn from(value: crate::core_loop::conversation::Conversation) -> Self {
+        Self {
+            conversation_id: value.conversation_id,
+            title: value.title,
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
+        }
+    }
+}
+
+impl From<crate::core_loop::conversation::Message> for MessageView {
+    fn from(value: crate::core_loop::conversation::Message) -> Self {
+        Self {
+            message_id: value.message_id,
+            conversation_id: value.conversation_id,
+            role: value.role.as_str().to_owned(),
+            content: value.content,
+            agent_run_id: value.agent_run_id,
+            created_at_ms: value.created_at_ms,
+        }
+    }
+}
+
+impl From<&crate::core_loop::conversation::Artifact> for ArtifactView {
+    fn from(value: &crate::core_loop::conversation::Artifact) -> Self {
+        Self {
+            artifact_id: value.artifact_id.clone(),
+            agent_run_id: value.agent_run_id.clone(),
+            originating_message_id: value.originating_message_id.clone(),
+            filename: value.filename.clone(),
+            media_type: value.media_type.clone(),
+            size_bytes: value.size_bytes,
+            digest: value.digest.clone(),
+            created_at_ms: value.created_at_ms,
+        }
     }
 }

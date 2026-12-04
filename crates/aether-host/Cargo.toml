@@ -34,6 +34,10 @@ aether-agent = { path = "../aether-agent" }
 aether-platform-api = { path = "../aether-platform-api" }
 aether-platform-windows = { path = "../aether-platform-windows" }
 aether-protocol = { path = "../aether-protocol" }
+# P1-3A-5: the CredentialProvider trait and SecretKey. The Host implements the
+# trait over a DPAPI-encrypted file, so the LLM crate itself never needs
+# filesystem access.
+aether-llm = { path = "../aether-llm" }
 serde.workspace = true
 serde_json.workspace = true
 # CP2-B2 loopback HTTP transport.

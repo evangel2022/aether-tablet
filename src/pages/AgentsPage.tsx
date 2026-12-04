@@ -3,8 +3,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentCard } from '@/components/agents/AgentCard';
 import { AgentDetailSheet } from '@/components/agents/AgentDetailSheet';
 import { RecoveryPanel } from '@/components/agents/RecoveryPanel';
+import { AgentResultPanel } from '@/components/agents/AgentResultPanel';
 import { createTaskBackend } from '@/core/backend';
 import type {
+  AgentResultSnapshot,
   AgentRunRecoveryHistory,
   AgentRunSnapshot,
   TaskBackend,
@@ -78,6 +80,57 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
   const [historyLoading, setHistoryLoading] = useState<Record<string, boolean>>({});
   const historyEpoch = useRef(0);
 
+  // P1-3A-3-B4: per-run delivered result.
+  //
+  // Same shape as the history loader above, and for the same reasons: keyed by
+  // agent_run_id so one run's result can never be drawn under another, and an
+  // epoch so a response that lands after a refresh is dropped instead of
+  // overwriting fresh state with stale state.
+  //
+  // Three outcomes are kept apart on purpose:
+  //   `null`      -> the run has delivered nothing (a real, common state)
+  //   `state`     -> ready / loading
+  //   `error`     -> the read failed
+  // Collapsing the last two would make a broken link look like "no result".
+  const [results, setResults] = useState<Record<string, AgentResultSnapshot | null>>({});
+  const [resultErrors, setResultErrors] = useState<Record<string, string>>({});
+  const [resultLoading, setResultLoading] = useState<Record<string, boolean>>({});
+  const resultEpoch = useRef(0);
+
+  const loadResults = useCallback(
+    async (backend: TaskBackend, loaded: AgentRunSnapshot[]) => {
+      if (!backend.agentRunResult) return;
+      const epoch = (resultEpoch.current += 1);
+      const isCurrent = () => resultEpoch.current === epoch;
+
+      setResults({});
+      setResultErrors({});
+      setResultLoading(Object.fromEntries(loaded.map((run) => [run.agent_run_id, true])));
+
+      await Promise.all(
+        loaded.map(async (run) => {
+          const id = run.agent_run_id;
+          try {
+            const result = await backend.agentRunResult!(id);
+            if (!isCurrent()) return;
+            setResults((previous) => ({ ...previous, [id]: result }));
+          } catch (error) {
+            if (!isCurrent()) return;
+            setResultErrors((previous) => ({
+              ...previous,
+              [id]: describeAgentRunError(error),
+            }));
+          } finally {
+            if (isCurrent()) {
+              setResultLoading((previous) => ({ ...previous, [id]: false }));
+            }
+          }
+        }),
+      );
+    },
+    [],
+  );
+
   const loadHistories = useCallback(
     async (backend: TaskBackend, loaded: AgentRunSnapshot[]) => {
       if (!backend.agentRunRecoveryHistory) return;
@@ -147,23 +200,30 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
       }
       setRuns(collected);
       setRunsError(null);
-      // History is a second, independent read: the runs are already visible, so
-      // a history failure can only ever affect its own panel.
-      await loadHistories(backend, collected);
+      // History and result are independent reads: the runs are already visible,
+      // so a failure in either can only ever affect its own panel.
+      await Promise.all([
+        loadHistories(backend, collected),
+        loadResults(backend, collected),
+      ]);
     } catch (error) {
       setRuns([]);
       setRunsError(describeAgentRunError(error));
     } finally {
       setRunsLoading(false);
     }
-  }, [tasks, loadHistories]);
+  }, [tasks, loadHistories, loadResults]);
 
   // Read the recovery projection once per mount and whenever the Task list
   // changes. The loader is read-only, so this cannot disturb any run.
   useEffect(() => {
     let cancelled = false;
-    const backend = createTaskBackend({});
     void (async () => {
+      // P1-3A-11: construction is async now because only a non-production build
+      // can resolve the demo backend. A production build that refuses its
+      // configuration throws here, and the page reports it rather than showing
+      // an empty 'no runs' list that would look like a healthy Host.
+      const backend = await createTaskBackend({});
       if (backend.kind !== 'core') {
         // The demo backend holds no AgentRuns; say nothing rather than pretend
         // there are none.
@@ -175,16 +235,20 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
       }
       await loadRuns(backend);
       if (cancelled) return;
-    })();
+    })().catch((error: unknown) => {
+      if (!cancelled) setRunsError(describeAgentRunError(error));
+    });
     return () => {
       cancelled = true;
     };
   }, [loadRuns]);
 
   const refreshRuns = useCallback(() => {
-    const backend = createTaskBackend({});
-    if (backend.kind !== 'core') return;
-    void loadRuns(backend);
+    void (async () => {
+      const backend = await createTaskBackend({});
+      if (backend.kind !== 'core') return;
+      await loadRuns(backend);
+    })().catch((error: unknown) => setRunsError(describeAgentRunError(error)));
   }, [loadRuns]);
 
   const workingCount = AGENTS.filter((agent) => agent.status === 'working').length;
@@ -360,19 +424,34 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
                 //   null       -> requested, no payload yet (loading or failed)
                 //   object     -> loaded, possibly with zero decisions
                 return (
-                  <RecoveryPanel
-                    key={id}
-                    run={run}
-                    history={
-                      loaded ? histories[id] : loading || failed ? null : undefined
-                    }
-                    historyError={
-                      failed ??
-                      (loading
-                        ? t('tasks.recovery.section.loading')
-                        : null)
-                    }
-                  />
+                  <div key={id} className="flex flex-col gap-3">
+                    <RecoveryPanel
+                      run={run}
+                      history={
+                        loaded ? histories[id] : loading || failed ? null : undefined
+                      }
+                      historyError={
+                        failed ??
+                        (loading
+                          ? t('tasks.recovery.section.loading')
+                          : null)
+                      }
+                    />
+                    <AgentResultPanel
+                      agentRunId={id}
+                      state={
+                        resultErrors[id]
+                          ? { kind: 'error', message: resultErrors[id] }
+                          : resultLoading[id] === true
+                            ? { kind: 'loading' }
+                            : id in results
+                              ? results[id]
+                                ? { kind: 'ready', result: results[id]! }
+                                : { kind: 'empty' }
+                              : { kind: 'loading' }
+                      }
+                    />
+                  </div>
                 );
               })}
             </div>

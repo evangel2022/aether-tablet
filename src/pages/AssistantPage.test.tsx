@@ -83,6 +83,24 @@ function renderPage() {
 
 let storage: MemoryStorage;
 let spy: BackendSpy;
+/**
+ * P1-4B: a Core-shaped backend the assistant page can be pointed at.
+ *
+ * Declared at module scope so `vi.mock` (hoisted) can reach it. `null` means
+ * "use the real module", which keeps every pre-existing demo test untouched.
+ */
+let coreBackendOverride: ReturnType<typeof coreBackend> | null = null;
+vi.mock('@/core/backend', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/core/backend')>();
+  return {
+    ...actual,
+    createTaskBackend: vi.fn(async (options?: unknown) =>
+      coreBackendOverride === null
+        ? actual.createTaskBackend(options as never)
+        : coreBackendOverride,
+    ),
+  };
+});
 
 beforeEach(() => {
   storage = new MemoryStorage();
@@ -166,6 +184,10 @@ describe('Assistant page: demo backend', () => {
     await waitFor(() => screen.getByTestId('assistant-confirm'));
     await act(async () => {
       fireEvent.click(screen.getByTestId('assistant-confirm'));
+    });
+    // Give the create effect a chance to run.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
     });
 
     // A backend Task id exists (the Task was really created)...
@@ -268,3 +290,329 @@ describe('Assistant page: core backend does not fall back', () => {
     expect(spy.creates).toBeGreaterThan(0);
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/*  P1-4B: the assistant page delivers the AgentRun's REAL result            */
+/* -------------------------------------------------------------------------- */
+//
+// Before this, the page reported "completed" from the Task journal and showed a
+// fabricated summary. It now reads the AgentRun's delivered result and renders
+// the real content. Everything below drives the Core-shaped path with a
+// controllable backend stand-in, so no provider, no network and no clock.
+
+/** A Core-backed backend stand-in with a scripted run and result. */
+function coreBackend(options: {
+  status: string;
+  result?: {
+    content: string;
+    content_kind: 'text' | 'markdown' | 'json';
+    model_id?: string;
+  } | null;
+  resultThrows?: boolean;
+}) {
+  const agentRuns = vi.fn(async () => ({
+    items: [
+      {
+        agent_run_id: 'run-1',
+        task_id: 'task-1',
+        status: options.status,
+        revision: 6,
+        cancel_requested: false,
+        created_at_ms: 1_000,
+        updated_at_ms: 2_000,
+        started_at_ms: 1_010,
+        finished_at_ms: 2_000,
+        failure_code: null,
+        metadata_json: '{}',
+        recovery_state: null,
+        attempt_id: 'run-1:4',
+      },
+    ],
+    truncated: false,
+  }));
+  const agentRunResult = vi.fn(async () => {
+    if (options.resultThrows) throw new Error('result endpoint exploded');
+    if (!options.result) return null;
+    return {
+      result_id: 'result-1',
+      agent_run_id: 'run-1',
+      task_id: 'task-1',
+      attempt_id: 'run-1:4',
+      result_status: 'complete',
+      content_kind: options.result.content_kind,
+      content: options.result.content,
+      digest: 'sha256:0123456789abcdef0123456789abcdef',
+      verification: 'unverified',
+      executor_kind: 'llm',
+      model_id: options.result.model_id ?? 'deepseek-flash',
+      provenance: { provider: 'deepseek', model: 'deepseek-flash' },
+      created_at_ms: 2_000,
+    };
+  });
+  // The Task-side surface the page needs. A `core` backend is selected by the
+  // env, so the real implementations would reach the network; these stand-ins
+  // make the whole flow deterministic without touching it.
+  // `create` must return a real `TaskSnapshot`: the engine projects the record
+  // from it, so a hand-shaped object would be a fixture, not a snapshot.
+  const create = vi.fn(async () => ({
+    task_id: 'task-1',
+    title: 'probe',
+    description: '',
+    agent_id: 'agent-1',
+    status: 'queued',
+    created_at_ms: 1_000,
+    updated_at_ms: 1_000,
+    provenance: { kind: 'simulated', provider_id: 'aether-core-scheduler' },
+    metadata_json: '{}',
+  }));
+  const createAgentRun = vi.fn(async () => ({
+    agent_run_id: 'run-1',
+    task_id: 'task-1',
+    status: 'created',
+    revision: 1,
+    cancel_requested: false,
+    created_at_ms: 1_000,
+    updated_at_ms: 1_000,
+    started_at_ms: null,
+    finished_at_ms: null,
+    failure_code: null,
+    metadata_json: '{}',
+    recovery_state: null,
+    attempt_id: null,
+  }));
+  const submitAgentRun = vi.fn(async () => ({
+    agent_run_id: 'run-1',
+    task_id: 'task-1',
+    status: 'ready',
+    revision: 3,
+    cancel_requested: false,
+    created_at_ms: 1_000,
+    updated_at_ms: 1_500,
+    started_at_ms: 1_010,
+    finished_at_ms: null,
+    failure_code: null,
+    metadata_json: '{}',
+    recovery_state: null,
+    attempt_id: null,
+  }));
+  const get = vi.fn(async () => ({
+    task_id: 'task-1',
+    id: 'task-1',
+    run_id: 'run-1',
+    agent_id: 'agent-1',
+    title: 'probe',
+    description: '',
+    status: 'completed',
+    revision: 3,
+    provenance: { kind: 'simulated', provider_id: 'aether-core-scheduler' },
+    created_at_ms: 1_000,
+    updated_at_ms: 2_000,
+  }));
+  const events = vi.fn(async () => ({
+    task_id: 'task-1',
+    events: [
+      {
+        event_id: 'ev-1',
+        event_type: 'task.created',
+        aggregate_sequence: 1,
+        global_sequence: 1,
+        created_at_ms: 1_000,
+        detail: { summary: 'created' },
+      },
+      {
+        event_id: 'ev-2',
+        event_type: 'task.execution_completed',
+        aggregate_sequence: 2,
+        global_sequence: 2,
+        created_at_ms: 2_000,
+        // The decoder reads `detail.raw_payload` and takes `to` from it, exactly
+        // as the Host writes a transition event.
+        detail: { raw_payload: JSON.stringify({ to: 'completed' }) },
+      },
+    ],
+  }));
+  return {
+    kind: 'core' as const,
+    agentRuns,
+    agentRunResult,
+    create,
+    createAgentRun,
+    submitAgentRun,
+    get,
+    events,
+    cancel: vi.fn(),
+  };
+}
+
+describe('P1-4B: assistant page delivers the real AgentRun result', () => {
+  afterEach(() => {
+    coreBackendOverride = null;
+  });
+
+  it('renders the markdown content the Core actually committed', async () => {
+    // Select the Core backend the same way the Host does in production, so the
+    // page takes the real-result path instead of the demo one.
+    (globalThis as { __AETHER_ENV__?: Record<string, string> }).__AETHER_ENV__ = {
+      VITE_TASK_BACKEND: 'core',
+      VITE_CORE_ORIGIN: 'http://127.0.0.1:9',
+    };
+    const markdown = [
+      '# Liver tissue regeneration',
+      '',
+      '- stem cells',
+      '- bioprinting',
+      '',
+      '```',
+      'code block',
+      '```',
+    ].join('\n');
+    coreBackendOverride = coreBackend({
+      status: 'completed',
+      result: { content: markdown, content_kind: 'markdown' },
+    });
+    renderPage();
+    typePrompt('organise my workspace files');
+    fireEvent.click(screen.getByTestId('assistant-submit'));
+
+    await waitFor(() => screen.getByTestId('assistant-confirm'));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('assistant-confirm'));
+    });
+
+    try {
+      await screen.findByTestId('assistant-delivered', {}, { timeout: 2500 });
+    } catch {
+      throw new Error(
+        'DIAG create=' + (coreBackendOverride?.create.mock.calls.length ?? -1) +
+        ' run=' + (coreBackendOverride?.createAgentRun.mock.calls.length ?? -1) +
+        ' submit=' + (coreBackendOverride?.submitAgentRun.mock.calls.length ?? -1) +
+        ' events=' + (coreBackendOverride?.events.mock.calls.length ?? -1) +
+        ' result=' + (coreBackendOverride?.agentRunResult.mock.calls.length ?? -1),
+      );
+    }
+    const delivered = screen.getByTestId('assistant-delivered');
+    expect(delivered.getAttribute('data-content-kind')).toBe('markdown');
+    // The real text is on screen, headings and list markers intact.
+    const content = screen.getByTestId('assistant-delivered-content').textContent ?? '';
+    expect(content).toContain('Liver tissue regeneration');
+    expect(content).toContain('- stem cells');
+    expect(content).toContain('code block');
+  });
+});
+
+describe('P1-4B: non-success runs never show a successful delivery', () => {
+  beforeEach(() => {
+    (globalThis as { __AETHER_ENV__?: Record<string, string> }).__AETHER_ENV__ = {
+      VITE_TASK_BACKEND: 'core',
+      VITE_CORE_ORIGIN: 'http://127.0.0.1:9',
+    };
+  });
+  afterEach(() => {
+    coreBackendOverride = null;
+    delete (globalThis as { __AETHER_ENV__?: Record<string, string> }).__AETHER_ENV__;
+  });
+
+  async function runToResult() {
+    renderPage();
+    typePrompt('organise my workspace files');
+    fireEvent.click(screen.getByTestId('assistant-submit'));
+    await waitFor(() => screen.getByTestId('assistant-confirm'));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('assistant-confirm'));
+    });
+    await waitFor(() => screen.getByTestId('assistant-result'), { timeout: 5000 });
+    return screen.getByTestId('assistant-result');
+  }
+
+  it('does not deliver a result when the outcome is failed', async () => {
+    coreBackendOverride = coreBackend({ status: 'failed', result: null });
+    // A failed run reports its outcome from the journal, not from a result doc.
+    coreBackendOverride.events.mockImplementation(async () => ({
+      task_id: 'task-1',
+      events: [
+        {
+          event_id: 'ev-1',
+          event_type: 'task.execution_completed',
+          aggregate_sequence: 1,
+          global_sequence: 1,
+          created_at_ms: 2_000,
+          detail: { raw_payload: JSON.stringify({ to: 'failed', reason: 'boom' }) },
+        },
+      ],
+    }));
+    const result = await runToResult();
+    expect(result.getAttribute('data-outcome')).toBe('failed');
+    expect(screen.queryByTestId('assistant-delivered')).toBeNull();
+    expect(screen.queryByTestId('assistant-delivered-content')).toBeNull();
+  });
+
+  it('shows an explicit empty state when the Core holds no result', async () => {
+    coreBackendOverride = coreBackend({ status: 'completed', result: null });
+    await runToResult();
+    expect(await screen.findByTestId('assistant-delivered-empty')).toBeTruthy();
+    expect(screen.queryByTestId('assistant-delivered-content')).toBeNull();
+  });
+
+  it('shows a real error and a retry when the result read fails', async () => {
+    coreBackendOverride = coreBackend({ status: 'completed', resultThrows: true });
+    await runToResult();
+    const error = await screen.findByTestId('assistant-delivered-error');
+    expect(error.textContent).toContain('result endpoint exploded');
+    expect(screen.getByTestId('assistant-delivered-retry')).toBeTruthy();
+    // A failed read must never be presented as content.
+    expect(screen.queryByTestId('assistant-delivered-content')).toBeNull();
+  });
+
+  it('renders JSON content verbatim without reinterpreting it', async () => {
+    const json = '{"paper":"liver regeneration","pages":12}';
+    coreBackendOverride = coreBackend({
+      status: 'completed',
+      result: { content: json, content_kind: 'json' },
+    });
+    await runToResult();
+    const delivered = await screen.findByTestId('assistant-delivered');
+    expect(delivered.getAttribute('data-content-kind')).toBe('json');
+    expect(screen.getByTestId('assistant-delivered-content').textContent).toBe(json);
+  });
+});
+
+describe('P1-4B: the assistant page distinguishes real execution from demo', () => {
+  afterEach(() => {
+    coreBackendOverride = null;
+    delete (globalThis as { __AETHER_ENV__?: Record<string, string> }).__AETHER_ENV__;
+  });
+
+  it('marks a demo run as simulation', () => {
+    renderPage();
+    // The default selection is demo, so the badge is accurate and present.
+    expect(screen.getByTestId('assistant-simulation-badge')).toBeTruthy();
+  });
+
+  it('does NOT mark a Core run as simulation', async () => {
+    (globalThis as { __AETHER_ENV__?: Record<string, string> }).__AETHER_ENV__ = {
+      VITE_TASK_BACKEND: 'core',
+      VITE_CORE_ORIGIN: 'http://127.0.0.1:9',
+    };
+    coreBackendOverride = coreBackend({
+      status: 'completed',
+      result: { content: 'text', content_kind: 'text' },
+    });
+    renderPage();
+    // The header badge is a claim about provenance: with the Core selected it
+    // must be absent.
+    expect(screen.queryByTestId('assistant-simulation-badge')).toBeNull();
+    typePrompt('organise my workspace files');
+    fireEvent.click(screen.getByTestId('assistant-submit'));
+    await waitFor(() => screen.getByTestId('assistant-confirm'));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('assistant-confirm'));
+    });
+    // The run completes almost immediately here, so the durable claim to check is
+    // the header badge: a Core run must never carry the "simulation" label.
+    await waitFor(() => screen.getByTestId('assistant-result'), { timeout: 5000 });
+    expect(screen.queryByTestId('assistant-simulation-badge')).toBeNull();
+    // And the delivered content proves it took the real-result path.
+    expect(await screen.findByTestId('assistant-delivered-content')).toBeTruthy();
+  });
+});
+

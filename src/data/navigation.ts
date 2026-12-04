@@ -5,6 +5,7 @@ import {
   Home,
   LayoutGrid,
   ListChecks,
+  MessageSquare,
   Settings,
   Sparkles,
   Wand2,
@@ -38,6 +39,15 @@ export const NAVIGATION: NavigationItem[] = [
     label: localized('助手', 'Assistant'),
     description: localized('先看计划，确认后再执行', 'Plan first, confirm before anything runs'),
     icon: Wand2,
+  },
+  {
+    id: 'chat',
+    label: localized('对话', 'Chat'),
+    description: localized(
+      '发起请求，结果和文件直接回到对话里',
+      'Ask here; the answer and its files come back into the chat',
+    ),
+    icon: MessageSquare,
   },
   {
     id: 'agents',

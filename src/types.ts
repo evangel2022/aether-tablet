@@ -22,6 +22,7 @@ export type PageId =
   | 'home'
   | 'command'
   | 'assistant'
+  | 'chat'
   | 'agents'
   | 'tasks'
   | 'apps'
@@ -32,6 +33,7 @@ export type PageId =
 export type AppId =
   | 'command'
   | 'assistant'
+  | 'chat'
   | 'agents'
   | 'tasks'
   | 'files'

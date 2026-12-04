@@ -68,6 +68,7 @@ fn create(task_id: &str) -> TaskCommand {
         run_id: "run-1".to_owned(),
         agent_id: "agent-1".to_owned(),
         title: task_id.to_owned(),
+        description: String::new(),
         provenance: provenance(),
     }
 }

@@ -349,6 +349,7 @@ describe('P1-3A-2: demo affordances match the backend kind', () => {
               run_id: 'run-1',
               agent_id: 'agent-1',
               title: 'A task',
+              description: '',
               status: 'queued' as const,
               revision: 1,
               created_at_ms: 1_795_523_827_127,

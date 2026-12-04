@@ -392,6 +392,9 @@ export function parseTaskSnapshot(value: unknown): TaskSnapshot {
     run_id: requireNonEmptyString(record.run_id, 'TaskSnapshot.run_id', true),
     agent_id: requireNonEmptyString(record.agent_id, 'TaskSnapshot.agent_id', true),
     title: requireString(record.title, 'TaskSnapshot.title'),
+    // P1-3A-12: required on the wire, like `title`. A Task always has a
+    // description value; it is `""` when the user wrote none.
+    description: requireString(record.description, 'TaskSnapshot.description'),
     status: requireOneOf(record.status, 'TaskSnapshot.status', TASK_STATUSES),
     provenance: parseRuntimeProvenance(record.provenance),
     // The authoritative aggregate revision is part of the contract: a Task

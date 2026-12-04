@@ -41,6 +41,7 @@ const TASK = {
   run_id: 'run-1',
   agent_id: 'research',
   title: 'x',
+  description: '',
   status: 'queued',
   revision: 1,
   provenance: { kind: 'simulated', provider_id: 'p' },

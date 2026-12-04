@@ -296,13 +296,24 @@ describe('task engine lifecycle', () => {
 
   it('reset restores the deterministic default dataset', async () => {
     const { result } = renderHook(() => useTaskEngine(), { wrapper });
+    // P1-3A-11: demo fixtures arrive through a dynamic import, so the seed is
+    // not present on the first paint. Flush until it lands, then assert.
+    await act(async () => {
+      for (let turn = 0; turn < 10 && result.current.tasks.length === 0; turn += 1) {
+        await Promise.resolve();
+      }
+    });
     const initialCount = result.current.tasks.length;
+    expect(initialCount).toBeGreaterThan(0);
     await act(async () => {
       result.current.createTask(baseInput);
     });
     expect(result.current.tasks.length).toBe(initialCount + 1);
     await act(async () => {
       result.current.resetTasks();
+      for (let turn = 0; turn < 10; turn += 1) {
+        await Promise.resolve();
+      }
     });
     expect(result.current.tasks.length).toBe(initialCount);
     expect(result.current.notifications).toHaveLength(0);
@@ -352,10 +363,19 @@ describe('task engine lifecycle', () => {
     expect(detail?.events?.length).toBe(listed?.events?.length);
   });
 
-  it('recovers from malformed persisted data by loading defaults', () => {
+  it('recovers from malformed persisted data by loading defaults', async () => {
     window.localStorage.setItem(STORAGE_KEY, '{ this is not json');
     const { result } = renderHook(() => useTaskEngine(), { wrapper });
-    expect(result.current.tasks.length).toBeGreaterThan(0);
+    // P1-3A-11: fixtures resolve asynchronously; wait for the seed.
+    // P1-3A-11: the fixtures arrive through a dynamic import, which fake
+    // timers do not drive. Flush the pending microtasks explicitly.
+    await act(async () => {
+      // A dynamic import resolves over several microtask turns; flush enough
+      // of them that the fixture seed has landed before asserting.
+      for (let turn = 0; turn < 10; turn += 1) {
+        await Promise.resolve();
+      }
+    });
     for (const task of result.current.tasks) {
       expect(['queued', 'running', 'review', 'completed', 'cancelled', 'failed']).toContain(
         task.status,
@@ -363,12 +383,22 @@ describe('task engine lifecycle', () => {
     }
   });
 
-  it('recovers from an unsupported persisted version', () => {
+  it('recovers from an unsupported persisted version', async () => {
     window.localStorage.setItem(
       STORAGE_KEY,
       JSON.stringify({ version: TASK_STORE_VERSION + 99, tasks: [], notifications: [] }),
     );
     const { result } = renderHook(() => useTaskEngine(), { wrapper });
+    // Unsupported version is discarded, so the deterministic defaults load.
+    // P1-3A-11: the fixtures arrive through a dynamic import, which fake
+    // timers do not drive. Flush the pending microtasks explicitly.
+    await act(async () => {
+      // A dynamic import resolves over several microtask turns; flush enough
+      // of them that the fixture seed has landed before asserting.
+      for (let turn = 0; turn < 10; turn += 1) {
+        await Promise.resolve();
+      }
+    });
     // Unsupported version is discarded, so the deterministic defaults load.
     expect(result.current.tasks.length).toBeGreaterThan(0);
   });
@@ -481,7 +511,7 @@ describe('running cancellation stale callback', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('task engine provider', () => {
-  it('exposes the engine through context', () => {
+  it('exposes the engine through context', async () => {
     function Probe() {
       const engine = useTaskEngine();
       return <span data-testid="count">{engine.tasks.length}</span>;
@@ -491,6 +521,12 @@ describe('task engine provider', () => {
         <Probe />
       </TaskEngineProvider>,
     );
+    // P1-3A-11: the fixture seed loads asynchronously.
+    await act(async () => {
+      for (let turn = 0; turn < 10; turn += 1) {
+        await Promise.resolve();
+      }
+    });
     expect(Number(screen.getByTestId('count').textContent)).toBeGreaterThan(0);
   });
 });

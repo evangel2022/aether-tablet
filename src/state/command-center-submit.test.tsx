@@ -16,6 +16,7 @@ import { zhCN } from '@/i18n/messages/zh';
 import { I18nProvider } from '@/i18n/I18nProvider';
 import { SettingsProvider } from '@/state/settings';
 import { DemoDataProvider, useDemoData } from '@/state/demo-data';
+import type { TaskExecutionOutcome } from '@/state/task-engine';
 import type { TaskRecord } from '@/types';
 
 /* ------------------------------------------------------------------ */
@@ -76,7 +77,7 @@ function renderProvider(backendKind: 'demo' | 'core') {
           createHostTask={submitSpy as unknown as (input: {
             title: string;
             description: string;
-          }) => Promise<boolean>}
+          }) => Promise<TaskExecutionOutcome | null>}
         >
           <Probe />
         </DemoDataProvider>
@@ -87,7 +88,7 @@ function renderProvider(backendKind: 'demo' | 'core') {
 }
 
 beforeEach(() => {
-  submitSpy = vi.fn(async () => true);
+  submitSpy = vi.fn(async () => ({ kind: 'submitted', agentRunId: 'agentrun-1' }));
 });
 
 describe('P0-7.3: Command Center submission reaches the backend', () => {

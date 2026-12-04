@@ -88,7 +88,24 @@ impl RunningHttpHost {
 /// The Core must be admitted and the runtime must have reached `Running` before
 /// the HTTP listener announces readiness.
 pub fn start_http_host(runtime: CoreRuntime, port: u16) -> Result<RunningHttpHost, HttpHostError> {
+    // A Host composed from an already-built runtime has no delivery store: the only
+    // place that can install one is `start_http_host_from_core`, because the loop
+    // needs it too and the loop has already been built by this point. The delivery
+    // command therefore reports that honestly instead of writing metadata that
+    // points at nothing.
     let api = runtime.api();
+    start_serving(runtime, api, port)
+}
+
+/// Bind the listener around `runtime` and serve with `api`.
+///
+/// Split out so the audit path (`from_core`) can supply an API that carries the
+/// artifact store while the plain path keeps the historical behaviour.
+fn start_serving(
+    runtime: CoreRuntime,
+    api: aether_core::host_api::CoreTaskApi,
+    port: u16,
+) -> Result<RunningHttpHost, HttpHostError> {
     let runner = std::thread::Builder::new()
         .name("aether-core-loop".to_owned())
         .spawn(move || runtime.run())
@@ -128,7 +145,60 @@ pub fn start_http_host_from_core(
     core: aether_core::persistent_core::PersistentCore,
     port: u16,
 ) -> Result<RunningHttpHost, HttpHostError> {
-    start_http_host(start_application_runtime(core), port)
+    // Build the one artifact store this installation uses, then hand the same
+    // instance to both halves that need it:
+    //   * the runtime loop, because `Deliver` is applied there (it is the only
+    //     writer), and
+    //   * the application API, because the download path reads bytes through it.
+    //
+    // The root is `AETHER_ARTIFACT_DIR` when set, so an isolated test never
+    // touches a real user's files.
+    let artifact_root = crate::artifact_fs::configured_artifact_root();
+    let artifact_store: std::sync::Arc<dyn aether_core::ArtifactStore> =
+        std::sync::Arc::new(crate::artifact_fs::FileArtifactStore::open(&artifact_root).map_err(
+            |error| HttpHostError::Http(format!("artifact store unavailable: {error}")),
+        )?);
+    let runtime = aether_core::persistent_core::start_application_runtime_with_artifact_store(
+        core,
+        std::sync::Arc::clone(&artifact_store),
+    );
+    start_http_host_with_store(runtime, artifact_store, port)
+}
+
+/// Compose an HTTP host around a runtime that already exists.
+///
+/// The artifact store is built here and handed to the API, because the download
+/// and delivery routes read through it. The *loop* has already been built by the
+/// caller, so it must have been given the same store -- which is why this
+/// function takes the runtime rather than the Core: an injection path that builds
+/// its own loop has to install the store on it, and `start_http_host_with_store`
+/// is what the caller then wraps around.
+///
+/// Exists so the `agent-executor-injection` startup path can serve a Host with a
+/// real delivery store. That path builds its runtime through a Core helper that
+/// takes an executor, and previously fell through to `start_http_host`, which has
+/// no store at all -- so a file an injected executor produced could never be
+/// delivered.
+pub fn start_http_host_with_artifact_store(
+    runtime: CoreRuntime,
+    port: u16,
+) -> Result<RunningHttpHost, HttpHostError> {
+    let artifact_root = crate::artifact_fs::configured_artifact_root();
+    let artifact_store: std::sync::Arc<dyn aether_core::ArtifactStore> =
+        std::sync::Arc::new(crate::artifact_fs::FileArtifactStore::open(&artifact_root).map_err(
+            |error| HttpHostError::Http(format!("artifact store unavailable: {error}")),
+        )?);
+    start_http_host_with_store(runtime, artifact_store, port)
+}
+
+/// Compose an HTTP host from a runtime whose delivery store is already installed.
+fn start_http_host_with_store(
+    runtime: CoreRuntime,
+    artifact_store: std::sync::Arc<dyn aether_core::ArtifactStore>,
+    port: u16,
+) -> Result<RunningHttpHost, HttpHostError> {
+    let api = runtime.api().with_artifact_store(artifact_store);
+    start_serving(runtime, api, port)
 }
 
 /// The port to use, honouring `AETHER_HTTP_PORT` when set to a valid value.

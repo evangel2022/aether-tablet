@@ -15,6 +15,7 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod conversation_store;
 pub(super) mod core_epoch;
 pub(super) mod error;
 pub(super) mod hashing;
@@ -96,3 +97,21 @@ mod p13a3b1_agent_result_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod p15_conversation_tests;
+
+#[cfg(test)]
+mod p181_cleanup_queue_tests;
+
+#[cfg(test)]
+mod p182_task_delete_tests;
+
+#[cfg(test)]
+mod p183_conversation_delete_tests;
+
+#[cfg(test)]
+mod p185_cleanup_worker_tests;
+
+#[allow(unused_imports)]
+pub(crate) use conversation_store::{ConversationDeleteError, ConversationDeleteOutcome};

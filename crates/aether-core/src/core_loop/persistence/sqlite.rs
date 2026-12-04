@@ -726,7 +726,7 @@ impl Store {
         Ok(())
     }
 
-    fn with_immediate_transaction<T>(
+    pub(super) fn with_immediate_transaction<T>(
         &mut self,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
@@ -773,7 +773,7 @@ impl Store {
         }
     }
 
-    fn with_write_transaction<T>(
+    pub(crate) fn with_write_transaction<T>(
         &mut self,
         operation: impl FnOnce(&mut WriteTransaction<'_>) -> Result<T>,
     ) -> Result<T> {
@@ -1457,8 +1457,11 @@ impl Store {
         let row = self
             .connection
             .query_row(
+                // P1-3A-12: `description` is selected LAST. The schema self-check
+                // compares against PRAGMA's physical column order, and the column
+                // was appended by migration v9, so it must sit at the end here too.
                 "SELECT task_id, run_id, agent_id, title, status, provenance_json,
-                        created_at_ms, updated_at_ms
+                        created_at_ms, updated_at_ms, description
                  FROM task_state WHERE task_id = ?1",
                 params![task_id],
                 |row| {
@@ -1471,6 +1474,7 @@ impl Store {
                         row.get::<_, String>(5)?,
                         row.get::<_, i64>(6)?,
                         row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
                     ))
                 },
             )
@@ -1484,6 +1488,7 @@ impl Store {
             provenance_json,
             created_at_ms,
             updated_at_ms,
+            description,
         )) = row
         else {
             return Ok(None);
@@ -1494,6 +1499,7 @@ impl Store {
             run_id,
             agent_id,
             title,
+            description,
             status,
             provenance_json,
             created_at_ms: to_u64(created_at_ms)?,
@@ -2483,8 +2489,9 @@ impl<'a> WriteTransaction<'a> {
         let row = self
             .transaction
             .query_row(
+                // P1-3A-12: `description` last, matching PRAGMA's physical order.
                 "SELECT task_id, run_id, agent_id, title, status, provenance_json,
-                        created_at_ms, updated_at_ms
+                        created_at_ms, updated_at_ms, description
                  FROM task_state WHERE task_id = ?1",
                 [task_id],
                 |row| {
@@ -2497,6 +2504,7 @@ impl<'a> WriteTransaction<'a> {
                         row.get::<_, String>(5)?,
                         row.get::<_, i64>(6)?,
                         row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
                     ))
                 },
             )
@@ -2510,6 +2518,7 @@ impl<'a> WriteTransaction<'a> {
             provenance_json,
             created_at_ms,
             updated_at_ms,
+            description,
         )) = row
         else {
             return Ok(None);
@@ -2528,6 +2537,7 @@ impl<'a> WriteTransaction<'a> {
             run_id,
             agent_id,
             title,
+            description,
             status,
             provenance_json,
             created_at_ms: to_u64(created_at_ms)?,
@@ -2611,10 +2621,17 @@ impl<'a> WriteTransaction<'a> {
             ));
         }
         self.transaction.execute(
+            // P1-3A-12 (D3): `description` is written on INSERT. Without it the
+            // column would silently stay '' for every Task, which is exactly the
+            // bug an end-to-end test -- not a unit test -- is needed to catch.
+            //
+            // The ON CONFLICT branch deliberately does NOT update it: lifecycle
+            // transitions preserve what the user wrote, and description is not
+            // editable after creation.
             "INSERT INTO task_state
                 (task_id, run_id, agent_id, title, status, provenance_json,
-                 created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 created_at_ms, updated_at_ms, description)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(task_id) DO UPDATE SET
                 title = excluded.title,
                 status = excluded.status,
@@ -2629,6 +2646,7 @@ impl<'a> WriteTransaction<'a> {
                 task.provenance_json,
                 to_i64(task.created_at_ms)?,
                 to_i64(task.updated_at_ms)?,
+                task.description,
             ],
         )?;
         Ok(())
@@ -3111,7 +3129,7 @@ impl<'a> WriteTransaction<'a> {
         Ok(next)
     }
 
-    fn insert_idempotency(&mut self, values: &IdempotencyValues<'_>) -> Result<()> {
+    pub(crate) fn insert_idempotency(&mut self, values: &IdempotencyValues<'_>) -> Result<()> {
         self.transaction.execute(
             "INSERT INTO command_idempotency
                 (scope, idempotency_key, command_identity, request_fingerprint,
@@ -3160,17 +3178,17 @@ struct StoredIdempotencyRow {
     response_schema_version: i64,
 }
 
-struct IdempotencyValues<'a> {
-    scope: &'a str,
-    idempotency_key: &'a str,
-    command_identity: &'a str,
-    request_fingerprint: &'a str,
-    response_json: &'a str,
-    committed_revision: u64,
-    created_at_ms: u64,
-    fingerprint_version: u32,
-    canonicalization_version: u32,
-    response_schema_version: u32,
+pub(crate) struct IdempotencyValues<'a> {
+    pub scope: &'a str,
+    pub idempotency_key: &'a str,
+    pub command_identity: &'a str,
+    pub request_fingerprint: &'a str,
+    pub response_json: &'a str,
+    pub committed_revision: u64,
+    pub created_at_ms: u64,
+    pub fingerprint_version: u32,
+    pub canonicalization_version: u32,
+    pub response_schema_version: u32,
 }
 
 fn validate_event_draft(event: &EventDraft) -> Result<()> {
@@ -3692,6 +3710,15 @@ const TASK_STATE_COLUMNS: &[ColumnSpec] = &[
         declaration: "INTEGER",
         not_null: true,
         default_value: None,
+        primary_key_position: 0,
+    },
+    // P1-3A-12: appended by migration v9, so it is declared LAST to match the
+    // physical column order PRAGMA reports.
+    ColumnSpec {
+        name: "description",
+        declaration: "TEXT",
+        not_null: true,
+        default_value: Some("''"),
         primary_key_position: 0,
     },
 ];
@@ -4527,4 +4554,1067 @@ pub(super) fn to_u64(value: i64) -> Result<u64> {
 
 fn to_u32(value: i64) -> Result<u32> {
     u32::try_from(value).map_err(|_| PersistenceError::NumericOverflow)
+}
+
+/* ------------------------------------------------------------------------- */
+/*  P1-8-1: artifact cleanup queue                                            */
+/* ------------------------------------------------------------------------- */
+//
+// Inlined here rather than living in its own module: the queue is a persistence
+// concern of this Store and nothing else, and keeping it beside the transaction
+// helper it uses makes the "same transaction as the delete" property visible at
+// the point where it is relied on.
+
+
+
+
+/// Default lease window for a claim, in milliseconds.
+///
+/// Long enough that a slow filesystem delete is not stolen mid-work, short enough
+/// that a crashed worker's file is retried within a minute.
+pub const DEFAULT_LEASE_MS: i64 = 60_000;
+
+/// How many times a file may be attempted before the row is left failed.
+///
+/// A permanently locked file must not be retried forever: the row stays visible
+/// as failed, and an operator can decide what to do. Five attempts spans roughly
+/// the transient causes (antivirus scan, a handle held by an editor) without
+/// becoming an unbounded loop.
+pub const MAX_CLEANUP_ATTEMPTS: usize = 5;
+
+/// Longest `last_error` this module stores, matching the column CHECK.
+const MAX_ERROR_BYTES: usize = 4096;
+
+/// The state a queue row is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupState {
+    /// Registered, not yet attempted (or retry due).
+    Pending,
+    /// One worker holds the lease and is deleting the file.
+    Claimed,
+    /// An attempt failed; `next_attempt_at_ms` says when to try again.
+    Failed,
+    /// The file is gone, or was already gone. Kept as history.
+    Done,
+}
+
+impl CleanupState {
+    /// The string stored in the `state` column.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Claimed => "claimed",
+            Self::Failed => "failed",
+            Self::Done => "done",
+        }
+    }
+
+    /// Parse the stored form.
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "claimed" => Ok(Self::Claimed),
+            "failed" => Ok(Self::Failed),
+            "done" => Ok(Self::Done),
+            other => Err(PersistenceError::InvalidArgument(format!(
+                "unknown cleanup state {other:?}"
+            ))),
+        }
+    }
+}
+
+/// What a cleanup registration is for, kept for audit and support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupSubject<'a> {
+    /// `task`, `conversation` or `artifact`.
+    pub kind: &'a str,
+    /// The id of the thing whose file this is.
+    pub id: &'a str,
+}
+
+/// One queue row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupQueueItem {
+    pub cleanup_id: i64,
+    pub storage_key: String,
+    pub subject_kind: String,
+    pub subject_id: String,
+    pub state: CleanupState,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub claimed_at_ms: Option<i64>,
+    pub claim_token: Option<String>,
+    pub created_at_ms: i64,
+    pub next_attempt_at_ms: i64,
+}
+
+impl CleanupQueueItem {
+    /// Whether this row has used up its attempts.
+    #[must_use]
+    pub fn is_exhausted(&self) -> bool {
+        !is_retryable(usize::try_from(self.attempts).unwrap_or(usize::MAX))
+    }
+}
+
+/// Whether an attempt count still leaves room to retry.
+#[must_use]
+pub fn is_retryable(attempts: usize) -> bool {
+    attempts < MAX_CLEANUP_ATTEMPTS
+}
+
+/// Current wall-clock milliseconds, never zero (the column CHECK forbids it).
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX).max(1)
+        })
+}
+
+/// Validate a storage key against the same rules the schema enforces.
+///
+/// Checked here as well so a caller gets a typed error instead of a raw SQLite
+/// CHECK violation, and so a future caller cannot bypass the column constraint by
+/// going through a helper that forgets one of the rules.
+fn validate_key(storage_key: &str) -> Result<()> {
+    if storage_key.is_empty() {
+        return Err(PersistenceError::InvalidArgument(
+            "storage key is empty".to_owned(),
+        ));
+    }
+    if storage_key.len() > 128 {
+        return Err(PersistenceError::InvalidArgument(
+            "storage key is longer than 128 bytes".to_owned(),
+        ));
+    }
+    for forbidden in ['/', '\\'] {
+        if storage_key.contains(forbidden) {
+            return Err(PersistenceError::InvalidArgument(format!(
+                "storage key must not contain {forbidden:?}"
+            )));
+        }
+    }
+    if storage_key.contains("..") {
+        return Err(PersistenceError::InvalidArgument(
+            "storage key must not contain \"..\"".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_subject(subject: CleanupSubject<'_>) -> Result<()> {
+    if !matches!(subject.kind, "task" | "conversation" | "artifact") {
+        return Err(PersistenceError::InvalidArgument(format!(
+            "unknown cleanup subject kind {:?}",
+            subject.kind
+        )));
+    }
+    if subject.id.is_empty() || subject.id.len() > 256 {
+        return Err(PersistenceError::InvalidArgument(
+            "cleanup subject id must be 1..=256 bytes".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Truncate an error message to what the column accepts, on a char boundary.
+fn clamp_error(message: &str) -> String {
+    if message.len() <= MAX_ERROR_BYTES {
+        return message.to_owned();
+    }
+    let mut end = MAX_ERROR_BYTES;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_owned()
+}
+
+const COLUMNS: &str = "cleanup_id, storage_key, subject_kind, subject_id, state, attempts,
+                       last_error, claimed_at_ms, claim_token, created_at_ms, next_attempt_at_ms";
+
+/// Read one row from a rowset built over `COLUMNS`.
+fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<std::result::Result<CleanupQueueItem, PersistenceError>> {
+    let raw_state: String = row.get(4)?;
+    let parsed = CleanupState::parse(&raw_state);
+    Ok(parsed.map(|state| CleanupQueueItem {
+        cleanup_id: row.get::<_, i64>(0).unwrap_or_default(),
+        storage_key: row.get::<_, String>(1).unwrap_or_default(),
+        subject_kind: row.get::<_, String>(2).unwrap_or_default(),
+        subject_id: row.get::<_, String>(3).unwrap_or_default(),
+        state,
+        attempts: row.get::<_, i64>(5).unwrap_or_default(),
+        last_error: row.get::<_, Option<String>>(6).unwrap_or_default(),
+        claimed_at_ms: row.get::<_, Option<i64>>(7).unwrap_or_default(),
+        claim_token: row.get::<_, Option<String>>(8).unwrap_or_default(),
+        created_at_ms: row.get::<_, i64>(9).unwrap_or_default(),
+        next_attempt_at_ms: row.get::<_, i64>(10).unwrap_or_default(),
+    }))
+}
+
+/// Register a file for cleanup inside a caller's transaction.
+///
+/// This is the function a delete path calls: it runs in the same transaction that
+/// removes the artifact row, so a rolled-back delete leaves no queue row and a
+/// committed one always does.
+///
+/// Idempotent per key: if an outstanding row already names this file, that row is
+/// returned and nothing is inserted. The partial unique index is what makes the
+/// guarantee hold even under concurrent committers; a conflict is resolved by
+/// re-reading rather than by failing the caller's delete.
+pub fn enqueue_in_transaction(
+    transaction: &Transaction<'_>,
+    storage_key: &str,
+    subject: CleanupSubject<'_>,
+    created_at_ms: i64,
+) -> Result<CleanupQueueItem> {
+    validate_key(storage_key)?;
+    validate_subject(subject)?;
+    let created = if created_at_ms > 0 {
+        created_at_ms
+    } else {
+        now_ms()
+    };
+
+    // Insert-if-absent. `DO NOTHING` covers the partial unique index, so a second
+    // registration of an outstanding key is a no-op rather than an error.
+    transaction
+        .execute(
+            "INSERT INTO artifact_cleanup_queue
+                 (storage_key, subject_kind, subject_id, state, attempts,
+                  created_at_ms, next_attempt_at_ms)
+             VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?4)
+             ON CONFLICT DO NOTHING",
+            params![storage_key, subject.kind, subject.id, created],
+        )
+        .map_err(PersistenceError::from)?;
+
+    let mut statement = transaction
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM artifact_cleanup_queue
+             WHERE storage_key = ?1
+               AND state IN ('pending', 'claimed', 'failed')
+             ORDER BY cleanup_id
+             LIMIT 1"
+        ))
+        .map_err(PersistenceError::from)?;
+    let found = statement
+        .query_row(params![storage_key], read_item)
+        .optional()
+        .map_err(PersistenceError::from)?;
+    match found {
+        Some(Ok(item)) => Ok(item),
+        Some(Err(error)) => Err(error),
+        None => Err(PersistenceError::InvalidArgument(
+            "cleanup registration vanished after insert".to_owned(),
+        )),
+    }
+}
+
+/// Register a file for cleanup in its own transaction.
+///
+/// Convenience for a caller that is not already inside one. A delete path should
+/// prefer [`enqueue_in_transaction`] so the registration and the row removal
+/// commit together.
+pub fn enqueue(
+    store: &mut Store,
+    storage_key: &str,
+    subject: CleanupSubject<'_>,
+    created_at_ms: i64,
+) -> Result<CleanupQueueItem> {
+    store.with_immediate_transaction(|transaction| {
+        enqueue_in_transaction(transaction, storage_key, subject, created_at_ms)
+    })
+}
+
+/// Choose the oldest due row and claim it, atomically.
+///
+/// Returns `None` when nothing is due. The claim is one UPDATE whose WHERE clause
+/// re-selects the row, so two workers racing cannot both take it: the second sees
+/// `state = 'claimed'` and the sub-select returns nothing.
+///
+/// `claim_token` must be unique per attempt. A token reused across attempts would
+/// let one attempt's completion satisfy another's lease.
+pub fn claim_due(
+    store: &mut Store,
+    now_ms_at: i64,
+    lease_ms: i64,
+    claim_token: &str,
+) -> Result<Option<CleanupQueueItem>> {
+    if claim_token.is_empty() || claim_token.len() > 128 {
+        return Err(PersistenceError::InvalidArgument(
+            "claim token must be 1..=128 bytes".to_owned(),
+        ));
+    }
+    if lease_ms <= 0 {
+        return Err(PersistenceError::InvalidArgument(
+            "lease must be positive".to_owned(),
+        ));
+    }
+    let now = if now_ms_at > 0 { now_ms_at } else { now_ms() };
+
+    store.with_immediate_transaction(|transaction| {
+        // One statement: pick the row and claim it. `state IN (...)` and the
+        // attempt bound are repeated in the UPDATE so the invariant is enforced by
+        // SQLite rather than by the ordering of two statements.
+        //
+        // `attempts < ?4` is what makes `MAX_CLEANUP_ATTEMPTS` real. Without it a
+        // row that has already exhausted its attempts stayed claimable forever, so
+        // a file that can never be deleted (a locked one, a permission-denied one)
+        // would be retried on every tick for the life of the process -- and the
+        // constant that documents the limit would have described nothing.
+        //
+        // `lease_ms` is validated but not written: the lease's start is
+        // `claimed_at_ms`, and its *expiry* is decided by
+        // `requeue_expired_claim(now, lease_ms)`. What this function enforces is
+        // that a caller who passes a lease also passes one that could be honoured.
+        let max_attempts = i64::try_from(MAX_CLEANUP_ATTEMPTS).unwrap_or(i64::MAX);
+        let changed = transaction
+            .execute(
+                "UPDATE artifact_cleanup_queue
+                    SET state = 'claimed',
+                        claim_token = ?3,
+                        claimed_at_ms = ?1,
+                        attempts = attempts + 1
+                  WHERE cleanup_id = (
+                        SELECT cleanup_id FROM artifact_cleanup_queue
+                         WHERE state IN ('pending', 'failed')
+                           AND next_attempt_at_ms <= ?1
+                           AND attempts < ?4
+                         ORDER BY next_attempt_at_ms, cleanup_id
+                         LIMIT 1)
+                    AND state IN ('pending', 'failed')
+                    AND attempts < ?4",
+                params![now, lease_ms, claim_token, max_attempts],
+            )
+            .map_err(PersistenceError::from)?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        // The token is unique per attempt by contract, so this selects exactly the
+        // row just claimed.
+        let mut statement = transaction
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM artifact_cleanup_queue
+                 WHERE state = 'claimed' AND claim_token = ?1 AND claimed_at_ms = ?2
+                 ORDER BY cleanup_id DESC
+                 LIMIT 1"
+            ))
+            .map_err(PersistenceError::from)?;
+        let found = statement
+            .query_row(params![claim_token, now], read_item)
+            .optional()
+            .map_err(PersistenceError::from)?;
+        match found {
+            Some(Ok(item)) => Ok(Some(item)),
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+        }
+    })
+}
+
+/// Claim a specific row, for a caller that already chose it.
+///
+/// Same fencing as [`claim_due`]: only a `pending` or `failed` row can be claimed.
+pub fn mark_claimed(
+    store: &mut Store,
+    cleanup_id: i64,
+    now_ms_at: i64,
+    claim_token: &str,
+) -> Result<CleanupQueueItem> {
+    if claim_token.is_empty() || claim_token.len() > 128 {
+        return Err(PersistenceError::InvalidArgument(
+            "claim token must be 1..=128 bytes".to_owned(),
+        ));
+    }
+    let now = if now_ms_at > 0 { now_ms_at } else { now_ms() };
+
+    store.with_immediate_transaction(|transaction| {
+        let changed = transaction
+            .execute(
+                "UPDATE artifact_cleanup_queue
+                    SET state = 'claimed',
+                        claim_token = ?2,
+                        claimed_at_ms = ?3,
+                        attempts = attempts + 1
+                  WHERE cleanup_id = ?1
+                    AND state IN ('pending', 'failed')",
+                params![cleanup_id, claim_token, now],
+            )
+            .map_err(PersistenceError::from)?;
+        if changed == 0 {
+            return Err(PersistenceError::InvalidArgument(format!(
+                "cleanup {cleanup_id} is not claimable"
+            )));
+        }
+        read_by_id(transaction, cleanup_id)?.ok_or_else(|| {
+            PersistenceError::InvalidArgument(format!("cleanup {cleanup_id} vanished"))
+        })
+    })
+}
+
+/// Mark a claimed row done.
+///
+/// The UPDATE matches on `claim_token`, so a worker whose lease was taken over
+/// cannot mark the row done: the token no longer matches and the call fails with
+/// an argument error, which the caller should treat as "someone else owns this".
+pub fn finish_done(
+    store: &mut Store,
+    cleanup_id: i64,
+    claim_token: &str,
+    finished_at_ms: i64,
+) -> Result<()> {
+    let finished = if finished_at_ms > 0 {
+        finished_at_ms
+    } else {
+        now_ms()
+    };
+    store.with_immediate_transaction(|transaction| {
+        let changed = transaction
+            .execute(
+                "UPDATE artifact_cleanup_queue
+                    SET state = 'done',
+                        claim_token = NULL,
+                        claimed_at_ms = NULL,
+                        last_error = NULL
+                  WHERE cleanup_id = ?1
+                    AND state = 'claimed'
+                    AND claim_token = ?2",
+                params![cleanup_id, claim_token],
+            )
+            .map_err(PersistenceError::from)?;
+        if changed == 0 {
+            return Err(PersistenceError::InvalidArgument(format!(
+                "cleanup {cleanup_id} is not claimed by this token"
+            )));
+        }
+        // `finished_at_ms` is accepted for symmetry with the other transitions and
+        // to keep call sites explicit about when the work completed; the schema has
+        // no finished column, so nothing is written for it.
+        let _ = finished;
+        Ok(())
+    })
+}
+
+/// Record a failed attempt and schedule the next one.
+///
+/// Releases the lease, so a `failed` row is not mistaken for work in progress.
+pub fn finish_failed(
+    store: &mut Store,
+    cleanup_id: i64,
+    claim_token: &str,
+    error: &str,
+    next_attempt_at_ms: i64,
+    failed_at_ms: i64,
+) -> Result<()> {
+    let next = if next_attempt_at_ms > 0 {
+        next_attempt_at_ms
+    } else {
+        now_ms()
+    };
+    let message = clamp_error(error);
+    let _ = failed_at_ms;
+    store.with_immediate_transaction(|transaction| {
+        let changed = transaction
+            .execute(
+                "UPDATE artifact_cleanup_queue
+                    SET state = 'failed',
+                        claim_token = NULL,
+                        claimed_at_ms = NULL,
+                        last_error = ?3,
+                        next_attempt_at_ms = ?4
+                  WHERE cleanup_id = ?1
+                    AND state = 'claimed'
+                    AND claim_token = ?2",
+                params![cleanup_id, claim_token, message, next],
+            )
+            .map_err(PersistenceError::from)?;
+        if changed == 0 {
+            return Err(PersistenceError::InvalidArgument(format!(
+                "cleanup {cleanup_id} is not claimed by this token"
+            )));
+        }
+        Ok(())
+    })
+}
+
+/// Return every expired claim to the queue.
+///
+/// This is how a process that died mid-delete recovers: its claim is still marked
+/// `claimed`, and once the lease window has passed any process may take it back.
+/// Returns how many rows were returned.
+pub fn requeue_expired_claim(
+    store: &mut Store,
+    now_ms_at: i64,
+    lease_ms: i64,
+) -> Result<usize> {
+    if lease_ms <= 0 {
+        return Err(PersistenceError::InvalidArgument(
+            "lease must be positive".to_owned(),
+        ));
+    }
+    let now = if now_ms_at > 0 { now_ms_at } else { now_ms() };
+    let expired_before = now.saturating_sub(lease_ms);
+
+    store.with_immediate_transaction(|transaction| {
+        let changed = transaction
+            .execute(
+                "UPDATE artifact_cleanup_queue
+                    SET state = 'pending',
+                        claim_token = NULL,
+                        claimed_at_ms = NULL,
+                        next_attempt_at_ms = ?1
+                  WHERE state = 'claimed'
+                    AND claimed_at_ms IS NOT NULL
+                    AND claimed_at_ms <= ?2",
+                params![now, expired_before],
+            )
+            .map_err(PersistenceError::from)?;
+        Ok(changed)
+    })
+}
+
+/// Every row registered for one subject, oldest first.
+pub fn list_for_subject(
+    store: &Store,
+    subject_kind: &str,
+    subject_id: &str,
+) -> Result<Vec<CleanupQueueItem>> {
+    read_all(
+        &store.connection,
+        &format!(
+            "SELECT {COLUMNS} FROM artifact_cleanup_queue
+             WHERE subject_kind = ?1 AND subject_id = ?2
+             ORDER BY cleanup_id"
+        ),
+        params![subject_kind, subject_id],
+    )
+}
+
+/// Every row currently due for an attempt.
+pub fn list_due(store: &Store, now_ms_at: i64) -> Result<Vec<CleanupQueueItem>> {
+    let now = if now_ms_at > 0 { now_ms_at } else { now_ms() };
+    read_all(
+        &store.connection,
+        &format!(
+            "SELECT {COLUMNS} FROM artifact_cleanup_queue
+             WHERE state IN ('pending', 'failed') AND next_attempt_at_ms <= ?1
+             ORDER BY next_attempt_at_ms, cleanup_id"
+        ),
+        params![now],
+    )
+}
+
+/// Read one row by id.
+fn read_by_id(transaction: &Transaction<'_>, cleanup_id: i64) -> Result<Option<CleanupQueueItem>> {
+    let mut statement = transaction
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM artifact_cleanup_queue WHERE cleanup_id = ?1"
+        ))
+        .map_err(PersistenceError::from)?;
+    let found = statement
+        .query_row(params![cleanup_id], read_item)
+        .optional()
+        .map_err(PersistenceError::from)?;
+    match found {
+        Some(Ok(item)) => Ok(Some(item)),
+        Some(Err(error)) => Err(error),
+        None => Ok(None),
+    }
+}
+
+fn read_all(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<CleanupQueueItem>> {
+    let mut statement = connection.prepare(sql).map_err(PersistenceError::from)?;
+    let rows = statement
+        .query_map(params, read_item)
+        .map_err(PersistenceError::from)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(PersistenceError::from)??);
+    }
+    Ok(out)
+}
+
+/* ------------------------------------------------------------------------- */
+/*  P1-8-2: task hard delete                                                  */
+/* ------------------------------------------------------------------------- */
+//
+// Deleting a Task removes rows from seven tables and queues its artifact files
+// for cleaning, all in one transaction. What the code below refuses to do is as
+// important as what it does:
+//
+//   * it refuses a Task that is not terminal, because its AgentRun may still be
+//     executing;
+//   * it refuses a revision mismatch, so two callers cannot both believe they
+//     deleted the same row;
+//   * and it touches nothing outside the Task: messages and artifacts go only
+//     when they can be tied to this Task's own runs.
+//
+// The agent-slot check itself is not here. It lives in `CoreTaskApi::delete_task`,
+// because only that layer can ask the runtime loop whether an attempt still holds
+// the run. This module assumes the slot was already proven free -- and the barriers
+// below still re-check everything visible in the database, so a caller that
+// skipped that step still cannot delete a live Task.
+
+/// What one Task delete removed, and what it queued for later file cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TaskDeleteReport {
+    pub task_id: String,
+    pub deleted_runs: usize,
+    pub deleted_results: usize,
+    pub deleted_recoveries: usize,
+    pub deleted_messages: usize,
+    pub deleted_artifacts: usize,
+    pub queued_cleanups: usize,
+    /// The Task's revision immediately before the delete.
+    pub deleted_revision: u64,
+}
+
+/// Execute one DeleteTask through the existing idempotency protocol.
+///
+/// # Why this does not go through `execute_idempotent` / `MutationPlan`
+///
+/// `MutationPlan` can allocate sequences, bump revisions, upsert rows and append
+/// events. It has no delete operation, by design: persistence exposes a
+/// constrained, data-only plan so that a command cannot express arbitrary SQL, and
+/// a cascade delete is exactly that.
+///
+/// So this reuses the *protocol* while skipping the plan: the same
+/// `command_idempotency` table, the same `payload_fingerprint`, the same three
+/// version constants, the same conflict rules, and the same
+/// `WriteTransaction::insert_idempotency` helper every other command uses. What it
+/// does not reuse is the plan step, which cannot express a delete. A rolled-back
+/// cascade therefore leaves no idempotency row; a committed one leaves exactly the
+/// response a replay should return.
+pub fn execute_delete_task(
+    store: &mut Store,
+    request: &CommandRequest,
+    task_id: &str,
+    snapshot: &TaskState,
+    request_id: &str,
+    expected_revision: u64,
+    now_ms: u64,
+) -> Result<CommandOutcome> {
+    store.ensure_writable()?;
+    validate_command_request(request)?;
+    let fingerprint = payload_fingerprint(&request.payload);
+    let task = task_id.to_owned();
+
+    store.with_write_transaction(|writable| {
+        // --- Replay, by the same rules `execute_idempotent` applies ----------
+        let existing: Option<DeleteIdempotencyRow> = writable
+            .connection()
+            .query_row(
+                "SELECT command_identity, request_fingerprint, response_json,
+                        committed_revision, status, fingerprint_version,
+                        canonicalization_version, response_schema_version
+                 FROM command_idempotency
+                 WHERE scope = ?1 AND idempotency_key = ?2",
+                params![request.scope, request.idempotency_key],
+                |row| {
+                    Ok(DeleteIdempotencyRow {
+                        command_identity: row.get(0)?,
+                        request_fingerprint: row.get(1)?,
+                        response_json: row.get(2)?,
+                        committed_revision: row.get(3)?,
+                        status: row.get(4)?,
+                        fingerprint_version: row.get(5)?,
+                        canonicalization_version: row.get(6)?,
+                        response_schema_version: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(PersistenceError::from)?;
+
+        if let Some(existing) = existing {
+            if existing.fingerprint_version != i64::from(FINGERPRINT_VERSION)
+                || existing.canonicalization_version != i64::from(CANONICALIZATION_VERSION)
+                || existing.response_schema_version != i64::from(RESPONSE_SCHEMA_VERSION)
+            {
+                return Err(PersistenceError::IdempotencyVersionMismatch(format!(
+                    "stored versions ({}, {}, {}) do not match current versions ({FINGERPRINT_VERSION}, {CANONICALIZATION_VERSION}, {RESPONSE_SCHEMA_VERSION})",
+                    existing.fingerprint_version,
+                    existing.canonicalization_version,
+                    existing.response_schema_version
+                )));
+            }
+            if existing.command_identity != request.command_identity
+                || existing.request_fingerprint != fingerprint
+                || existing.status != "committed"
+            {
+                return Err(PersistenceError::IdempotencyConflict {
+                    scope: request.scope.clone(),
+                    key: request.idempotency_key.clone(),
+                });
+            }
+            return Ok(CommandOutcome {
+                response_json: existing.response_json,
+                committed_revision: to_u64(existing.committed_revision)?,
+                replayed: true,
+            });
+        }
+
+        // --- First execution: cascade, audit event, cleanup queue ------------
+        let cascade_at = i64::try_from(now_ms).map_err(|_| PersistenceError::NumericOverflow)?;
+        let deleted = delete_task_cascade(writable, &task, expected_revision, cascade_at)?;
+
+        let response_json = build_delete_response(request, snapshot, deleted.as_ref(), request_id)?;
+
+        let reported_revision = deleted
+            .as_ref()
+            .map_or_else(|| writable.system_revision(), |report| Ok(report.deleted_revision))?;
+
+        writable.insert_idempotency(&IdempotencyValues {
+            scope: &request.scope,
+            idempotency_key: &request.idempotency_key,
+            command_identity: &request.command_identity,
+            request_fingerprint: &fingerprint,
+            response_json: &response_json,
+            committed_revision: reported_revision,
+            created_at_ms: now_ms,
+            fingerprint_version: FINGERPRINT_VERSION,
+            canonicalization_version: CANONICALIZATION_VERSION,
+            response_schema_version: RESPONSE_SCHEMA_VERSION,
+        })?;
+
+        Ok(CommandOutcome {
+            response_json,
+            committed_revision: reported_revision,
+            replayed: false,
+        })
+    })
+}
+
+/// Build the JSON persisted for a DeleteTask command.
+///
+/// The shape must match `DeleteResponseV1` in `task_command`, which is what decodes
+/// it on replay and on recovery: the two are one protocol seen from two crates, and
+/// the field names here are the contract between them.
+fn build_delete_response(
+    request: &CommandRequest,
+    snapshot: &TaskState,
+    report: Option<&TaskDeleteReport>,
+    request_id: &str,
+) -> Result<String> {
+    let report_json = match report {
+        Some(report) => serde_json::json!({
+            "deleted_runs": report.deleted_runs,
+            "deleted_results": report.deleted_results,
+            "deleted_recoveries": report.deleted_recoveries,
+            "deleted_messages": report.deleted_messages,
+            "deleted_artifacts": report.deleted_artifacts,
+            "queued_cleanups": report.queued_cleanups,
+        }),
+        // The Task was already gone, so nothing was removed and nothing queued.
+        None => serde_json::json!({
+            "deleted_runs": 0,
+            "deleted_results": 0,
+            "deleted_recoveries": 0,
+            "deleted_messages": 0,
+            "deleted_artifacts": 0,
+            "queued_cleanups": 0,
+        }),
+    };
+    let value = serde_json::json!({
+        "schema_version": 1,
+        "command": request.command_identity,
+        "task_id": snapshot.task_id,
+        "status": snapshot.status,
+        "revision": report.map_or(snapshot.revision, |r| r.deleted_revision),
+        "request_id": request_id,
+        "replayed": false,
+        "snapshot": {
+            "task_id": snapshot.task_id,
+            "run_id": snapshot.run_id,
+            "agent_id": snapshot.agent_id,
+            "title": snapshot.title,
+            "description": snapshot.description,
+            "status": snapshot.status,
+            "provenance_json": snapshot.provenance_json,
+            "created_at_ms": snapshot.created_at_ms,
+            "updated_at_ms": snapshot.updated_at_ms,
+            "revision": snapshot.revision,
+        },
+        "report": report_json,
+    });
+    serde_json::to_string(&value)
+        .map_err(|error| PersistenceError::InvalidArgument(format!("delete response: {error}")))
+}
+
+/// A stored idempotency row, read the same way `execute_idempotent` reads it.
+struct DeleteIdempotencyRow {
+    command_identity: String,
+    request_fingerprint: String,
+    response_json: String,
+    committed_revision: i64,
+    status: String,
+    fingerprint_version: i64,
+    canonicalization_version: i64,
+    response_schema_version: i64,
+}
+
+/// Test-only: run the cascade inside a transaction that is then rolled back.
+///
+/// Exists so a test can observe what a failed delete leaves behind -- nothing --
+/// without needing to induce a real SQLite failure.
+#[cfg(test)]
+pub(super) fn delete_task_cascade_for_test(
+    store: &mut Store,
+    task_id: &str,
+    expected_revision: u64,
+    at_ms: i64,
+    fail_after: bool,
+) -> Result<()> {
+    let task = task_id.to_owned();
+    store.with_write_transaction(|writable| {
+        delete_task_cascade(writable, &task, expected_revision, at_ms)?;
+        if fail_after {
+            // Returning an error rolls the transaction back.
+            return Err(PersistenceError::InvalidArgument(
+                "deliberate rollback".to_owned(),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// The Task's stored provenance, for the delete event.
+///
+/// `event_journal.provenance_json` is NOT NULL and non-empty. The honest value for
+/// a delete is the provenance the Task itself carried: nothing invented, and it
+/// matches what every other event for this aggregate records.
+fn provenance_json_for_delete(
+    writable: &WriteTransaction<'_>,
+    task_id: &str,
+) -> Result<String> {
+    let stored: Option<String> = writable
+        .connection()
+        .query_row(
+            "SELECT provenance_json FROM task_state WHERE task_id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(PersistenceError::from)?;
+    Ok(stored.unwrap_or_else(|| "{\"source\":\"host\"}".to_owned()))
+}
+
+/// The cascade itself, run inside a caller's write transaction.
+///
+/// Returns `None` when the Task does not exist, which is what makes a repeated
+/// delete land on its own end state instead of failing.
+fn delete_task_cascade(
+    writable: &mut WriteTransaction<'_>,
+    task_id: &str,
+    expected_revision: u64,
+    at_ms: i64,
+) -> Result<Option<TaskDeleteReport>> {
+    // --- 1. The Task must exist, be terminal, and be at the stated revision ---
+    //
+    // The status lives on `task_state`; the revision is authoritative in
+    // `aggregate_revisions` (the Task row deliberately carries no revision column,
+    // so there is exactly one fence value rather than two that could disagree).
+    let existing: Option<String> = writable
+        .connection()
+        .query_row(
+            "SELECT status FROM task_state WHERE task_id = ?1",
+            params![task_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(PersistenceError::from)?;
+
+    let Some(status) = existing else {
+        return Ok(None);
+    };
+    let stored_revision: i64 = writable
+        .connection()
+        .query_row(
+            "SELECT revision FROM aggregate_revisions
+              WHERE aggregate_type = 'task' AND aggregate_id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(PersistenceError::from)?
+        .ok_or(PersistenceError::NotInitialized)?;
+    // `queued`, `running` and `review` all have a live execution or a possible one.
+    if !matches!(status.as_str(), "completed" | "cancelled" | "failed") {
+        return Err(PersistenceError::InvalidArgument(format!(
+            "task {task_id} is not terminal (status={status})"
+        )));
+    }
+    let actual_revision =
+        u64::try_from(stored_revision).map_err(|_| PersistenceError::NumericOverflow)?;
+    if actual_revision != expected_revision {
+        return Err(PersistenceError::InvalidArgument(format!(
+            "task {task_id} revision mismatch: expected {expected_revision}, actual {actual_revision}"
+        )));
+    }
+
+    // --- 2. This Task's runs ------------------------------------------------
+    let run_ids: Vec<String> = {
+        let mut statement = writable
+            .connection()
+            .prepare("SELECT agent_run_id FROM agent_runs WHERE task_id = ?1")
+            .map_err(PersistenceError::from)?;
+        let rows = statement
+            .query_map(params![task_id], |row| row.get::<_, String>(0))
+            .map_err(PersistenceError::from)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(PersistenceError::from)?);
+        }
+        out
+    };
+
+    let mut report = TaskDeleteReport {
+        task_id: task_id.to_owned(),
+        deleted_runs: 0,
+        deleted_results: 0,
+        deleted_recoveries: 0,
+        deleted_messages: 0,
+        deleted_artifacts: 0,
+        queued_cleanups: 0,
+        deleted_revision: actual_revision,
+    };
+
+    // --- 3. Queue this Task's artifact files, in this same transaction ------
+    //
+    // Registered before the rows go, so a rollback takes the registrations with it
+    // and a commit guarantees the files are cleaned even if this process dies
+    // before the worker runs.
+    let storage_keys: Vec<String> = {
+        let mut statement = writable
+            .connection()
+            .prepare(
+                "SELECT storage_key FROM artifacts
+                  WHERE agent_run_id IN (SELECT agent_run_id FROM agent_runs WHERE task_id = ?1)",
+            )
+            .map_err(PersistenceError::from)?;
+        let rows = statement
+            .query_map(params![task_id], |row| row.get::<_, String>(0))
+            .map_err(PersistenceError::from)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(PersistenceError::from)?);
+        }
+        out
+    };
+    for storage_key in &storage_keys {
+        enqueue_in_transaction(
+            writable.transaction_ref(),
+            storage_key,
+            CleanupSubject {
+                kind: "task",
+                id: task_id,
+            },
+            at_ms,
+        )?;
+        report.queued_cleanups += 1;
+    }
+
+    // --- 4. Delete in dependency order --------------------------------------
+    //
+    // `agent_run_recovery.agent_run_id` and `agent_runs.task_id` are both
+    // ON DELETE RESTRICT, so children go before parents. The other tables have no
+    // foreign keys but name the run, so they are scoped by the run ids collected
+    // above -- never by a broader predicate.
+    for run_id in &run_ids {
+        report.deleted_recoveries += writable.execute_raw(
+            "DELETE FROM agent_run_recovery WHERE agent_run_id = ?1",
+            params![run_id],
+        )?;
+        report.deleted_results += writable.execute_raw(
+            "DELETE FROM agent_results WHERE agent_run_id = ?1",
+            params![run_id],
+        )?;
+        // Only the answer message a run produced. A user message in the same
+        // conversation is not exclusively this Task's and is left alone.
+        report.deleted_messages += writable.execute_raw(
+            "DELETE FROM messages WHERE agent_run_id = ?1",
+            params![run_id],
+        )?;
+        report.deleted_artifacts += writable.execute_raw(
+            "DELETE FROM artifacts WHERE agent_run_id = ?1",
+            params![run_id],
+        )?;
+    }
+    report.deleted_runs = writable.execute_raw(
+        "DELETE FROM agent_runs WHERE task_id = ?1",
+        params![task_id],
+    )?;
+
+    for run_id in &run_ids {
+        writable.execute_raw(
+            "DELETE FROM aggregate_revisions WHERE aggregate_type = 'agent_run' AND aggregate_id = ?1",
+            params![run_id],
+        )?;
+        writable.execute_raw(
+            "DELETE FROM aggregate_sequences WHERE aggregate_type = 'agent_run' AND aggregate_id = ?1",
+            params![run_id],
+        )?;
+    }
+
+    // --- 5. Audit event, then the row ---------------------------------------
+    //
+    // The Task's revision advances by one and the deletion is journalled, so the
+    // journal ends on a revision that was actually written. `event_journal` has no
+    // foreign key to `task_state`, so the event outlives the row and stays the
+    // audit trail for the delete.
+    let deleted_event_revision = actual_revision + 1;
+    writable.execute_raw(
+        "UPDATE aggregate_revisions
+            SET revision = ?2
+          WHERE aggregate_type = 'task' AND aggregate_id = ?1",
+        params![task_id, to_i64(deleted_event_revision)?],
+    )?;
+
+    let payload = serde_json::json!({
+        "task_id": task_id,
+        "deleted_revision": actual_revision,
+        "deleted_runs": report.deleted_runs,
+        "deleted_results": report.deleted_results,
+        "deleted_messages": report.deleted_messages,
+        "deleted_artifacts": report.deleted_artifacts,
+        "queued_cleanups": report.queued_cleanups,
+    })
+    .to_string();
+
+    // The event goes through `MutationPlan::append_event`, which is the only place
+    // that knows how sequences are allocated: it reads
+    // `global_sequence.next_global_sequence` and the aggregate's `next_sequence`,
+    // advances both, and derives `event_id` from the global value.
+    //
+    // Computing them locally from `MAX(...)` -- which this used to do -- is not
+    // equivalent. A `MutationPlan` reserves a global sequence *before* its event is
+    // inserted, so `MAX` lags behind the counter; a delete running after such a
+    // command would mint a number that was already taken, and the *next* insert
+    // would fail with a uniqueness violation. That is the P1-8-3-2 defect, and this
+    // is the same defect in the Task path.
+    //
+    // Because `append_event` already advances `aggregate_sequences`, the local
+    // `next_sequence + 1` that used to follow this insert is gone: keeping both
+    // would advance the aggregate twice for one event.
+    let now_u64 =
+        u64::try_from(at_ms).map_err(|_| PersistenceError::NumericOverflow)?;
+    let plan = MutationPlan::new().append_event(EventDraft::new(
+        "task",
+        task_id,
+        "task.deleted",
+        crate::core_loop::task_command::TASK_EVENT_SCHEMA_VERSION,
+        payload,
+        provenance_json_for_delete(writable, task_id)?,
+        now_u64,
+    ));
+    writable.execute_plan_internal(&plan)?;
+
+    writable.execute_raw("DELETE FROM task_state WHERE task_id = ?1", params![task_id])?;
+
+    Ok(Some(report))
 }

@@ -150,6 +150,17 @@ pub struct TaskSnapshot {
     pub run_id: RunId,
     pub agent_id: AgentId,
     pub title: String,
+    /// The user's free-text description of the Task (P1-3A-12).
+    ///
+    /// Required on the wire and never `null`, for the same reason `title` is:
+    /// a Task always has a description value, it is simply empty when the user
+    /// wrote none. Emitting `null` for that case would force every reader to
+    /// handle two spellings of "nothing here".
+    ///
+    /// Rows created before schema v9 read back as `""` -- the honest value,
+    /// since what the user typed was never stored. Producers must never
+    /// synthesise text to fill it.
+    pub description: String,
     pub status: TaskStatus,
     pub provenance: RuntimeProvenance,
     /// Authoritative aggregate revision for optimistic concurrency.

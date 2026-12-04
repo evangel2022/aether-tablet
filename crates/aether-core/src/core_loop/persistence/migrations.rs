@@ -24,6 +24,16 @@ const VERSION_SEVEN_SQL: &str = include_str!("../../../migrations/0007_agent_run
 // two indexes, no ALTER of an existing table, so an older database upgrades
 // without changing the meaning of a single existing row.
 const VERSION_EIGHT_SQL: &str = include_str!("../../../migrations/0008_agent_results.sql");
+const VERSION_NINE_SQL: &str =
+    include_str!("../../../migrations/0009_task_description.sql");
+const VERSION_TEN_SQL: &str =
+    include_str!("../../../migrations/0010_conversations_and_artifacts.sql");
+// P1-8-1: the artifact cleanup queue. Additive only: one new table, four indexes.
+// It exists so a delete can record "this file must go" inside the same
+// transaction that removes its row, which SQLite and the filesystem cannot
+// otherwise agree on.
+const VERSION_ELEVEN_SQL: &str =
+    include_str!("../../../migrations/0011_artifact_cleanup_queue.sql");
 
 const CHECKSUM_VERSION: u32 = 1;
 const INITIAL_CHECKSUM: u64 = 16_425_296_560_739_916_283;
@@ -34,6 +44,9 @@ const VERSION_FIVE_CHECKSUM: u64 = 16_255_013_396_811_858_812;
 const VERSION_SIX_CHECKSUM: u64 = 2_541_261_700_267_145_587;
 const VERSION_SEVEN_CHECKSUM: u64 = 11_481_757_104_830_171_105;
 const VERSION_EIGHT_CHECKSUM: u64 = 10_146_948_793_734_634_923;
+const VERSION_NINE_CHECKSUM: u64 = 9_687_629_668_545_884_355;
+const VERSION_TEN_CHECKSUM: u64 = 7_203_859_033_078_042_049;
+const VERSION_ELEVEN_CHECKSUM: u64 = 17_564_208_590_660_522_894;
 
 struct MigrationSpec {
     version: u32,
@@ -90,6 +103,24 @@ const MIGRATIONS: &[MigrationSpec] = &[
         name: "0008_agent_results",
         sql: VERSION_EIGHT_SQL,
         checksum: VERSION_EIGHT_CHECKSUM,
+    },
+    MigrationSpec {
+        version: 9,
+        name: "0009_task_description",
+        sql: VERSION_NINE_SQL,
+        checksum: VERSION_NINE_CHECKSUM,
+    },
+    MigrationSpec {
+        version: 10,
+        name: "0010_conversations_and_artifacts",
+        sql: VERSION_TEN_SQL,
+        checksum: VERSION_TEN_CHECKSUM,
+    },
+    MigrationSpec {
+        version: 11,
+        name: "0011_artifact_cleanup_queue",
+        sql: VERSION_ELEVEN_SQL,
+        checksum: VERSION_ELEVEN_CHECKSUM,
     },
 ];
 

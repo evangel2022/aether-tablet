@@ -33,6 +33,7 @@ const HOST_SNAPSHOT: TaskSnapshot = {
   run_id: 'run-1',
   agent_id: 'research',
   title: 'organise my workspace files',
+  description: '',
   status: 'queued',
   revision: 1,
   created_at_ms: 1_700_000_000_000,
@@ -45,7 +46,11 @@ describe('taskRecordFromSnapshot marks Host-backed records', () => {
     const record = taskRecordFromSnapshot(HOST_SNAPSHOT);
     // The Host's deterministic runtime reports `simulated`, so `origin` is
     // 'demo' — exactly why the old origin-based check was wrong.
-    expect(record.origin).toBe('demo');
+    // P1-3A-14 (D1): `origin` is no longer derived from `provenance.kind`.
+    // A Task snapshot only proves the record exists in the Core (`hostBacked`);
+    // the Core stamps `simulated` on every Task it creates, which used to
+    // mislabel real Tasks as demo records.
+    expect(record.origin).toBe('created');
     // The new flag is the reliable discriminator.
     expect(record.hostBacked).toBe(true);
   });
@@ -160,3 +165,54 @@ describe('core mode never mixes simulated tasks into the Host list', () => {
     expect(engine!.tasks.every((t) => t.hostBacked === true)).toBe(true);
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/*  P1-3A-14 (D1): the Task provenance is NOT the execution provenance       */
+/* -------------------------------------------------------------------------- */
+//
+// The Core stamps `simulated` on every Task it creates, because the Task row is
+// written by the deterministic runtime. Reading that as "demo task" mislabelled
+// every real DeepSeek execution as "演示数据 · 全程没有真实智能体参与".
+
+function snapshotWithProvenance(kind: string, providerId: string): TaskSnapshot {
+  return {
+    task_id: 'task-prov',
+    run_id: 'run-prov',
+    agent_id: 'research',
+    title: 'Provenance probe',
+    description: '',
+    status: 'completed',
+    revision: 1,
+    provenance: { kind, provider_id: providerId },
+    created_at_ms: 1,
+    updated_at_ms: 2,
+  } as unknown as TaskSnapshot;
+}
+
+describe('P1-3A-14: Task provenance is not execution provenance', () => {
+  it('does not mark a Core record as a demo record just because provenance is simulated', () => {
+    // This is the exact shape the Host sends for a Task whose AgentRun was run
+    // by DeepSeek: the Task row was written by the scheduler.
+    const record = taskRecordFromSnapshot(snapshotWithProvenance('simulated', 'aether-core-scheduler'));
+    expect(record.origin).not.toBe('demo');
+    expect(record.origin).not.toBe('simulated');
+    expect(record.origin).toBe('created');
+    // The one thing a Task snapshot does establish.
+    expect(record.hostBacked).toBe(true);
+  });
+
+  it('does not guess a model origin from a model-ish provider id', () => {
+    // Guards against "provider_id contains deepseek -> call it LLM": the Task
+    // provenance names the creator, and a creator id is not evidence of how the
+    // Task was executed.
+    const record = taskRecordFromSnapshot(snapshotWithProvenance('model', 'deepseek'));
+    expect(record.origin).toBe('created');
+  });
+
+  it('keeps the creator provider visible in the tags', () => {
+    const record = taskRecordFromSnapshot(snapshotWithProvenance('simulated', 'aether-core-scheduler'));
+    const tags = record.tags.map((tag) => tag['en-US']);
+    expect(tags).toContain('aether-core-scheduler');
+  });
+});
+

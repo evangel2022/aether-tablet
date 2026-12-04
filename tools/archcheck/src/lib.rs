@@ -94,6 +94,17 @@ pub enum IoRole {
     PlatformAdapter,
     /// `aether-host`: composition root with filesystem, network and process.
     CompositionRoot,
+    /// P1-3A-4 `aether-llm`: the network and nothing else.
+    ///
+    /// Added because an LLM gateway is unavoidably a network client, while the
+    /// Core crates it feeds must stay network-free. Reusing `CompositionRoot`
+    /// would have handed a model client the filesystem and the process API as
+    /// well, which it has no use for -- so this role grants *less* than the
+    /// existing wide one, not more.
+    ///
+    /// Network only: no filesystem, no process API, no Windows-conditional code,
+    /// and none of the platform/UI path segments beyond what every role may use.
+    NetworkClient,
 }
 
 impl IoRole {
@@ -102,7 +113,7 @@ impl IoRole {
     }
 
     fn allows_net(self) -> bool {
-        matches!(self, Self::CompositionRoot)
+        matches!(self, Self::CompositionRoot | Self::NetworkClient)
     }
 
     fn allows_process(self) -> bool {
@@ -120,7 +131,11 @@ impl IoRole {
     }
 
     fn allows_windows_cfg(self) -> bool {
-        !matches!(self, Self::Core)
+        // P1-3A-4: `NetworkClient` must NOT qualify. The previous `!Core` spelling
+        // would have granted Windows-conditional code to any newly added role by
+        // default, which is the wrong direction for a least-privilege grant. The
+        // grant is now spelled out per role.
+        matches!(self, Self::PlatformAdapter | Self::CompositionRoot)
     }
 
     /// Whether this role may name the `windows` path segment.

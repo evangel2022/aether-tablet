@@ -13,6 +13,8 @@
 /// the AgentRun storage primitives live in `persistence::sqlite` and this module
 /// is their only caller.
 pub(crate) mod agent_run;
+pub(crate) mod conversation;
+pub(crate) mod conversation_command;
 /// P1-2E-B2-2: explicit codec for persisted execution results.
 pub(crate) mod agent_result_codec;
 /// P1-2E-B2-3: startup recovery for unsettled AgentRuns.
@@ -22,6 +24,16 @@ pub(crate) mod agent_run_recovery;
 mod agent_run_recovery_tests;
 /// P1-2B: the deterministic agent execution loop (not a language model).
 pub mod agent_executor;
+/// P1-5: the artifact storage contract (trait only; no I/O).
+pub mod artifact_store;
+/// P1-8-5-1-B1: the artifact cleanup worker.
+///
+/// Moved off the runtime loop thread because `ArtifactStore::remove` is a
+/// blocking system call. Declared here (rather than with `#[path]` from
+/// `runtime_loop`, as its older `execution_worker` sibling is) so the module is a
+/// normal member of this tree; nothing outside the crate can name it.
+pub(crate) mod cleanup_worker;
+
 pub mod execution;
 // P1-3A-3-B1: the deterministic delivery provider used by isolated verification.
 pub mod deterministic_delivery;
@@ -128,3 +140,37 @@ mod boundary_tests {
 
 #[cfg(test)]
 mod p13a3b1_runtime_tests;
+#[cfg(test)]
+mod p13a3b6_injection_tests;
+
+/// P1-5: submit one conversation command through the runtime's own channel.
+///
+/// Exposed as a function rather than by re-exporting `RuntimeCommand`, so the
+/// loop's command enum stays private to this module tree while the application
+/// API keeps a single, narrow way in.
+pub(crate) fn submit_conversation(
+    handle: &RuntimeHandle,
+    command: conversation_command::ConversationCommand,
+    timeout: std::time::Duration,
+) -> Result<
+    conversation_command::ConversationCommandSuccess,
+    conversation_command::ConversationCommandError,
+> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    handle
+        .submit(runtime_loop::RuntimeCommand::Conversation {
+            command: Box::new(command),
+            response: sender,
+        })
+        .map_err(|rejection| {
+            conversation_command::ConversationCommandError::Persistence(format!(
+                "runtime refused the command: {rejection:?}"
+            ))
+        })?;
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => Err(conversation_command::ConversationCommandError::Persistence(
+            "conversation command timed out".to_owned(),
+        )),
+    }
+}

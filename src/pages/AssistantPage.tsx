@@ -1,6 +1,7 @@
 import { ArrowUp, ListChecks, RotateCcw, Sparkles } from 'lucide-react';
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { AssistantPlanPreview } from '@/components/assistant/AssistantPlanPreview';
+import { ExecutionOutcomeNotice } from '@/components/common/ExecutionOutcomeNotice';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { useI18n } from '@/i18n';
 import { cn } from '@/lib/cn';
@@ -16,7 +17,16 @@ import {
   INITIAL_ASSISTANT_STATE,
   isConfirmDisabled,
 } from '@/state/assistant-run';
-import { useTaskEngine } from '@/state/task-engine';
+import {
+  describeBackendError,
+  useTaskEngine,
+  type TaskExecutionOutcome,
+} from '@/state/task-engine';
+// P1-4B: the assistant page reads the AgentRun's REAL delivered result through the
+// same backend the task engine uses, so the text shown after a run is what the
+// Core actually committed -- not a locally invented summary.
+import { createTaskBackend } from '@/core/backend';
+import type { AgentResultSnapshot } from '@/core/backend/types';
 import { useWindows } from '@/state/windows';
 import type { AgentId } from '@/types';
 
@@ -48,6 +58,115 @@ const POLL_LIMIT = 20;
  * intent. Task creation goes through the active backend via
  * `createTaskViaBackend`, so demo and core behave differently but honestly.
  */
+/**
+ * P1-4B: the AgentRun's real delivered result, rendered in the assistant page.
+ *
+ * Three distinct states, never collapsed:
+ *   * `undefined` -- still being read; say so.
+ *   * `null`      -- read, and the Core holds nothing; say that too.
+ *   * an object   -- the real content, as committed by the runtime.
+ *
+ * `content_kind` decides presentation: markdown is rendered as readable text
+ * (headings, lists and code blocks keep their shape), every other kind is shown
+ * as preformatted text so nothing is silently reinterpreted.
+ */
+function DeliveredResult({
+  result,
+  error,
+  onRetry,
+}: {
+  result: AgentResultSnapshot | null | undefined;
+  error: string | null;
+  onRetry: () => void;
+}) {
+  const { t } = useI18n();
+
+  if (error !== null) {
+    return (
+      <div
+        data-testid="assistant-delivered-error"
+        className="mt-3 rounded-[14px] border border-rose-500/25 bg-rose-500/[0.06] p-3"
+      >
+        <p className="text-[10.5px] text-rose-700">
+          {t('assistant.delivered.error')}: {error}
+        </p>
+        <button
+          type="button"
+          data-testid="assistant-delivered-retry"
+          onClick={onRetry}
+          className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-line/10 px-2.5 py-1 text-[10px] font-medium text-ink hover:bg-surface/80"
+        >
+          <RotateCcw className="size-3" strokeWidth={1.8} />
+          {t('assistant.delivered.retry')}
+        </button>
+      </div>
+    );
+  }
+
+  if (result === undefined) {
+    return (
+      <p
+        data-testid="assistant-delivered-loading"
+        className="mt-3 text-[10.5px] text-muted"
+      >
+        {t('assistant.delivered.loading')}
+      </p>
+    );
+  }
+
+  if (result === null) {
+    return (
+      <p
+        data-testid="assistant-delivered-empty"
+        className="mt-3 rounded-[14px] border border-line/[0.08] bg-surface/50 p-3 text-[10.5px] text-muted"
+      >
+        {t('assistant.delivered.empty')}
+      </p>
+    );
+  }
+
+  const isMarkdown = result.content_kind === 'markdown';
+  return (
+    <div
+      data-testid="assistant-delivered"
+      data-content-kind={result.content_kind}
+      className="mt-3 rounded-[14px] border border-line/[0.08] bg-white/40 p-3"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[9.5px] font-semibold uppercase tracking-[0.08em] text-muted">
+          {t('assistant.delivered.title')}
+          {' \u00b7 '}
+          {result.content_kind}
+        </span>
+        <button
+          type="button"
+          data-testid="assistant-delivered-copy"
+          onClick={() => {
+            void navigator.clipboard?.writeText(result.content);
+          }}
+          className="rounded-full border border-line/10 px-2 py-0.5 text-[9.5px] font-medium text-ink hover:bg-surface/80"
+        >
+          {t('assistant.delivered.copy')}
+        </button>
+      </div>
+      <div
+        data-testid="assistant-delivered-content"
+        className={cn(
+          'mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words text-[11px] leading-[1.75] text-ink',
+          isMarkdown ? 'font-normal' : 'font-mono text-[10.5px]',
+        )}
+      >
+        {result.content}
+      </div>
+      <p className="mt-2 text-[9px] text-muted">
+        {result.model_id ?? result.executor_kind}
+        {' \u00b7 '}
+        {result.digest.slice(0, 19)}...
+      </p>
+    </div>
+  );
+}
+
 export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
   const { t } = useI18n();
   const { navigate } = useDesktop();
@@ -67,9 +186,55 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
   // P0-6: everything below is read back from the backend journal.
   const [execution, setExecution] = useState<BackendExecutionView | null>(null);
   const [pollExhausted, setPollExhausted] = useState(false);
+  // P1-3A-9: how the automatic AgentRun went. `null` until a Task creation has
+  // reported back, so "not created yet" is never rendered as an outcome.
+  const [runOutcome, setRunOutcome] = useState<TaskExecutionOutcome | null>(null);
+  // P1-4B: the AgentRun's real delivered result. `undefined` = still being read,
+  // `null` = read and there is genuinely nothing delivered, an object = the real
+  // content. Keeping "not read yet" distinct from "nothing there" is what stops
+  // the panel from calling a pending read "no result".
+  const [delivered, setDelivered] = useState<AgentResultSnapshot | null | undefined>(undefined);
+  const [deliveredError, setDeliveredError] = useState<string | null>(null);
   const runStartedRef = useRef(false);
 
   const busy = state.phase === 'creating-task' || state.phase === 'executing';
+
+  /** P1-4B: clear the delivered result so a new request cannot inherit the old one. */
+  const clearDelivered = useCallback(() => {
+    setDelivered(undefined);
+    setDeliveredError(null);
+  }, []);
+
+  /**
+   * Read the AgentRun's REAL delivered result for a finished Task.
+   *
+   * The Task reaching `completed` says the run finished; the text the user asked
+   * for is a separate document. This reads that document through the same
+   * backend the task engine uses, so nothing here can invent content.
+   *
+   * Resolves to `null` when the Core holds no result (a normal outcome for a run
+   * that completed before deliveries existed), and rejects only on a real read
+   * failure, which the caller surfaces instead of hiding behind an empty state.
+   */
+  const readDeliveredResult = useCallback(
+    async (taskId: string): Promise<AgentResultSnapshot | null> => {
+      const backend = await createTaskBackend({});
+      if (!backend.agentRuns || !backend.agentRunResult) return null;
+      const page = await backend.agentRuns(taskId);
+      const runs = Array.isArray(page.items) ? page.items : [];
+      // Newest run first; the assistant page just triggered it, so the newest is
+      // the one it is waiting on.
+      const newest = [...runs].sort((left, right) => {
+        if (left.created_at_ms !== right.created_at_ms) {
+          return right.created_at_ms - left.created_at_ms;
+        }
+        return right.agent_run_id.localeCompare(left.agent_run_id);
+      })[0];
+      if (!newest) return null;
+      return backend.agentRunResult(newest.agent_run_id);
+    },
+    [],
+  );
 
   const submit = useCallback(() => {
     if (busy || prompt.trim() === '') return;
@@ -105,6 +270,11 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
         dispatch({ type: 'task-create-failed', message: created.errorKey });
         return;
       }
+      // P1-3A-9: remember what happened to the automatic run before handing the
+      // task id along. The reducer's `task-created` path is about the Task; this
+      // is about whether anything will ever execute, and the two must not be
+      // conflated.
+      setRunOutcome(created.execution);
       // P0-6: the Task now exists in the backend. The Rust Runtime owns the
       // execution from here; this component only reads it back. We hand the
       // task id to the reducer and let the reader effect below poll the journal.
@@ -134,6 +304,22 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
       const view = viewFromEventPage(page);
       setExecution(view);
       if (view.outcome === 'completed' || view.outcome === 'failed') {
+        // P1-4B: on success, fetch the REAL delivered result before reporting
+        // completion. A Task that reached `completed` in the journal is only
+        // half the story -- the text the user came for lives on the AgentRun.
+        if (view.outcome === 'completed') {
+          try {
+            const read = await readDeliveredResult(state.taskId!);
+            if (!active) return;
+            setDelivered(read);
+            setDeliveredError(null);
+          } catch (error) {
+            if (!active) return;
+            // A failed read is not "no result": say so, and offer a retry.
+            setDelivered(null);
+            setDeliveredError(describeBackendError(error));
+          }
+        }
         dispatch({
           type: 'finished',
           result: {
@@ -167,7 +353,7 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
       active = false;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [state.phase, state.taskId, getTaskEventsViaBackend]);
+  }, [state.phase, state.taskId, getTaskEventsViaBackend, readDeliveredResult]);
 
   /**
    * After a run finishes, re-read the Task from the backend.
@@ -211,7 +397,8 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
     setFailStepId(null);
     setExecution(null);
     setPollExhausted(false);
-  }, []);
+    clearDelivered();
+  }, [clearDelivered]);
 
   // P0-6: the timeline is the backend journal, never a locally built one.
   const timeline = execution?.timeline ?? [];
@@ -226,9 +413,17 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
             description={t('assistant.description')}
             actions={
               <>
-                <span className="rounded-full bg-amber-500/12 px-2.5 py-1 text-[9px] font-semibold uppercase tracking-[0.08em] text-amber-700">
-                  {t('assistant.simulationBadge')}
-                </span>
+                {/* P1-4B: the "simulation" badge is a claim about where the run
+                    comes from, so it is only true when the backend really is the
+                    demo one. A Core-backed run shows the badge below instead. */}
+                {backendKind !== 'core' && (
+                  <span
+                    data-testid="assistant-simulation-badge"
+                    className="rounded-full bg-amber-500/12 px-2.5 py-1 text-[9px] font-semibold uppercase tracking-[0.08em] text-amber-700"
+                  >
+                    {t('assistant.simulationBadge')}
+                  </span>
+                )}
                 <span className="rounded-full border border-line/10 px-2.5 py-1 text-[9px] font-medium text-muted">
                   {backendKind === 'core'
                     ? t('assistant.backend.core')
@@ -394,8 +589,19 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
             >
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-[12px] font-semibold text-ink">{t('assistant.run.title')}</h2>
-                <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[8.5px] font-semibold uppercase tracking-[0.08em] text-amber-700">
-                  {t('assistant.simulationBadge')}
+                <span
+                  data-testid="assistant-run-mode"
+                  data-run-mode={backendKind === 'core' ? 'core' : 'demo'}
+                  className={cn(
+                    'rounded-full px-2 py-0.5 text-[8.5px] font-semibold uppercase tracking-[0.08em]',
+                    backendKind === 'core'
+                      ? 'bg-emerald-500/12 text-emerald-700'
+                      : 'bg-amber-500/12 text-amber-700',
+                  )}
+                >
+                  {backendKind === 'core'
+                    ? t('assistant.run.modeCore')
+                    : t('assistant.simulationBadge')}
                 </span>
               </div>
               {state.taskId && (
@@ -450,6 +656,9 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
             </section>
           )}
 
+          {/* ---- P1-3A-9: what happened to the automatic agent run ---- */}
+          {runOutcome !== null && <ExecutionOutcomeNotice outcome={runOutcome} />}
+
           {/* ---- backend failure before any simulation ran ---- */}
           {state.phase === 'failed' && state.result === null && (
             <section
@@ -502,6 +711,27 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
                   {t('assistant.result.failureReason')}: {state.error}
                 </p>
               )}
+
+              {/* P1-4B: the REAL delivered content, straight from the AgentRun.
+                  Only rendered when the run genuinely completed AND a result was
+                  read; a failed, cancelled or unknown run never reaches here. */}
+              {state.result.ok ? (
+                <DeliveredResult
+                  result={delivered}
+                  error={deliveredError}
+                  onRetry={() => {
+                    if (state.taskId === null) return;
+                    setDelivered(undefined);
+                    setDeliveredError(null);
+                    void readDeliveredResult(state.taskId)
+                      .then((read) => setDelivered(read))
+                      .catch((error: unknown) => {
+                        setDelivered(null);
+                        setDeliveredError(describeBackendError(error));
+                      });
+                  }}
+                />
+              ) : null}
 
               <dl className="mt-3 space-y-1.5 text-[10px]">
                 <div className="flex gap-2">
@@ -641,3 +871,4 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
     </div>
   );
 }
+

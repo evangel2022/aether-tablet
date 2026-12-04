@@ -20,6 +20,7 @@ function snapshot(id: string, status: TaskSnapshot['status'], revision: number):
     run_id: 'run-' + id,
     agent_id: 'research',
     title: id,
+    description: '',
     status,
     revision,
     created_at_ms: 1_700_000_000_000,

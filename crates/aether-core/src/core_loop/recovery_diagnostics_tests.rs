@@ -374,6 +374,7 @@ fn create_command(task_id: &str, key: &str) -> TaskCommand {
         run_id: "run-1".to_owned(),
         agent_id: "agent-1".to_owned(),
         title: "SENSITIVE_TITLE_MARKER".to_owned(),
+        description: String::new(),
         provenance: RuntimeProvenance::simulated("aether.core.test").expect("provenance"),
     }
 }

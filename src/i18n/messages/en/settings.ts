@@ -164,6 +164,52 @@ const settings = {
   'settings.system.about.demoNoticeTitle': 'Demo data.',
   'settings.system.about.demoNoticeBody':
     'All names, agents, tasks, files, memories and device readings in Aether OS are fixtures for demonstration. They do not describe a real person or machine.',
+  'settings.provider.title':
+    'Model provider',
+  'settings.provider.description':
+    'Configure the real model here. Settings stay on this machine, and the API key is encrypted with Windows DPAPI so only your user can read it.',
+  'settings.provider.provider':
+    'Provider',
+  'settings.provider.choose':
+    'Choose a provider…',
+  'settings.provider.model':
+    'Model',
+  'settings.provider.endpoint':
+    'Endpoint',
+  'settings.provider.endpointHint':
+    'Base address only, e.g. https://api.deepseek.com — the path is appended by the app.',
+  'settings.provider.save':
+    'Save configuration',
+  'settings.provider.saved':
+    'Configuration saved. Restart the app to apply it.',
+  'settings.provider.configured':
+    'Configured',
+  'settings.provider.keyTitle':
+    'API key',
+  'settings.provider.keyDescription':
+    'The key is encrypted the moment you save it; afterwards this screen only reports whether one is set.',
+  'settings.provider.keyNotNeeded':
+    'A local Ollama server needs no API key.',
+  'settings.provider.keyPlaceholder':
+    'Paste the API key',
+  'settings.provider.saveKey':
+    'Save key',
+  'settings.provider.clearKey':
+    'Clear key',
+  'settings.provider.keySet':
+    'Set',
+  'settings.provider.keySaved':
+    'Key encrypted and saved. Restart the app to apply it.',
+  'settings.provider.keyCleared':
+    'Key cleared.',
+  'settings.provider.keyStorage':
+    'Encrypted with Windows DPAPI for your user account, stored in the local data directory, never uploaded.',
+  'settings.provider.restartHint':
+    'Restart the app after changing the configuration or key; the running Host keeps the settings it started with.',
+  'settings.provider.loading':
+    'Reading configuration…',
+  'settings.provider.desktopOnly':
+    'Model configuration is only available in the desktop app. This page is running in a browser, where no encrypted store exists.',
 } as const;
 
 export type SettingsMessages = typeof settings;

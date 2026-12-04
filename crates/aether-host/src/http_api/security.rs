@@ -160,6 +160,32 @@ impl RotatingToken {
         Ok(next)
     }
 
+    /// The token a client should use, without changing it.
+    ///
+    /// # Why this replaces rotation on bootstrap
+    ///
+    /// Rotating on every bootstrap made "expired" mean "dead", which is the right
+    /// property for a credential that could otherwise be revived after a lapse.
+    /// It is the wrong trade for this process: the token lives exactly as long as
+    /// the Host, every page load bootstraps, and a page reload -- or a second
+    /// window, or the operator's own tooling -- would silently invalidate the
+    /// token another holder was already using, producing `UNAUTHORIZED` for a
+    /// credential that was never compromised.
+    ///
+    /// What still binds an attacker is unchanged: the token is 256 bits from the
+    /// OS CSPRNG, compared in constant time, only ever issued over loopback to an
+    /// allowlisted Origin, and dead the instant the process exits. None of that
+    /// depended on per-request rotation.
+    ///
+    /// The rotation machinery is kept for callers that genuinely need it
+    /// ([`Self::rotate`]); the bootstrap endpoint no longer does.
+    pub fn reveal_current(&self) -> Result<SessionToken, RotationError> {
+        match self.current.read() {
+            Ok(guard) => Ok(guard.clone()),
+            Err(_) => Err(RotationError::Poisoned),
+        }
+    }
+
     /// A copy of the current token.
     ///
     /// Scope note: this exists for the server's own test surface, which needs to
@@ -201,45 +227,6 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         diff |= a ^ b;
     }
     diff == 0
-}
-
-/* -------------------------------------------------------------------------- */
-/*  Bootstrap rate limiting                                                   */
-/* -------------------------------------------------------------------------- */
-
-/// Sliding-window limiter for the credential bootstrap endpoint.
-#[derive(Debug)]
-pub struct RateLimiter {
-    window: Duration,
-    limit: usize,
-    hits: VecDeque<Instant>,
-}
-
-impl RateLimiter {
-    #[must_use]
-    pub fn new(limit: usize, window: Duration) -> Self {
-        Self {
-            window,
-            limit,
-            hits: VecDeque::new(),
-        }
-    }
-
-    /// Record an attempt; returns `false` when the caller is over the limit.
-    pub fn allow(&mut self, now: Instant) -> bool {
-        while let Some(front) = self.hits.front() {
-            if now.duration_since(*front) > self.window {
-                self.hits.pop_front();
-            } else {
-                break;
-            }
-        }
-        if self.hits.len() >= self.limit {
-            return false;
-        }
-        self.hits.push_back(now);
-        true
-    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -558,7 +545,6 @@ pub struct RequestLimits {
     pub max_concurrent: usize,
     pub request_timeout: Duration,
     pub max_event_limit: u32,
-    pub bootstrap_per_minute: usize,
 }
 
 impl Default for RequestLimits {
@@ -571,7 +557,6 @@ impl Default for RequestLimits {
             max_concurrent: 32,
             request_timeout: Duration::from_secs(5),
             max_event_limit: 500,
-            bootstrap_per_minute: 5,
         }
     }
 }
@@ -657,17 +642,6 @@ mod tests {
             fetch_metadata(Some("same-origin"), Some("no-cors")),
             FetchMetadata::Rejected
         );
-    }
-
-    #[test]
-    fn rate_limiter_enforces_window() {
-        let base = Instant::now();
-        let mut limiter = RateLimiter::new(2, Duration::from_secs(60));
-        assert!(limiter.allow(base));
-        assert!(limiter.allow(base));
-        assert!(!limiter.allow(base));
-        // After the window passes, budget is restored.
-        assert!(limiter.allow(base + Duration::from_secs(61)));
     }
 
     #[test]

@@ -18,7 +18,7 @@ import {
   buildCommandRun,
 } from '@/lib/command-simulation';
 import { createId, truncate } from '@/lib/format';
-import { useTaskEngine } from '@/state/task-engine';
+import { useTaskEngine, type TaskExecutionOutcome } from '@/state/task-engine';
 import type { AppNotification, CommandRun, MemoryItem, TaskRecord } from '@/types';
 
 function cloneMemories(source: MemoryItem[]): MemoryItem[] {
@@ -37,6 +37,12 @@ interface DemoDataContextValue {
   unreadCount: number;
   activeRun: CommandRun | null;
   commandHistory: CommandRun[];
+  /**
+   * P1-3A-9: what the automatic agent run did for the last Core task the
+   * Command Center submitted. `null` in demo mode and before any submission,
+   * so "nothing has run" is never rendered as an outcome.
+   */
+  lastExecution: TaskExecutionOutcome | null;
   runCommand: (prompt: string) => CommandRun | null;
   cancelActiveRun: () => void;
   toggleMemoryPin: (memoryId: string) => void;
@@ -74,7 +80,10 @@ export function DemoDataProvider({
    */
   backendKind?: 'demo' | 'core';
   /** P0-7.3: submit a confirmed plan to the active backend. */
-  createHostTask?: (input: { title: string; description: string }) => Promise<boolean>;
+  createHostTask?: (input: {
+    title: string;
+    description: string;
+  }) => Promise<TaskExecutionOutcome | null>;
 }) {
   const [memories, setMemories] = useState<MemoryItem[]>(() =>
     cloneMemories(INITIAL_MEMORIES),
@@ -84,6 +93,8 @@ export function DemoDataProvider({
   );
   const [activeRun, setActiveRun] = useState<CommandRun | null>(null);
   const [commandHistory, setCommandHistory] = useState<CommandRun[]>([]);
+  /** P1-3A-9: outcome of the last Core task submitted from the Command Center. */
+  const [lastExecution, setLastExecution] = useState<TaskExecutionOutcome | null>(null);
   const finalizedRuns = useRef<Set<string>>(new Set());
 
   /* Advance the local planning simulation one stage at a time. */
@@ -215,10 +226,13 @@ export function DemoDataProvider({
       // local `run` above is only the immediate UI feedback for the narrative
       // steps; it is never mistaken for a Task.
       if (backendKind === 'core' && createHostTask) {
+        // P1-3A-9: keep the outcome. A Task that was saved but never started must
+        // not look like a Task the agents are working on.
+        setLastExecution(null);
         void createHostTask({
           title: run.resultTitle['en-US'] || run.resultTitle['zh-CN'],
           description: trimmed,
-        });
+        }).then((outcome) => setLastExecution(outcome));
       }
 
       return run;
@@ -278,6 +292,7 @@ export function DemoDataProvider({
       unreadCount,
       activeRun,
       commandHistory,
+      lastExecution,
       runCommand,
       cancelActiveRun,
       toggleMemoryPin,
@@ -293,6 +308,7 @@ export function DemoDataProvider({
       unreadCount,
       activeRun,
       commandHistory,
+      lastExecution,
       runCommand,
       cancelActiveRun,
       toggleMemoryPin,

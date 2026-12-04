@@ -77,7 +77,7 @@ fn status_wire(filter: TaskStatusFilter) -> &'static str {
 fn read_task_row(transaction: &Transaction<'_>, task_id: &str) -> Result<Option<TaskQueryItem>> {
     let row = transaction
         .query_row(
-            "SELECT task_id, run_id, agent_id, title, status, provenance_json,
+            "SELECT task_id, run_id, agent_id, title, description, status, provenance_json,
                     created_at_ms, updated_at_ms
              FROM task_state WHERE task_id = ?1",
             [task_id],
@@ -89,8 +89,9 @@ fn read_task_row(transaction: &Transaction<'_>, task_id: &str) -> Result<Option<
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(6)?,
                     row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             },
         )
@@ -102,10 +103,11 @@ fn read_task_row(transaction: &Transaction<'_>, task_id: &str) -> Result<Option<
         run_id: id.1,
         agent_id: id.2,
         title: id.3,
-        status: id.4,
-        provenance_json: id.5,
-        created_at_ms: to_u64(id.6)?,
-        updated_at_ms: to_u64(id.7)?,
+        description: id.4,
+        status: id.5,
+        provenance_json: id.6,
+        created_at_ms: to_u64(id.7)?,
+        updated_at_ms: to_u64(id.8)?,
         revision,
     }))
 }
@@ -155,7 +157,7 @@ fn read_page(
     match (query.status, cursor) {
         (None, None) => {
             let mut statement = transaction.prepare(
-                "SELECT task_id, run_id, agent_id, title, status, provenance_json,
+                "SELECT task_id, run_id, agent_id, title, description, status, provenance_json,
                         created_at_ms, updated_at_ms
                  FROM task_state
                  ORDER BY created_at_ms ASC, task_id ASC
@@ -168,7 +170,7 @@ fn read_page(
         }
         (None, Some(cursor)) => {
             let mut statement = transaction.prepare(
-                "SELECT task_id, run_id, agent_id, title, status, provenance_json,
+                "SELECT task_id, run_id, agent_id, title, description, status, provenance_json,
                         created_at_ms, updated_at_ms
                  FROM task_state
                  WHERE (created_at_ms > ?1) OR (created_at_ms = ?1 AND task_id > ?2)
@@ -193,7 +195,7 @@ fn read_page(
         }
         (Some(status), None) => {
             let mut statement = transaction.prepare(
-                "SELECT task_id, run_id, agent_id, title, status, provenance_json,
+                "SELECT task_id, run_id, agent_id, title, description, status, provenance_json,
                         created_at_ms, updated_at_ms
                  FROM task_state
                  WHERE status = ?1
@@ -207,7 +209,7 @@ fn read_page(
         }
         (Some(status), Some(cursor)) => {
             let mut statement = transaction.prepare(
-                "SELECT task_id, run_id, agent_id, title, status, provenance_json,
+                "SELECT task_id, run_id, agent_id, title, description, status, provenance_json,
                         created_at_ms, updated_at_ms
                  FROM task_state
                  WHERE status = ?1
@@ -251,10 +253,11 @@ fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskQueryItem> {
         run_id: row.get(1)?,
         agent_id: row.get(2)?,
         title: row.get(3)?,
-        status: row.get(4)?,
-        provenance_json: row.get(5)?,
-        created_at_ms: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
-        updated_at_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+        description: row.get(4)?,
+        status: row.get(5)?,
+        provenance_json: row.get(6)?,
+        created_at_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+        updated_at_ms: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
         revision: 0,
     })
 }

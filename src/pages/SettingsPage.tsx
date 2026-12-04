@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { AppearanceSection } from '@/components/settings/AppearanceSection';
 import { DesktopSection } from '@/components/settings/DesktopSection';
 import { PrivacySection, type ResetPhase } from '@/components/settings/PrivacySection';
+import { ProviderSection } from '@/components/settings/ProviderSection';
 import { SettingsNav } from '@/components/settings/SettingsNav';
 import { SystemSection } from '@/components/settings/SystemSection';
 import { SETTINGS_TABS, type SettingsTabId } from '@/components/settings/settings-options';
@@ -109,7 +110,12 @@ export function SettingsPage({ embedded = false }: { embedded?: boolean }) {
           </div>
 
           {activeTab === 'appearance' && <AppearanceSection />}
-          {activeTab === 'desktop' && <DesktopSection />}
+          {activeTab === 'desktop' && (
+            <div className="space-y-3.5">
+              <ProviderSection />
+              <DesktopSection />
+            </div>
+          )}
           {activeTab === 'privacy' && (
             <PrivacySection phase={resetPhase} onPhaseChange={setResetPhase} />
           )}
