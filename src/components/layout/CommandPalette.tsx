@@ -8,6 +8,15 @@ import { cn } from '@/lib/cn';
 import { useDemoData } from '@/state/demo-data';
 import { useDesktop } from '@/state/desktop';
 
+/**
+ * Where a palette submission is parked for Chat to pick up.
+ *
+ * A `sessionStorage` key -- not a module variable -- so it survives this
+ * component unmounting on navigation, and not a persisted preference, so it
+ * cannot outlive the session that typed it.
+ */
+export const PENDING_CHAT_PROMPT_KEY = 'aether-os-pending-chat-prompt';
+
 export function CommandPalette() {
   const { closeOverlay, navigate } = useDesktop();
   const { t, tr } = useI18n();
@@ -16,10 +25,25 @@ export function CommandPalette() {
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!prompt.trim()) return;
-    runCommand(prompt);
+    const text = prompt.trim();
+    if (!text) return;
+    // OSS-3.7: the palette opens Chat, the surface that actually runs a request.
+    //
+    // The text is parked in `sessionStorage` because this component unmounts on
+    // navigation and its state goes with it; Chat reads the key on mount and
+    // fills its composer. It does NOT send -- a prompt typed into a palette is
+    // still the person's to submit.
+    //
+    // `runCommand` still records the palette submission for the Command Center
+    // view, which lists past prompts; it does not execute anything.
+    try {
+      window.sessionStorage.setItem(PENDING_CHAT_PROMPT_KEY, text);
+    } catch {
+      // Storage unavailable: navigating still helps, the text is just lost.
+    }
+    runCommand(text);
     closeOverlay();
-    navigate('command');
+    navigate('chat');
   };
 
   return (

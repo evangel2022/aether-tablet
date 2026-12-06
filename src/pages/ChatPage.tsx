@@ -20,9 +20,16 @@ import { useI18n } from '@/i18n';
 import { cn } from '@/lib/cn';
 import { useChat } from '@/state/use-chat';
 import { useChatRun, type ChatTurnPhase } from '@/state/use-chat-run';
-import type { ArtifactSnapshot, MessageSnapshot } from '@/core/backend/types';
+import { PENDING_CHAT_PROMPT_KEY } from '@/components/layout/CommandPalette';
+import type {
+  ArtifactSnapshot,
+  ConversationDeleteResult,
+  ConversationSnapshot,
+  MessageSnapshot,
+} from '@/core/backend/types';
 
 import { ChatMessage } from './chat/ChatMessage';
+import { DeleteConversationDialog } from '@/components/chat/DeleteConversationDialog';
 import { ConversationList } from './chat/ConversationList';
 
 /** Short label for the turn currently in flight. */
@@ -56,12 +63,59 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const chat = useChat();
   const { runTurn } = useChatRun();
 
-  const [draft, setDraft] = useState('');
+  /**
+   * A prompt typed into the ⌘K palette, read once at mount.
+   *
+   * The palette unmounts on navigation, so the text cannot survive in its state;
+   * it is parked in `sessionStorage` instead. The key is removed on read so a
+   * later visit does not refill the composer.
+   *
+   * This runs as the initial `draft` value rather than in an effect, because the
+   * per-conversation draft effects below read `draft` on their first pass and
+   * would otherwise overwrite the restored text with the empty initial value.
+   * It fills the composer and stops -- sending is the person's decision.
+   */
+  const [draft, setDraft] = useState(() => {
+    try {
+      const pending = window.sessionStorage.getItem(PENDING_CHAT_PROMPT_KEY);
+      if (pending !== null) window.sessionStorage.removeItem(PENDING_CHAT_PROMPT_KEY);
+      return pending ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [phase, setPhase] = useState<ChatTurnPhase>('idle');
   const [turnError, setTurnError] = useState<string | null>(null);
   /** Ids of messages whose turn is still running, so the bubble can show it. */
   const [pendingIds, setPendingIds] = useState<string[]>([]);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  /** The conversation the delete dialog is open for, or `null`. */
+  const [deleteTarget, setDeleteTarget] = useState<ConversationSnapshot | null>(null);
+  /** One-shot acknowledgement shown above the thread after a successful delete. */
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
+
+  const handleDeleteRequest = useCallback((conversation: ConversationSnapshot) => {
+    setDeleteNotice(null);
+    setDeleteTarget(conversation);
+  }, []);
+
+  const handleDeleted = useCallback(
+    (_conversationId: string, result: ConversationDeleteResult) => {
+      // The hook has already dropped the row and moved the selection. This only
+      // reports what the Core actually removed, including files it handed to the
+      // cleanup worker, so the user is not left guessing about the cascade.
+      const files = result.deletedArtifacts + result.queuedCleanups;
+      setDeleteNotice(
+        result.deletedTaskIds.length > 0 || files > 0
+          ? t('chat.delete.successWithTasks', {
+              tasks: result.deletedTaskIds.length,
+              files,
+            })
+          : t('chat.delete.success'),
+      );
+    },
+    [t],
+  );
 
   // A draft is kept per conversation: switching chats must not carry the text
   // the user was writing about a different one.
@@ -191,12 +245,19 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
 
   return (
     <div className="flex h-full min-h-0">
+      <DeleteConversationDialog
+        conversation={deleteTarget}
+        onConfirm={chat.deleteConversation}
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={handleDeleted}
+      />
       <ConversationList
         conversations={chat.conversations}
         activeId={chat.activeId}
         loading={chat.loading}
         onSelect={chat.selectConversation}
         onCreate={handleNewConversation}
+        onDelete={handleDeleteRequest}
       />
 
       <section className="flex min-w-0 flex-1 flex-col">
@@ -209,6 +270,15 @@ export function ChatPage({ embedded = false }: { embedded?: boolean }) {
             />
           </div>
         )}
+
+        {deleteNotice !== null ? (
+          <p
+            data-testid="chat-delete-notice"
+            className="mx-6 mt-3 rounded-[12px] border border-accent/25 bg-accent/[0.05] px-3 py-2 text-[11px] leading-relaxed text-accent-strong"
+          >
+            {deleteNotice}
+          </p>
+        ) : null}
 
         <div
           data-testid="chat-thread"

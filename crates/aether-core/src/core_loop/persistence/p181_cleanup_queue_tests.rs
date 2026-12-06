@@ -76,7 +76,7 @@ fn task_subject(id: &str) -> CleanupSubject<'_> {
 #[test]
 fn migration_eleven_creates_the_cleanup_queue() {
     let (store, path) = open_store("mig-create");
-    assert_eq!(store.schema_version().expect("version"), 11);
+    assert_eq!(store.schema_version().expect("version"), 12);
     let tables = store.table_names().expect("tables");
     assert!(
         tables.iter().any(|name| name == "artifact_cleanup_queue"),
@@ -88,11 +88,11 @@ fn migration_eleven_creates_the_cleanup_queue() {
 fn migration_eleven_reports_version_eleven() {
     let (store, path) = open_store("mig-version");
     let report = store.migration_report();
-    assert_eq!(report.to_version, 11, "migrated to v11: {report:?}");
+    assert_eq!(report.to_version, 12, "migrated to v12: {report:?}");
     assert_eq!(
         store.schema_version().expect("version"),
-        11,
-        "user_version is 11"
+        12,
+        "user_version is 12"
     );
 }
 
@@ -104,15 +104,15 @@ fn reopening_a_migrated_database_does_not_reapply_migrations() {
         store
             .initialize_system("sys-p181-idem", "0.1.0", 1, 1_000)
             .expect("initialize");
-        assert_eq!(store.schema_version().expect("version"), 11);
+        assert_eq!(store.schema_version().expect("version"), 12);
     }
     {
         // Second open: `migrate` sees an up-to-date database and applies nothing.
         let mut store = Store::open(&path).expect("reopen");
         let report = store.migration_report();
         assert!(!report.applied, "no migration should run: {report:?}");
-        assert_eq!(report.from_version, 11);
-        assert_eq!(report.to_version, 11);
+        assert_eq!(report.from_version, 12);
+        assert_eq!(report.to_version, 12);
         // The table is still there exactly once.
         let tables = store.table_names().expect("tables");
         assert_eq!(
@@ -124,7 +124,7 @@ fn reopening_a_migrated_database_does_not_reapply_migrations() {
             "one queue table"
         );
         // History has exactly one row per version, so nothing was double-recorded.
-        assert_eq!(store.schema_version().expect("version"), 11);
+        assert_eq!(store.schema_version().expect("version"), 12);
     }
 }
 

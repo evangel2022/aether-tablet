@@ -19,6 +19,8 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 /// File name of the non-secret provider selection.
 pub const CONFIG_FILE_NAME: &str = "provider.json";
 
@@ -384,5 +386,120 @@ mod tests {
         store.save(&config).expect("save");
         assert_eq!(store.load(), config, "escaped value round-trips");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+/* ------------------------------------------------------------------------- */
+/*  UI locale mirror                                                         */
+/* ------------------------------------------------------------------------- */
+
+/// File that mirrors the renderer's chosen UI language next to the database.
+///
+/// # Why a file and not the renderer's storage
+///
+/// The chosen language lives in the webview's `localStorage`. The startup-failure
+/// dialog is shown from Rust, before any window exists, so it cannot read that
+/// store. Rather than guess from the Windows system locale -- which is what the
+/// previous `LC_ALL`/`LANG` probe did, and which does not follow an in-app choice
+/// -- the renderer writes its selection here and the shell reads it.
+///
+/// This is a *mirror*, not a second source of truth: the renderer's settings
+/// remain authoritative, and a missing or unreadable file simply means "no answer
+/// yet", which the caller handles with a fallback.
+pub const UI_LOCALE_FILE_NAME: &str = "ui-locale.json";
+
+/// The languages the renderer can select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiLocale {
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "en-US")]
+    EnUs,
+}
+
+impl UiLocale {
+    /// Parse a locale tag, accepting the two the renderer writes.
+    #[must_use]
+    pub fn parse(tag: &str) -> Option<Self> {
+        match tag.trim() {
+            "zh-CN" => Some(Self::ZhCn),
+            "en-US" => Some(Self::EnUs),
+            _ => None,
+        }
+    }
+
+    /// The tag the renderer uses.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::EnUs => "en-US",
+        }
+    }
+
+    /// Whether the Chinese texts should be shown.
+    #[must_use]
+    pub const fn is_chinese(self) -> bool {
+        matches!(self, Self::ZhCn)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UiLocaleFile {
+    language: String,
+}
+
+/// Reads and writes the locale mirror.
+#[derive(Debug, Clone)]
+pub struct UiLocaleStore {
+    path: std::path::PathBuf,
+}
+
+impl UiLocaleStore {
+    /// The store for `data_root`.
+    #[must_use]
+    pub fn in_data_dir(data_root: &Path) -> Self {
+        Self {
+            path: data_root.join(UI_LOCALE_FILE_NAME),
+        }
+    }
+
+    /// The file this store reads and writes.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The mirrored language, or `None` when nothing usable has been written.
+    ///
+    /// Every failure mode -- absent file, unreadable file, malformed JSON, an
+    /// unrecognised tag -- returns `None` rather than guessing. The caller
+    /// decides what to do with "no answer".
+    #[must_use]
+    pub fn load(&self) -> Option<UiLocale> {
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        let parsed: UiLocaleFile = serde_json::from_str(&text).ok()?;
+        UiLocale::parse(&parsed.language)
+    }
+
+    /// Record the renderer's choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the directory or the file cannot be written. The
+    /// caller treats a failure as "the mirror is stale", never as an error worth
+    /// interrupting the user for.
+    pub fn save(&self, locale: UiLocale) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create locale directory: {}", error.kind()))?;
+        }
+        let payload = serde_json::to_string(&UiLocaleFile {
+            language: locale.tag().to_owned(),
+        })
+        .map_err(|error| format!("encode locale: {error}"))?;
+        std::fs::write(&self.path, payload)
+            .map_err(|error| format!("write locale file: {}", error.kind()))
     }
 }

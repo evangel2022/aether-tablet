@@ -33,6 +33,17 @@ const chat = {
     'Open in Windows',
   'chat.artifact.openFailed':
     'Could not open',
+  // P1-8-3 surface: deleting a conversation.
+  'chat.delete.action': 'Delete conversation',
+  'chat.delete.title': 'Delete this conversation?',
+  'chat.delete.description':
+    'Its messages, the tasks only this chat owns, and any files it produced will be removed permanently. This cannot be undone.',
+  'chat.delete.confirm': 'Delete conversation',
+  'chat.delete.cancelling': 'Deleting…',
+  'chat.delete.cancel': 'Keep it',
+  'chat.delete.success': 'Conversation deleted.',
+  'chat.delete.successWithTasks': 'Deleted, along with {tasks} task(s) and {files} file(s).',
+  'chat.delete.failed': 'The conversation could not be deleted.',
 } as const;
 
 export default chat;

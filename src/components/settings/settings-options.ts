@@ -1,10 +1,10 @@
-import { Cpu, Monitor, Palette, ShieldCheck } from 'lucide-react';
+import { Cpu, Monitor, Palette, ShieldCheck, UserRound } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { CSSProperties } from 'react';
 import type { TranslationKey } from '@/i18n/translate';
 import type { AccentId, Appearance, Locale, WallpaperId } from '@/types';
 
-export type SettingsTabId = 'appearance' | 'desktop' | 'privacy' | 'system';
+export type SettingsTabId = 'profile' | 'appearance' | 'desktop' | 'privacy' | 'system';
 
 export interface SettingsTabDefinition {
   id: SettingsTabId;
@@ -14,6 +14,14 @@ export interface SettingsTabDefinition {
 }
 
 export const SETTINGS_TABS: SettingsTabDefinition[] = [
+  {
+    // USER-002: the person comes first. It is the only tab that describes the
+    // person rather than the machine's behaviour.
+    id: 'profile',
+    labelKey: 'settings.tabs.profile.label',
+    descriptionKey: 'settings.tabs.profile.description',
+    icon: UserRound,
+  },
   {
     id: 'appearance',
     labelKey: 'settings.tabs.appearance.label',

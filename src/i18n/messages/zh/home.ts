@@ -41,7 +41,10 @@ const home = {
   'home.system.aria': '演示系统状态',
 
   'home.recentTasks.title': '最近任务',
-  'home.recentTasks.description': '平静查看正在推进的演示工作',
+  'home.recentTasks.description': '这台电脑上最近的执行',
+  'home.recentTasks.empty': '还没有任务。在对话页发起第一条请求后，它会出现在这里。',
+  'home.recentTasks.loading': '正在读取…',
+  'home.recentTasks.error': '无法读取任务列表 — 核心服务不可用。',
   'home.recentTasks.viewAll': '查看全部',
   'home.recentTasks.simulatedShort': '模拟',
   'home.recentTasks.openAria': '打开任务：{title}',

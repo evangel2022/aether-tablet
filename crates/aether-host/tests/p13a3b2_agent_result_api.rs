@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aether_core::persistent_core::{start_application_runtime, PersistentCore};
-use aether_host::http_host::{start_http_host, RunningHttpHost};
+use aether_host::http_host::{start_http_host_with_identity, RunningHttpHost};
 use aether_platform_windows::WindowsPlatform;
 
 const ORIGIN: &str = "http://127.0.0.1:4173";
@@ -22,6 +22,8 @@ struct Harness {
     host: Option<RunningHttpHost>,
     db: PathBuf,
     token: String,
+    /// AETHER-LOCAL-IDENTITY-2A-R1: the live login session this client presents.
+    session: String,
 }
 
 impl Harness {
@@ -34,11 +36,27 @@ impl Harness {
         PersistentCore::initialize(&platform, &path, "aether-system", "0.1.0", 1).expect("init");
         let core = PersistentCore::open(&platform, &path, "aether-system", true).expect("open");
         let runtime = start_application_runtime(core);
-        let host = start_http_host(runtime, 0).expect("http host");
+        let identity = aether_host::local_identity_host::IdentityStore::new(path.clone());
+        let host = start_http_host_with_identity(runtime, identity, 0).expect("http host");
+        let session = {
+            let context = host.server().context();
+            context
+                .local_sessions
+                .login(aether_host::local_session::SessionPrincipal {
+                    display_name: "Test user".to_owned(),
+                    avatar_tone: "blue".to_owned(),
+                    credential_generation: 1,
+                })
+                .expect("test session")
+                .reveal()
+                .to_owned()
+        };
+
         let mut harness = Self {
             host: Some(host),
             db: path,
             token: String::new(),
+            session,
         };
         harness.token = harness.bootstrap();
         harness
@@ -64,11 +82,26 @@ impl Harness {
         let runtime = aether_core::persistent_core::start_application_runtime_with_agent_executor(
             core, executor,
         );
-        let host = start_http_host(runtime, 0).expect("http host");
+        let identity = aether_host::local_identity_host::IdentityStore::new(path.clone());
+        let host = start_http_host_with_identity(runtime, identity, 0).expect("http host");
+        let session = {
+            let context = host.server().context();
+            context
+                .local_sessions
+                .login(aether_host::local_session::SessionPrincipal {
+                    display_name: "Test user".to_owned(),
+                    avatar_tone: "blue".to_owned(),
+                    credential_generation: 1,
+                })
+                .expect("test session")
+                .reveal()
+                .to_owned()
+        };
         let mut harness = Self {
             host: Some(host),
             db: path,
             token: String::new(),
+            session,
         };
         harness.token = harness.bootstrap();
         harness
@@ -156,6 +189,8 @@ impl Harness {
         }
         if let Some(token) = token {
             request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            // AETHER-LOCAL-IDENTITY-2A-R1: a token alone no longer authorizes.
+            request.push_str(&format!("X-Aether-Session: {}\r\n", self.session));
         }
         if !body.is_empty() {
             request.push_str("Content-Type: application/json\r\n");
@@ -175,8 +210,10 @@ impl Harness {
         let request = format!(
             "POST /api/v1/bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\n\
              Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n\
+             X-Aether-Session: {}\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n",
-            self.authority()
+            self.authority(),
+            self.session
         );
         stream.write_all(request.as_bytes()).expect("write");
         let (status, body) = Self::split(&Self::read_response(&mut stream));
@@ -453,9 +490,11 @@ fn an_absent_origin_requires_a_same_origin_fetch_signal() {
     let request = format!(
         "GET /api/v1/agent-runs/run-1/result HTTP/1.1\r\nHost: {}\r\n\
          Sec-Fetch-Site: same-origin\r\nAuthorization: Bearer {}\r\n\
+         X-Aether-Session: {}\r\n\
          Connection: close\r\n\r\n",
         harness.authority(),
-        harness.token
+        harness.token,
+        harness.session
     );
     stream.write_all(request.as_bytes()).expect("write");
     let (status, response) = Harness::split(&Harness::read_response(&mut stream));
@@ -503,6 +542,8 @@ struct RestartHarness {
     db: PathBuf,
     host: Option<RunningHttpHost>,
     token: String,
+    /// AETHER-LOCAL-IDENTITY-2A-R1: the live login session this client presents.
+    session: String,
 }
 
 impl RestartHarness {
@@ -517,6 +558,7 @@ impl RestartHarness {
             db: path,
             host: None,
             token: String::new(),
+            session: String::new(),
         };
         harness.start_host();
         harness
@@ -527,7 +569,21 @@ impl RestartHarness {
         let core =
             PersistentCore::open(&platform, &self.db, "aether-system", true).expect("open");
         let runtime = start_application_runtime(core);
-        let host = start_http_host(runtime, 0).expect("http host");
+        let identity = aether_host::local_identity_host::IdentityStore::new(self.db.clone());
+        let host = start_http_host_with_identity(runtime, identity, 0).expect("http host");
+        self.session = {
+            let context = host.server().context();
+            context
+                .local_sessions
+                .login(aether_host::local_session::SessionPrincipal {
+                    display_name: "Test user".to_owned(),
+                    avatar_tone: "blue".to_owned(),
+                    credential_generation: 1,
+                })
+                .expect("test session")
+                .reveal()
+                .to_owned()
+        };
         self.host = Some(host);
         self.token = self.bootstrap();
     }
@@ -548,8 +604,10 @@ impl RestartHarness {
         let request = format!(
             "POST /api/v1/bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\n\
              Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n\
+             X-Aether-Session: {}\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n",
-            self.authority()
+            self.authority(),
+            self.session
         );
         stream.write_all(request.as_bytes()).expect("write");
         let (status, body) = Harness::split(&Harness::read_response(&mut stream));
@@ -568,9 +626,11 @@ impl RestartHarness {
             .expect("timeout");
         let mut request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\n\
-             Sec-Fetch-Site: same-origin\r\nAuthorization: Bearer {}\r\n",
+             Sec-Fetch-Site: same-origin\r\nAuthorization: Bearer {}\r\n\
+             X-Aether-Session: {}\r\n",
             self.authority(),
-            self.token
+            self.token,
+            self.session
         );
         if !body.is_empty() {
             request.push_str("Content-Type: application/json\r\n");

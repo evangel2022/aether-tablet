@@ -447,7 +447,17 @@ export function AssistantPage({ embedded = false }: { embedded?: boolean }) {
               >
                 {t('assistant.composer.label')}
               </label>
-              <span className="text-[9px] text-muted">{t('assistant.simulationNotice')}</span>
+              {/* OSS-3.7: the notice describes what this mode actually does.
+                  In core mode the plan is executed by the Rust Core's agent
+                  runtime; only the demo backend simulates. Saying "simulated"
+                  in core mode contradicted the Core badge beside it. */}
+              <span className="text-[9px] text-muted">
+                {t(
+                  backendKind === 'core'
+                    ? 'assistant.coreNotice'
+                    : 'assistant.simulationNotice',
+                )}
+              </span>
             </div>
             <div className="mt-2.5 flex items-end gap-2">
               <textarea

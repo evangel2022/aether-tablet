@@ -34,6 +34,12 @@ tiny_http = "0.12"
 # return type Serialize. No new third-party code is added.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# AETHER-LOCAL-IDENTITY-2C: the UAC reset boundary. The shell has to create the
+# pipe, launch the elevated helper, and verify the connecting process is
+# elevated -- every one of those is a Win32 call that only this crate is
+# permitted to make. A workspace-internal path dependency, so no third-party code
+# enters the shell's lockfile.
+aether-platform-windows = { path = "../crates/aether-platform-windows" }
 
 [features]
 default = []

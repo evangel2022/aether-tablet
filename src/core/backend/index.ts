@@ -1,5 +1,5 @@
 /**
- * Backend selection — the single configuration boundary (P0-3, P1-3A-11).
+ * Backend selection 鈥?the single configuration boundary (P0-3, P1-3A-11).
  *
  * Selection happens here and only here. No React page, component or provider
  * decides which backend to use, and there is no automatic switching between
@@ -8,8 +8,8 @@
  * # Production has exactly one backend (P1-3A-11)
  *
  * A production build can only ever talk to the real Core. `VITE_TASK_BACKEND`
- * must be explicitly `core`; anything else — including leaving it unset, and
- * including asking for `demo` — is refused. There is deliberately no default,
+ * must be explicitly `core`; anything else 鈥?including leaving it unset, and
+ * including asking for `demo` 鈥?is refused. There is deliberately no default,
  * because "unset means demo" was exactly how a real install could silently run
  * on simulated data.
  *
@@ -30,6 +30,8 @@
 
 import { DEFAULT_CORE_ORIGIN, RustCoreBackend, SAME_ORIGIN } from './rust-core-backend';
 import { TaskBackendError, type TaskBackend } from './types';
+import { loadOperatorName } from '@/state/settings';
+import { currentSession } from '@/state/auth';
 
 export type TaskBackendKind = 'demo' | 'core';
 
@@ -108,14 +110,31 @@ export function createCoreBackend(
   fetchImpl?: typeof fetch,
 ): TaskBackend {
   if (selection.kind !== 'core') {
-    // Unreachable by construction — `readBackendSelection` never yields `demo`
-    // in a production build — but this keeps the invariant local to the factory
+    // Unreachable by construction 鈥?`readBackendSelection` never yields `demo`
+    // in a production build 鈥?but this keeps the invariant local to the factory
     // instead of relying on a caller upstream.
     throw new TaskBackendError('NetworkUnavailable', {
       message: 'only the Core backend can be constructed here',
     });
   }
-  return new RustCoreBackend({ origin: selection.origin, fetchImpl });
+  return new RustCoreBackend({
+    origin: selection.origin,
+    fetchImpl,
+    // USER-002: the local profile's display name travels as the optional
+    // `X-Operator-Name` audit label. It is read per request, so a name changed in
+    // Settings applies to the very next call without rebuilding the backend.
+    //
+    // This is a label, never a credential: the Host cleans it again and records
+    // it only in the audit trail. An unset profile yields `''`, which the backend
+    // omits entirely -- a placeholder shown by the UI (e.g. "Local user") is the
+    // UI's own words, and sending it would put a name the person never typed into
+    // the audit trail. `loadOperatorName` already returns `''` for that case.
+    operatorName: loadOperatorName,
+    // AETHER-LOCAL-IDENTITY-2B: the Host requires the login session on bootstrap
+    // and on every business route. Read per request, so a logout takes effect on
+    // the very next call rather than on the next rebuild.
+    sessionProvider: currentSession,
+  });
 }
 
 /**
@@ -128,12 +147,34 @@ export function createCoreBackend(
  * implementation eagerly in source but behind `DEMO_BACKEND_AVAILABLE`, so a
  * production bundle drops it.
  */
+/**
+ * Read the Vite env object, tolerating a non-Vite (test) environment.
+ *
+ * # Why `__AETHER_ENV__` comes first
+ *
+ * `import.meta.env` is a build-time snapshot. In the desktop shell the build
+ * cannot know which port the Host will choose, so the shell injects the real
+ * configuration as `window.__AETHER_ENV__` before the page runs. Reading
+ * `import.meta.env` alone therefore produced a backend pointed at
+ * `DEFAULT_CORE_ORIGIN` while the page was served from the shell's own origin:
+ * a cross-port call the Host correctly refused with `FORBIDDEN_ORIGIN`.
+ *
+ * `task-engine.tsx` already prefers the injected object for the same reason. The
+ * read is duplicated here rather than imported to keep this module free of a
+ * dependency on the React state layer.
+ */
+function resolveEnv(): EnvLike {
+  const injected = (globalThis as { __AETHER_ENV__?: EnvLike }).__AETHER_ENV__;
+  if (injected) return injected;
+  return (import.meta as unknown as { env?: EnvLike }).env ?? {};
+}
+
 export async function createTaskBackend(options: {
   env?: EnvLike;
   createDemoStore?: () => import('./demo-backend').DemoTaskStore;
   fetchImpl?: typeof fetch;
 }): Promise<TaskBackend> {
-  const env = options.env ?? ((import.meta as unknown as { env?: EnvLike }).env ?? {});
+  const env = options.env ?? resolveEnv();
   const selection = readBackendSelection(env);
 
   if (selection.kind === 'core') {

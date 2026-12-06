@@ -2,7 +2,6 @@ import type { ShellMessages } from '@/i18n/messages/en/shell';
 
 const shell = {
   'shell.goHomeAria': '返回 Aether 主页',
-  'shell.prototype': '原型',
   'shell.askAether': '询问 Aether',
   'shell.searchOrAskAether': '搜索或询问 Aether',
   'shell.controlCenter': '控制中心',
@@ -51,18 +50,20 @@ const shell = {
 
   'shell.userMenu.aria': '用户菜单',
   'shell.userMenu.closeAria': '关闭用户菜单',
-  'shell.userMenu.profileLocal': '本地演示资料',
-  'shell.userMenu.demoSession': '演示会话',
+  'shell.userMenu.profileLocal': '本地用户',
+  'shell.userMenu.demoSession': '本地会话',
   'shell.userMenu.openCommandCenter': '打开指挥中心',
   'shell.userMenu.aetherSettings': 'Aether 设置',
   'shell.userMenu.switchToLight': '切换到浅色',
   'shell.userMenu.switchToDark': '切换到深色',
   'shell.userMenu.closeAllWindows': '关闭所有窗口',
-  'shell.userMenu.localPrototype': 'UI-1 · 本地原型',
+  'shell.userMenu.localPrototype': '本机',
   'shell.userMenu.demoProfileNote':
-    '仅用于演示。外观设置“{appearance}”已保存在此浏览器中。',
+    '外观设置“{appearance}”保存在此设备上。',
   'shell.userMenu.offline': '离线',
-  'shell.profile.name': '陈艾薇',
+  // AETHER-LOCAL-IDENTITY-3: the menu had no way out of the session at all.
+  'shell.userMenu.signOut': '注销',
+  'shell.userMenu.signOutHint': '需要密码才能再次进入，数据不会删除。',
 
   'shell.palette.closeAria': '关闭 Aether 指令',
   'shell.palette.aria': 'Aether 指令',

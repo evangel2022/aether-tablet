@@ -198,7 +198,14 @@ describe('Assistant page: demo backend', () => {
     expect(screen.queryByTestId('assistant-result')).toBeNull();
   });
 
-  it('bounds polling instead of spinning forever', async () => {
+  // The page polls at most POLL_LIMIT (20) times, POLL_INTERVAL_MS (250ms) apart,
+  // so the exhaustion marker cannot appear before roughly five seconds have
+  // passed. That is the *product* budget under test, and it sits exactly on
+  // Vitest's default five-second timeout -- which is why this failed in a full run
+  // while passing alone: the assertion was still waiting when the timer killed
+  // the test. Giving this one case room to observe its own budget is the fix;
+  // shortening the budget or weakening the assertion would stop testing it.
+  it('bounds polling instead of spinning forever', { timeout: 20_000 }, async () => {
     renderPage();
     typePrompt('organise my workspace files');
     fireEvent.click(screen.getByTestId('assistant-submit'));
@@ -210,7 +217,7 @@ describe('Assistant page: demo backend', () => {
       () => {
         expect(screen.getByTestId('assistant-poll-exhausted')).toBeTruthy();
       },
-      { timeout: 8000 },
+      { timeout: 15_000 },
     );
   });
 

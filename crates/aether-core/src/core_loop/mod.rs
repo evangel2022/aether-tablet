@@ -37,7 +37,7 @@ pub(crate) mod cleanup_worker;
 pub mod execution;
 // P1-3A-3-B1: the deterministic delivery provider used by isolated verification.
 pub mod deterministic_delivery;
-mod persistence;
+pub(crate) mod persistence;
 pub(crate) mod recovery_coordinator;
 pub mod recovery_diagnostics;
 pub mod recovery_evidence;
@@ -62,6 +62,7 @@ pub(crate) use runtime_loop::{
     CommandId, QuerySubmitOutcome, RuntimeRejection, RuntimeState, TaskSubmitOutcome,
 };
 pub(crate) use runtime_loop::{RuntimeHandle, RuntimeLoop};
+pub(crate) use runtime_loop::provenance_from_stored_result;
 pub(crate) use task_command::{
     CommandOrigin, TaskCommand, TaskCommandError, TaskCommandProcessor, TaskCommandSuccess,
 };

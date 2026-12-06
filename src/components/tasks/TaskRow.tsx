@@ -1,4 +1,4 @@
-import { CalendarClock, ChevronRight, Clock, Play, XCircle } from 'lucide-react';
+import { CalendarClock, ChevronRight, Clock, Play, Trash2, XCircle } from 'lucide-react';
 import { getAgent } from '@/data/agents';
 import { AgentAvatar } from '@/components/common/AgentAvatar';
 import { PriorityBadge, TaskStatusBadge } from '@/components/common/StatusBadge';
@@ -13,14 +13,21 @@ interface TaskRowProps {
   onOpen: (task: TaskRecord) => void;
   onStart: (taskId: string) => void;
   onCancel: (taskId: string) => void;
+  /** Open the delete confirmation. Omitted by a caller with no delete surface. */
+  onDelete?: (task: TaskRecord) => void;
 }
 
-export function TaskRow({ task, onOpen, onStart, onCancel }: TaskRowProps) {
+export function TaskRow({ task, onOpen, onStart, onCancel, onDelete }: TaskRowProps) {
   const { t, tr } = useI18n();
   const agent = getAgent(task.agentId);
   const showProgress = task.status === 'running' || task.status === 'review';
   const canStart = task.status === 'queued';
   const canCancel = task.status === 'queued' || task.status === 'running' || task.status === 'review';
+  // Deleting is offered only once a Task has reached a terminal state. A live
+  // Task is stopped with `cancel`, not deleted -- and the Host refuses the delete
+  // otherwise, so showing the button earlier would only produce a 409.
+  const canDelete =
+    task.status === 'completed' || task.status === 'cancelled' || task.status === 'failed';
 
   return (
     <div>
@@ -102,7 +109,7 @@ export function TaskRow({ task, onOpen, onStart, onCancel }: TaskRowProps) {
       </div>
       </button>
 
-    {canStart || canCancel ? (
+    {canStart || canCancel || (canDelete && onDelete) ? (
       <div className="flex items-center justify-end gap-2 px-4 pb-3 -mt-1 sm:px-5">
         {canStart ? (
           <Button
@@ -130,6 +137,20 @@ export function TaskRow({ task, onOpen, onStart, onCancel }: TaskRowProps) {
             }}
           >
             {t('tasks.cancel.action')}
+          </Button>
+        ) : null}
+        {canDelete && onDelete ? (
+          <Button
+            size="sm"
+            variant="danger"
+            data-testid={`task-delete-${task.id}`}
+            leadingIcon={<Trash2 className="size-3.5" />}
+            onClick={(event) => {
+              event.stopPropagation();
+              onDelete(task);
+            }}
+          >
+            {t('tasks.delete.action')}
           </Button>
         ) : null}
       </div>

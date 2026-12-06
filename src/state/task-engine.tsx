@@ -440,6 +440,14 @@ ull when the backend refused (revision
    */
   cancelTaskViaBackend: (taskId: string) => Promise<TaskRecord | null>;
   /**
+   * Delete a Task permanently (P1-8-2 surface).
+   *
+   * Resolves with `{ok:false}` and publishes `actionError` when the Host refuses
+   * -- a non-terminal Task or a stale revision both arrive that way. The caller
+   * must not remove the row itself.
+   */
+  deleteTaskViaBackend: (taskId: string) => Promise<DeleteOutcome>;
+  /**
    * Read the durable journal events for one Task.
    *
    * Returns 
@@ -485,6 +493,21 @@ ull when the backend has no journal. Never fabricates events.
   executionsRevision: number;
   /** True while a backend read is in flight. */
   loading: boolean;
+  /**
+   * Whether the engine has finished deciding what its initial dataset is.
+   *
+   * The demo fixtures arrive through a dynamic `import()`, so on the first paint
+   * the engine legitimately holds zero Tasks even though Tasks are on their way.
+   * Nothing in the engine could tell those two states apart, which is what made
+   * the tests that wait for the seed guess at `await Promise.resolve()` counts.
+   *
+   * `false` means "not decided yet"; `true` means the seed effect has run to a
+   * conclusion -- fixtures committed, no fixtures in this build, a Core backend
+   * (which has no fixtures), or a persisted store that already supplied the data.
+   * A failed import leaves it `false`: it is not a statement that the engine is
+   * empty, only that it never found out.
+   */
+  fixturesReady: boolean;
   /** Latest backend read error message, or null when the last read succeeded. */
   backendError: string | null;
   /** Latest backend action error (create/start/refresh), or null. */
@@ -669,6 +692,16 @@ export function isRevisionConflict(error: unknown): boolean {
   );
 }
 
+/**
+ * Outcome of a delete request, as the engine reports it to a page.
+ *
+ * A page needs three things that a boolean loses: whether it worked, whether the
+ * Host replayed an earlier identical request (both are success, but the second is
+ * worth not re-announcing as a fresh delete), and -- on failure -- that the error
+ * is already published through `actionError` rather than contradicted here.
+ */
+export type DeleteOutcome = { ok: true; replayed: boolean } | { ok: false };
+
 export function describeBackendError(error: unknown): string {
   if (error instanceof TaskBackendError) {
     const code = error.code ? ` (${error.code})` : '';
@@ -831,12 +864,39 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
    * fixture module is not present at all.
    */
   useEffect(() => {
-    if (backendKind === 'core' || initial.tasks.length > 0) return;
+    // Three states reach this effect, and only the last one has anything to load:
+    //
+    //   * a Core backend has no fixtures at all -- the seed question does not
+    //     apply, so the engine is ready the moment it mounts;
+    //   * a persisted store already supplied the Tasks -- nothing to load;
+    //   * otherwise the demo fixtures are imported, which is the only case where
+    //     "no Tasks yet" is temporary.
+    //
+    // `setFixturesReady` is called on every terminal path so the flag never gets
+    // stuck at `false` in a build that will never seed.
+    if (backendKind === 'core' || initial.tasks.length > 0) {
+      setFixturesReady(true);
+      return;
+    }
     let active = true;
-    void defaultTasks().then((seed) => {
-      if (!active || seed.length === 0) return;
-      commitTasks((current) => (current.length > 0 ? current : seed));
-    });
+    void defaultTasks().then(
+      (seed) => {
+        if (!active) return;
+        // Zero fixtures is a real answer (a production bundle has no fixture
+        // module), not a failure: the engine is ready and simply starts empty.
+        if (seed.length > 0) {
+          commitTasks((current) => (current.length > 0 ? current : seed));
+        }
+        setFixturesReady(true);
+      },
+      // A failed import is not "ready": the engine never learned what its initial
+      // dataset is. The flag stays `false`, which is the honest report, and the
+      // effect's existing behaviour (no Tasks committed either way) is unchanged.
+      () => {
+        if (!active) return;
+        setFixturesReady(false);
+      },
+    );
     return () => {
       active = false;
     };
@@ -912,6 +972,14 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
   const [backendError, setBackendError] = useState<string | null>(null);
   /** True while a backend read is in flight. */
   const [loading, setLoading] = useState(false);
+  /**
+   * Whether the initial-dataset decision is behind us.
+   *
+   * Starts `false` and is flipped exactly once the seed effect reaches a terminal
+   * state. See {@link TaskEngineValue.fixturesReady}; the effect below is the only
+   * writer, so it cannot be raised before the dynamic import has settled.
+   */
+  const [fixturesReady, setFixturesReady] = useState(false);
   /** Latest backend action error (create/start/refresh), or null. */
   const [actionErrorText, setActionErrorText] = useState<string | null>(null);
   /**
@@ -1320,6 +1388,58 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
   );
 
   /**
+   * Delete a Task permanently through the Host (P1-8-2 surface).
+   *
+   * Distinct from the cancel path above: cancel leaves a terminal Task that stays
+   * in the list, while delete removes it and everything hung off it. The Host
+   * refuses a Task that is still `queued`, `running` or `review` -- those must be
+   * cancelled first -- so a refusal here is reported rather than worked around.
+   *
+   * The list is updated **only** after the Host confirms. There is no optimistic
+   * removal: a row that vanished on a failed delete would look like a successful
+   * one.
+   */
+  const deleteTaskViaBackend = useCallback(
+    async (taskId: string): Promise<DeleteOutcome> => {
+      let active;
+      try {
+        active = await awaitBackend();
+      } catch (error) {
+        setActionErrorText(describeBackendError(error));
+        return { ok: false };
+      }
+      if (!active.deleteTask) {
+        setActionErrorText('this backend cannot delete tasks');
+        return { ok: false };
+      }
+      const existing = tasksRef.current.find((task) => task.id === taskId);
+      if (!existing) {
+        // Already gone: report it, but leave the list alone -- some other reader
+        // will reconcile it.
+        setActionErrorText('this task no longer exists');
+        return { ok: false };
+      }
+      try {
+        const result = await active.deleteTask(
+          taskId,
+          revisionOf(existing),
+          createId('idem'),
+          createId('req'),
+        );
+        // Drop the row only now that the Host has committed the delete.
+        commitTasks((tasks) => tasks.filter((task) => task.id !== taskId));
+        return { ok: true, replayed: result.replayed };
+      } catch (error) {
+        // A stale revision or a non-terminal Task both arrive here as a 409; the
+        // message names the reason and the row stays exactly where it was.
+        setActionErrorText(describeBackendError(error));
+        return { ok: false };
+      }
+    },
+    [awaitBackend, commitTasks],
+  );
+
+  /**
    * Read the durable journal events for one Task.
    *
    * P0-6: these are the ONLY source of execution steps and the result timeline.
@@ -1586,7 +1706,9 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
       executionsRevision,
       followTaskToTerminal,
       cancelTaskViaBackend,
+      deleteTaskViaBackend,
       loading,
+      fixturesReady,
       // A production build that refused its configuration lands here too: the UI
       // must show it as a backend failure, never as a working demo.
       backendError: backendError ?? backendFatal,
@@ -1619,7 +1741,9 @@ export function TaskEngineProvider({ children }: { children: ReactNode }) {
       executionsRevision,
       followTaskToTerminal,
       cancelTaskViaBackend,
+      deleteTaskViaBackend,
       loading,
+      fixturesReady,
       backendError,
       backendFatal,
       actionErrorText,

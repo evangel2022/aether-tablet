@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-auth-reset-begin"
+description = "Enables the auth_reset_begin command without any pre-configured scope."
+commands.allow = ["auth_reset_begin"]
+
+[[permission]]
+identifier = "deny-auth-reset-begin"
+description = "Denies the auth_reset_begin command without any pre-configured scope."
+commands.deny = ["auth_reset_begin"]

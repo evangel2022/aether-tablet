@@ -1,6 +1,5 @@
 const shell = {
   'shell.goHomeAria': 'Go to Aether home',
-  'shell.prototype': 'Prototype',
   'shell.askAether': 'Ask Aether',
   'shell.searchOrAskAether': 'Search or ask Aether',
   'shell.controlCenter': 'Control Center',
@@ -50,18 +49,20 @@ const shell = {
 
   'shell.userMenu.aria': 'User menu',
   'shell.userMenu.closeAria': 'Close user menu',
-  'shell.userMenu.profileLocal': 'Local demo profile',
-  'shell.userMenu.demoSession': 'Demo session',
+  'shell.userMenu.profileLocal': 'Local user',
+  'shell.userMenu.demoSession': 'Local session',
   'shell.userMenu.openCommandCenter': 'Open Command Center',
   'shell.userMenu.aetherSettings': 'Aether settings',
   'shell.userMenu.switchToLight': 'Switch to light',
   'shell.userMenu.switchToDark': 'Switch to dark',
   'shell.userMenu.closeAllWindows': 'Close all windows',
-  'shell.userMenu.localPrototype': 'UI-1 · local prototype',
+  'shell.userMenu.localPrototype': 'This machine',
   'shell.userMenu.demoProfileNote':
-    'Demo profile only. Appearance “{appearance}” is saved in this browser.',
+    'Appearance “{appearance}” is saved on this device.',
   'shell.userMenu.offline': 'Offline',
-  'shell.profile.name': 'Avery Chen',
+  // AETHER-LOCAL-IDENTITY-3: the menu had no way out of the session at all.
+  'shell.userMenu.signOut': 'Sign out',
+  'shell.userMenu.signOutHint': 'The password is needed to get back in. Nothing is deleted.',
 
   'shell.palette.closeAria': 'Close Aether command',
   'shell.palette.aria': 'Aether command',

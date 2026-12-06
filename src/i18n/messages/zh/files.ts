@@ -3,10 +3,18 @@ import type { FilesMessages } from '@/i18n/messages/en/files';
 /** 文件工作区文案：页头、侧边栏、工具栏、列表、网格与预览面板。 */
 const files = {
   // 页头
+  'files.artifacts.title': 'Aether 产出的文件',
+  'files.artifacts.description': '来自真实会话的产物，可直接下载',
+  'files.artifacts.loading': '正在读取…',
+  'files.artifacts.empty': '还没有产物。在对话中让 Aether 生成文件后，它会出现在这里。',
+  'files.artifacts.unavailable': '无法读取产物列表 — 核心服务不可用。',
+  'files.artifacts.downloadFailed': '下载失败。',
+  'files.artifacts.untitled': '未命名会话',
+  'files.artifacts.download': '下载 {name}',
   'files.eyebrow': '你的工作空间',
   'files.title': '文件',
   'files.description':
-    '一个安静、完全本地的演示工作空间。浏览模拟硬盘 —— 这里的每个文件夹和文件都是演示数据，绝不会读取你的磁盘。',
+    '本地工作空间。上方「Aether 产出的文件」是真实会话生成、可直接下载的产物；下方浏览区为示例硬盘，用于演示文件浏览，不会读取你的磁盘。',
   'files.browser': '文件浏览器',
 
   // 侧边栏

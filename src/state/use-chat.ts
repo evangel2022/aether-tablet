@@ -32,8 +32,25 @@ import type {
   ConversationSnapshot,
   MessageSnapshot,
   TaskBackend,
+  ConversationDeleteResult,
 } from '@/core/backend/types';
 import { describeBackendError } from '@/state/task-engine';
+
+/**
+ * Outcome of a conversation delete, as the page sees it.
+ *
+ * The Host's own counts travel back on success so the page can say what was
+ * actually removed instead of guessing. On failure the conversation is still
+ * there and the error is already published through `error`.
+ */
+export type DeleteConversationOutcome =
+  | { ok: true; result: ConversationDeleteResult }
+  | { ok: false };
+
+/** Per-request identity, in the same shape this module already uses elsewhere. */
+function nextChatId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 /** A backend that can serve the conversation surface. */
 async function chatBackend(): Promise<TaskBackend | null> {
@@ -67,6 +84,14 @@ export interface UseChatResult {
   unsupported: boolean;
   selectConversation: (conversationId: string) => void;
   createConversation: (title: string) => Promise<string | null>;
+  /**
+   * Delete a conversation and everything it exclusively owns.
+   *
+   * On success the row leaves the list and, if it was the open chat, the
+   * selection moves to the next one. On failure both stay put and `error` says
+   * why.
+   */
+  deleteConversation: (conversationId: string) => Promise<DeleteConversationOutcome>;
   reloadConversations: () => Promise<void>;
   reloadMessages: (conversationId?: string) => Promise<void>;
   /** Send a user message. Resolves to the stored message, or `null` on failure. */
@@ -88,6 +113,8 @@ export function useChat(): UseChatResult {
 
   /** The conversation the latest load was issued for. */
   const activeRef = useRef<string | null>(null);
+  /** Mirror of `conversations` for callbacks that must not re-subscribe on it. */
+  const conversationsRef = useRef<ConversationSnapshot[] | null>(null);
   /** Guards against a second send in the same tick. */
   const sendingRef = useRef(false);
   const backendRef = useRef<TaskBackend | null>(null);
@@ -131,6 +158,12 @@ export function useChat(): UseChatResult {
     }
   }, []);
 
+  // Keep the ref in step with the list so `deleteConversation` can read it inside
+  // a callback without listing `conversations` as a dependency.
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
   const reloadConversations = useCallback(async () => {
     const backend = backendRef.current;
     if (!backend?.conversations) return;
@@ -153,6 +186,56 @@ export function useChat(): UseChatResult {
       setMessages([]);
       setArtifacts([]);
       void loadMessages(conversationId);
+    },
+    [loadMessages],
+  );
+
+  /**
+   * Delete a conversation and everything it exclusively owns (P1-8-3 surface).
+   *
+   * The Core decides the scope inside one transaction -- its messages, its runs,
+   * the Tasks only this chat owns, and any delivered files (queued for the cleanup
+   * worker). A Task another chat also names is never touched, and a chat holding a
+   * Task that is still schedulable is refused; that refusal is reported rather
+   * than worked around.
+   *
+   * On success the row leaves the list, and if it was the open one the selection
+   * is cleared to the next remaining chat instead of pointing at something gone.
+   */
+  const deleteConversation = useCallback(
+    async (conversationId: string): Promise<DeleteConversationOutcome> => {
+      const backend = backendRef.current;
+      if (!backend?.deleteConversation) {
+        setError('this backend cannot delete conversations');
+        return { ok: false };
+      }
+      try {
+        const result = await backend.deleteConversation(
+          conversationId,
+          nextChatId('idem'),
+          nextChatId('req'),
+        );
+        const current = conversationsRef.current ?? [];
+        const remaining = current.filter(
+          (entry) => entry.conversation_id !== conversationId,
+        );
+        setConversations(remaining);
+        if (activeRef.current === conversationId) {
+          // The open chat is gone: move to another one, or to the empty state.
+          const next = remaining.length > 0 ? remaining[0].conversation_id : null;
+          activeRef.current = next;
+          setActiveId(next);
+          setMessages([]);
+          setArtifacts([]);
+          if (next !== null) void loadMessages(next);
+        }
+        setError(null);
+        return { ok: true, result };
+      } catch (cause) {
+        // The conversation and the current selection both stay as they were.
+        setError(describeBackendError(cause));
+        return { ok: false };
+      }
     },
     [loadMessages],
   );
@@ -281,6 +364,7 @@ export function useChat(): UseChatResult {
     unsupported,
     selectConversation,
     createConversation,
+    deleteConversation,
     reloadConversations,
     reloadMessages,
     sendMessage,

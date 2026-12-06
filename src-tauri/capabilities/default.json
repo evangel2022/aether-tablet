@@ -18,7 +18,16 @@
     "allow-save-provider-config",
     "allow-save-api-key",
     "allow-clear-api-key",
-    "allow-open-artifact"
+    "allow-open-artifact",
+    "allow-save-ui-locale",
+    "allow-auth-get-state",
+    "allow-auth-initialize",
+    "allow-auth-login",
+    "allow-auth-get-session",
+    "allow-auth-logout",
+    "allow-auth-reset-begin",
+    "allow-auth-reset-complete",
+    "allow-auth-change-password"
   ],
   "remote": {
     "urls": [

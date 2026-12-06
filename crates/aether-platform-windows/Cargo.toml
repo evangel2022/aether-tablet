@@ -31,6 +31,22 @@ windows = { version = "0.62.2", features = [
     # store. Already a sub-feature of Win32_Security, so no new crate is pulled
     # in; only the binding is generated.
     "Win32_Security_Cryptography",
+    # AETHER-LOCAL-IDENTITY-2: ShellExecuteW to launch the UAC confirmation
+    # helper, and named pipes to return its one-time result. Both are bindings
+    # inside the crate already present; no new dependency is pulled in.
+    "Win32_UI_Shell",
+    "Win32_System_Pipes",
+    # AETHER-LOCAL-IDENTITY-2C: `ShellExecuteW` lives in the `Win32_UI_Shell`
+    # module but is gated on `Win32_UI_WindowsAndMessaging`, because its
+    # `nshowcmd` parameter is `SHOW_WINDOW_CMD` from that module. Declaring only
+    # `Win32_UI_Shell` therefore made the function invisible. Same crate, same
+    # version -- this generates one more binding module, it does not add a
+    # dependency.
+    "Win32_UI_WindowsAndMessaging",
+    # AETHER-LOCAL-IDENTITY-2C-R2: WinVerifyTrust, for verifying that the reset
+    # helper was Authenticode-signed by the expected publisher. Same crate and
+    # version; this generates the WinTrust bindings and pulls in no new package.
+    "Win32_Security_WinTrust",
 ] }
 
 [lints]

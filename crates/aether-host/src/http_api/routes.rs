@@ -43,6 +43,28 @@ impl HttpOutcome {
     }
 }
 
+/// Convert an auth-route response into an HTTP outcome.
+///
+/// AETHER-LOCAL-IDENTITY-2A. The auth module builds its own body because it has
+/// a status code and JSON that no other route shares (401/409/429/503 with a
+/// machine-readable `error`), so it returns a small struct and this maps it.
+fn to_outcome(response: super::auth_routes::AuthResponse) -> HttpOutcome {
+    HttpOutcome::json(response.status, response.body)
+}
+
+/// Parse a request body that must be a JSON object.
+///
+/// Auth bodies are objects of named string fields; anything else is refused
+/// before a route sees it.
+fn parse_json_object(body: &[u8]) -> Result<Value, ErrorKind> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| ErrorKind::InvalidJson)?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err(ErrorKind::InvalidBody)
+    }
+}
+
 /// Typed error kinds produced by the transport or derived from a Core result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -692,6 +714,7 @@ pub fn dispatch(
     url: &str,
     body: &[u8],
     operator_label: Option<&str>,
+    session_header: Option<&str>,
 ) -> Result<HttpOutcome, ErrorKind> {
     if method == &Method::Options {
         return Ok(preflight(path));
@@ -703,7 +726,79 @@ pub fn dispatch(
         return Ok(health_response());
     }
 
+    /* --- AETHER-LOCAL-IDENTITY-2A: the literal pre-login surface ---------- */
+    //
+    // These four are the only routes reachable without a bearer token, because
+    // the login page cannot be drawn without them. Everything below still goes
+    // through the token gate that the caller (`http_api::mod`) applies.
+    if verb == "GET" && path == "/api/v1/auth/state" {
+        return Ok(to_outcome(super::auth_routes::state(context, session_header)));
+    }
+    if verb == "POST" && path == "/api/v1/auth/initialize" {
+        let value = parse_json_object(body)?;
+        return Ok(to_outcome(super::auth_routes::initialize(context, &value)));
+    }
+    if verb == "POST" && path == "/api/v1/auth/login" {
+        let value = parse_json_object(body)?;
+        return Ok(to_outcome(super::auth_routes::login(context, &value)));
+    }
+    if verb == "GET" && path == "/api/v1/auth/session" {
+        return Ok(to_outcome(super::auth_routes::session(
+            context,
+            session_header,
+        )));
+    }
+    if verb == "POST" && path == "/api/v1/auth/logout" {
+        return Ok(to_outcome(super::auth_routes::logout(context, session_header)));
+    }
+    // AETHER-LOCAL-IDENTITY-2C: administrator-confirmed reset. Both are public
+    // routes -- a person who forgot the password cannot authenticate first -- and
+    // both are protected by the challenge plus the shell's elevation check.
+    if verb == "POST" && path == "/api/v1/auth/reset/begin" {
+        return Ok(to_outcome(super::auth_routes::reset_begin(context)));
+    }
+    if verb == "POST" && path == "/api/v1/auth/reset/complete" {
+        let value = parse_json_object(body)?;
+        return Ok(to_outcome(super::auth_routes::reset_complete(context, &value)));
+    }
+    if verb == "POST" && path == "/api/v1/auth/password" {
+        let value = parse_json_object(body)?;
+        return Ok(to_outcome(super::auth_routes::change_password(context, &value)));
+    }
+
     if verb == "POST" && path == "/api/v1/bootstrap" {
+        // AETHER-LOCAL-IDENTITY-2A-R1: a bearer token is only issued to a caller
+        // that presents THIS request's session credential.
+        //
+        // The earlier form asked `is_authenticated()` -- "has anybody signed in
+        // in this process" -- which is a global fact, not a property of the
+        // request. A second local process could then bootstrap while the user
+        // was signed in, and receive a token for a session it never held. The
+        // check is now per request: the caller must present the live session id
+        // in `X-Aether-Session`, and it must match the one this Host issued.
+        //
+        // Ordering: this runs before the bootstrap lock, so a caller without a
+        // credential never serialises against a legitimate one.
+        let presented = session_header.unwrap_or("");
+        if context
+            .local_sessions
+            .verify_peek(presented, std::time::Instant::now())
+            .is_err()
+        {
+            return Ok(HttpOutcome {
+                status: 401,
+                headers: vec![
+                    Header::from_bytes("Content-Type", "application/json; charset=utf-8")
+                        .expect("static header"),
+                ],
+                body: serde_json::json!({
+                    "error": "NOT_SIGNED_IN",
+                    "message": "sign in before bootstrapping the API session",
+                })
+                .to_string()
+                .into_bytes(),
+            });
+        }
         // P1-2E-B2-8.1-R1: admission, rotation and idle renewal form ONE
         // critical section, held by the bootstrap rotation lock.
         //
@@ -1625,7 +1720,11 @@ fn preflight(path: &str) -> HttpOutcome {
                 .expect("static header"),
             Header::from_bytes(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type",
+                // AETHER-LOCAL-IDENTITY-2B: `X-Aether-Session` is a custom header,
+                // so the browser preflights it and drops it from the actual
+                // request unless this list names it. That is why every business
+                // request arrived at the Host with no session header at all.
+                "Authorization, Content-Type, X-Aether-Session",
             )
             .expect("static header"),
             Header::from_bytes("Access-Control-Max-Age", "600").expect("static header"),

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-ui-locale"
+description = "Enables the save_ui_locale command without any pre-configured scope."
+commands.allow = ["save_ui_locale"]
+
+[[permission]]
+identifier = "deny-save-ui-locale"
+description = "Denies the save_ui_locale command without any pre-configured scope."
+commands.deny = ["save_ui_locale"]

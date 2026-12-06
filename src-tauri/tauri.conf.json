@@ -32,6 +32,7 @@
     "longDescription": "Aether Tablet is a desktop AI workspace. It runs a local Rust Host that owns your data and talks to the model provider you configure.",
     "resources": {
       "../crates/target/release/aether-core.exe": "aether-core.exe",
+      "../crates/target/release/aether-reset-helper.exe": "aether-reset-helper.exe",
       "../dist/": "ui/"
     },
     "windows": {

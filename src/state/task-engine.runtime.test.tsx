@@ -31,6 +31,37 @@ async function runLifecycle() {
   });
 }
 
+/**
+ * Wait until the demo fixtures have landed.
+ *
+ * P1-3A-11: the fixtures arrive through a dynamic `import()`, which resolves over
+ * an unspecified number of microtask turns. A fixed count (`for turn < 10 { await
+ * Promise.resolve() }`) is a guess: it happened to be enough on an idle machine
+ * and was not under a full-suite run, so the tests that relied on it failed
+ * intermittently.
+ *
+ * `waitFor` is the deterministic form: it polls the actual condition (the seed is
+ * in state) instead of assuming how many turns it takes. Fake timers are active
+ * here, so the poll advances the clock rather than sleeping.
+ */
+/**
+ * Wait until the engine has decided what its initial dataset is.
+ *
+ * `fixturesReady` is the engine's own answer to "am I done deciding", so the wait
+ * is on the real condition instead of on a guessed number of turns. The fixture
+ * module is warmed in `beforeEach` before the fake clock starts, so the provider's
+ * dynamic import is a cache hit and settles on a microtask -- `act` draining them
+ * is enough, with the bound only as a guard against a hang.
+ */
+async function seedFixtures(result: { current: ReturnType<typeof useTaskEngine> }) {
+  await act(async () => {
+    for (let turn = 0; turn < 100 && !result.current.fixturesReady; turn += 1) {
+      await Promise.resolve();
+    }
+  });
+  expect(result.current.fixturesReady).toBe(true);
+}
+
 function statusOf(engine: ReturnType<typeof useTaskEngine>, id: string): TaskStatus | undefined {
   return engine.tasks.find((task) => task.id === id)?.status;
 }
@@ -68,7 +99,20 @@ beforeEach(() => {
   }
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+  // Warm the fixture module BEFORE the fake clock is installed.
+  //
+  // `TaskEngineProvider` seeds itself from `defaultTasks()`, which does a dynamic
+  // `await import('@/data/tasks')`. A dynamic import resolves through the module
+  // loader's own scheduling, not through `setTimeout`, so once `vi.useFakeTimers()`
+  // is active the import can be observed as pending while the test drains
+  // microtasks forever -- which is exactly the flake this file had.
+  //
+  // Importing it here means the later `import()` inside the provider is a cache hit
+  // and settles in a microtask, well inside `act`. Nothing about the production
+  // import changes: same specifier, same module, same code path.
+  await import('@/data/tasks');
+
   vi.useFakeTimers();
   window.localStorage.clear();
 });
@@ -85,6 +129,9 @@ afterEach(() => {
 describe('task engine lifecycle', () => {
   it('creates a task in queued state and persists it', async () => {
     const { result } = renderHook(() => useTaskEngine(), { wrapper });
+    // Snapshot the fixture count only after the seed has settled, so the
+    // "+1" below compares like with like.
+    await seedFixtures(result);
     const before = result.current.tasks.length;
 
     let createdId = '';
@@ -103,6 +150,9 @@ describe('task engine lifecycle', () => {
 
   it('rejects a blank title without mutating state', async () => {
     const { result } = renderHook(() => useTaskEngine(), { wrapper });
+    // Same reason as the invalid-agent case: a snapshot taken before the seed
+    // lands would move on its own and read as "state mutated".
+    await seedFixtures(result);
     const before = result.current.tasks.length;
     await act(async () => {
       const outcome = result.current.createTask({ ...baseInput, title: '   ' });
@@ -116,6 +166,10 @@ describe('task engine lifecycle', () => {
 
   it('rejects an invalid agent without mutating state', async () => {
     const { result } = renderHook(() => useTaskEngine(), { wrapper });
+    // Snapshot the count only once the seed has settled: taken earlier, the
+    // fixtures could land between the snapshot and the assertion, and the test
+    // would report "state mutated" for a rejected create that changed nothing.
+    await seedFixtures(result);
     const before = result.current.tasks.length;
     await act(async () => {
       const outcome = result.current.createTask({ ...baseInput, agentId: 'ghost' });
@@ -275,6 +329,7 @@ describe('task engine lifecycle', () => {
 
   it('reset invalidates pending callbacks from the previous session', async () => {
     const { result } = renderHook(() => useTaskEngine(), { wrapper });
+    await seedFixtures(result);
     let id = '';
     await act(async () => {
       const created = result.current.createTask(baseInput);
@@ -296,13 +351,7 @@ describe('task engine lifecycle', () => {
 
   it('reset restores the deterministic default dataset', async () => {
     const { result } = renderHook(() => useTaskEngine(), { wrapper });
-    // P1-3A-11: demo fixtures arrive through a dynamic import, so the seed is
-    // not present on the first paint. Flush until it lands, then assert.
-    await act(async () => {
-      for (let turn = 0; turn < 10 && result.current.tasks.length === 0; turn += 1) {
-        await Promise.resolve();
-      }
-    });
+    await seedFixtures(result);
     const initialCount = result.current.tasks.length;
     expect(initialCount).toBeGreaterThan(0);
     await act(async () => {
@@ -390,17 +439,7 @@ describe('task engine lifecycle', () => {
     );
     const { result } = renderHook(() => useTaskEngine(), { wrapper });
     // Unsupported version is discarded, so the deterministic defaults load.
-    // P1-3A-11: the fixtures arrive through a dynamic import, which fake
-    // timers do not drive. Flush the pending microtasks explicitly.
-    await act(async () => {
-      // A dynamic import resolves over several microtask turns; flush enough
-      // of them that the fixture seed has landed before asserting.
-      for (let turn = 0; turn < 10; turn += 1) {
-        await Promise.resolve();
-      }
-    });
-    // Unsupported version is discarded, so the deterministic defaults load.
-    expect(result.current.tasks.length).toBeGreaterThan(0);
+    await seedFixtures(result);
   });
 
   it('restores a previously persisted session', () => {

@@ -1,4 +1,4 @@
-import { ArrowRight, FlaskConical, RefreshCw, Sparkles } from 'lucide-react';
+import { ArrowRight, FlaskConical, Layers, RefreshCw, Sparkles } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentCard } from '@/components/agents/AgentCard';
 import { AgentDetailSheet } from '@/components/agents/AgentDetailSheet';
@@ -457,10 +457,24 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
             </div>
           )}
         </section>
+        {/* OSS-3.6-R1: the cards below describe configured roles, not registered
+            agents. Nothing on this page can start one, and none of the numbers on
+            a card come from the Core; saying so here keeps the distinction from
+            the live AgentRun history above explicit. */}
+        <div
+          className={cn(
+            'mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[14px] border border-line/[0.06] bg-line/[0.02] px-3 py-2 text-[10.5px] leading-relaxed text-muted',
+          )}
+          data-testid="agents-config-template-note"
+        >
+          <Layers className="size-3 shrink-0" strokeWidth={1.8} aria-hidden />
+          <p className="font-semibold text-ink-2">{t('agents.templateNote.title')}</p>
+          <p>{t('agents.templateNote.body')}</p>
+        </div>
         <div
           className={cn(
             'grid grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))] gap-4',
-            embedded ? 'mt-3' : 'mt-4',
+            'mt-3',
           )}
         >
           {AGENTS.map((agent) => (

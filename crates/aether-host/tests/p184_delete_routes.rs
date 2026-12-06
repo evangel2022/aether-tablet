@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aether_core::persistent_core::PersistentCore;
-use aether_host::http_host::{start_http_host_from_core, RunningHttpHost};
+use aether_host::http_host::{start_http_host_from_core_with_identity, RunningHttpHost};
 use aether_platform_windows::WindowsPlatform;
 use serde_json::{json, Value};
 
@@ -46,6 +46,8 @@ struct Harness {
     host: Option<RunningHttpHost>,
     db: PathBuf,
     token: String,
+    /// AETHER-LOCAL-IDENTITY-2A-R1: the live login session this client presents.
+    session: String,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -67,11 +69,29 @@ impl Harness {
         let platform = WindowsPlatform::new();
         PersistentCore::initialize(&platform, &path, "aether-system", "0.1.0", 1).expect("init");
         let core = PersistentCore::open(&platform, &path, "aether-system", true).expect("open");
-        let host = start_http_host_from_core(core, 0).expect("http host");
+        // AETHER-LOCAL-IDENTITY-2A-R1: bootstrap and every business route now
+        // need the live login session, not just the bearer token.
+        let identity = aether_host::local_identity_host::IdentityStore::new(path.clone());
+        let host =
+            start_http_host_from_core_with_identity(core, identity, 0).expect("http host");
+        let session = {
+            let context = host.server().context();
+            context
+                .local_sessions
+                .login(aether_host::local_session::SessionPrincipal {
+                    display_name: "Test user".to_owned(),
+                    avatar_tone: "blue".to_owned(),
+                    credential_generation: 1,
+                })
+                .expect("test session")
+                .reveal()
+                .to_owned()
+        };
         let mut harness = Self {
             host: Some(host),
             db: path,
             token: String::new(),
+            session,
             _guard: guard,
         };
         harness.token = harness.bootstrap();
@@ -131,6 +151,12 @@ impl Harness {
         }
         if !token.is_empty() {
             request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        // AETHER-LOCAL-IDENTITY-2A-R1: the session is required on bootstrap and
+        // on every business route, independently of whether a bearer token is
+        // being sent (bootstrap itself carries none).
+        if !self.session.is_empty() {
+            request.push_str(&format!("X-Aether-Session: {}\r\n", self.session));
         }
         for (name, value) in extra_headers {
             request.push_str(&format!("{name}: {value}\r\n"));
@@ -344,19 +370,24 @@ fn delete_a_terminal_task() {
 }
 
 #[test]
-fn delete_an_active_task_is_refused() {
-    let harness = Harness::start("task-active");
-    let revision = harness.create_task("t-live");
-    // A freshly created Task is `queued`, which the cascade refuses.
-    let (status, value) = harness.delete_task("t-live", revision, "dk-2", "req-dk-2");
-    // A refusal, never a success and never a 5xx: the request was understood and
-    // the Task is simply not in a state a delete accepts.
-    assert!(
-        (400..500).contains(&status),
-        "an active Task must be refused with a client error: {status} {value}"
+fn delete_a_queued_task_is_allowed() {
+    let harness = Harness::start("task-queued");
+    let revision = harness.create_task("t-queued");
+    // BATCH-3 (`runtime_loop.rs`, `a_queued_task_with_an_unsubmitted_run_can_be_deleted`)
+    // made a `queued` Task with a never-submitted run deletable. A queued Task has
+    // done no work and holds no side effects, so removing it is not the "skip the
+    // cancellation" path the old test was guarding against -- that guard applies to
+    // a run that is actually executing.
+    //
+    // This test previously asserted the opposite. It was updated rather than
+    // relaxed: the HTTP status, the removal and the idempotent replay are all
+    // still checked, only the expected outcome follows the Core's current rule.
+    let (status, value) = harness.delete_task("t-queued", revision, "dk-2", "req-dk-2");
+    assert_eq!(
+        status, 200,
+        "a queued Task must now be deletable: {value}"
     );
-    assert_eq!(value["error"]["code"], "INVALID_TRANSITION", "{value}");
-    assert!(harness.task_exists("t-live"), "nothing was removed");
+    assert!(!harness.task_exists("t-queued"), "the Task was removed");
 }
 
 #[test]

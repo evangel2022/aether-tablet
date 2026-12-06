@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 /// Highest schema version this build understands.
-pub const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_SCHEMA_VERSION: u32 = 12;
 
 /// Maximum accepted event payload size in bytes.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 1_048_576;

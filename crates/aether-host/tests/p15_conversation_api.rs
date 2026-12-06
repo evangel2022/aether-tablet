@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aether_core::persistent_core::PersistentCore;
-use aether_host::http_host::{start_http_host_from_core, RunningHttpHost};
+use aether_host::http_host::{start_http_host_from_core_with_identity, RunningHttpHost};
 use aether_platform_windows::WindowsPlatform;
 use serde_json::{json, Value};
 
@@ -52,6 +52,8 @@ struct Harness {
     db: PathBuf,
     artifact_root: PathBuf,
     token: String,
+    /// AETHER-LOCAL-IDENTITY-2A-R1: the live login session this client presents.
+    session: String,
     /// Held for this harness's lifetime so a second test cannot redirect the
     /// artifact root while this one runs.
     _guard: std::sync::MutexGuard<'static, ()>,
@@ -81,12 +83,30 @@ impl Harness {
         // the artifact store installed on the loop AND the API. Going through
         // `start_application_runtime` + `start_http_host` would leave the loop
         // without a store, which is the defect this path exists to avoid.
-        let host = start_http_host_from_core(core, 0).expect("http host");
+        // AETHER-LOCAL-IDENTITY-2A-R1: bootstrap and every business route now
+        // need the live login session, not just the bearer token.
+        let identity = aether_host::local_identity_host::IdentityStore::new(path.clone());
+        let host =
+            start_http_host_from_core_with_identity(core, identity, 0).expect("http host");
+        let session = {
+            let context = host.server().context();
+            context
+                .local_sessions
+                .login(aether_host::local_session::SessionPrincipal {
+                    display_name: "Test user".to_owned(),
+                    avatar_tone: "blue".to_owned(),
+                    credential_generation: 1,
+                })
+                .expect("test session")
+                .reveal()
+                .to_owned()
+        };
         let mut harness = Self {
             host: Some(host),
             db: path,
             artifact_root,
             token: String::new(),
+            session,
             _guard: guard,
         };
         harness.token = harness.bootstrap();
@@ -133,6 +153,10 @@ impl Harness {
         if !self.token.is_empty() {
             request.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
         }
+        // AETHER-LOCAL-IDENTITY-2A-R1: required on bootstrap and on every route.
+        if !self.session.is_empty() {
+            request.push_str(&format!("X-Aether-Session: {}\r\n", self.session));
+        }
         for (name, value) in extra_headers {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -161,9 +185,11 @@ impl Harness {
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\n\
              Sec-Fetch-Site: same-origin\r\nAuthorization: Bearer {}\r\n\
+             X-Aether-Session: {}\r\n\
              Connection: close\r\n\r\n",
             self.authority(),
-            self.token
+            self.token,
+            self.session
         );
         stream.write_all(request.as_bytes()).expect("write");
         let mut buffer = Vec::new();

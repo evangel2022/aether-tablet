@@ -41,7 +41,10 @@ const home = {
   'home.system.aria': 'Demo system status',
 
   'home.recentTasks.title': 'Recent tasks',
-  'home.recentTasks.description': 'A calm view of demo work in motion',
+  'home.recentTasks.description': 'Recent runs on this machine',
+  'home.recentTasks.empty': 'No tasks yet. Start a request in Chat and it will show up here.',
+  'home.recentTasks.loading': 'Reading…',
+  'home.recentTasks.error': 'Could not read the task list — the Core is unavailable.',
   'home.recentTasks.viewAll': 'View all',
   'home.recentTasks.simulatedShort': 'Sim',
   'home.recentTasks.openAria': 'Open task: {title}',

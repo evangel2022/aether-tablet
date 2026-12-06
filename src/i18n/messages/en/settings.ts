@@ -2,14 +2,14 @@ const settings = {
   'settings.eyebrow': 'Personal',
   'settings.title': 'Settings',
   'settings.description':
-    'Appearance, desktop behaviour, privacy and system. Every preference is local to this prototype and saved in this browser.',
+    'Appearance, desktop behaviour, privacy and system. Appearance and desktop preferences, plus your local profile, are saved in this browser store on this device. Model credentials are encrypted by the desktop app with Windows DPAPI and never uploaded.',
   'settings.savedInBrowser': 'Saved in this browser',
-  'settings.resetDemo': 'Reset demo',
+  'settings.resetDemo': 'Reset demo data',
   'settings.resetShortcutTitle': 'Jump to the reset confirmation in Privacy',
   'settings.navAria': 'Settings sections',
   'settings.sections': 'Sections',
   'settings.footerVersion': 'UI-1 · 0.1.0',
-  'settings.footerBuild': 'Local demo build',
+  'settings.footerBuild': 'Local build',
 
   'settings.tabs.appearance.label': 'Appearance',
   'settings.tabs.appearance.description': 'Theme & wallpaper',
@@ -147,13 +147,13 @@ const settings = {
     'Battery, network, storage, memory and CPU values are fixed fixtures in',
   'settings.system.device.noteSuffix': '. They never update.',
   'settings.system.about.title': 'About Aether OS',
-  'settings.system.about.description': 'Version and build information for this prototype.',
+  'settings.system.about.description': 'Version and build information for this app.',
   'settings.system.about.tagline':
     'An AI-native desktop concept, built as a local UI prototype.',
   'settings.system.about.version': 'Version',
   'settings.system.about.versionValue': 'UI-1 · 0.1.0',
   'settings.system.about.build': 'Build',
-  'settings.system.about.buildValue': 'Local demo',
+  'settings.system.about.buildValue': 'Local build',
   'settings.system.about.interface': 'Interface',
   'settings.system.about.interfaceValue': 'React 19 · Vite · Tailwind',
   'settings.system.about.state': 'State',
@@ -210,6 +210,44 @@ const settings = {
     'Reading configuration…',
   'settings.provider.desktopOnly':
     'Model configuration is only available in the desktop app. This page is running in a browser, where no encrypted store exists.',
+
+  /* USER-002: the single local user profile */
+  'settings.tabs.profile.label': 'Profile',
+  'settings.tabs.profile.description': 'Your name and avatar on this machine',
+  'settings.profile.cardTitle': 'Your profile',
+  'settings.profile.cardDescription':
+    'This machine has one local user. No account, no sign-in, no switching.',
+  'settings.profile.localAccountNote': 'Local account · this machine only',
+  'settings.profile.createdAt': 'Created {date}',
+  'settings.profile.createTitle': 'Create your profile',
+  'settings.profile.createDescription':
+    'Pick the name Aether greets you by. You can change it any time.',
+  'settings.profile.editTitle': 'Edit your profile',
+  'settings.profile.editDescription': 'Change how Aether addresses you.',
+  'settings.profile.welcome':
+    'Welcome to Aether Tablet. This computer is set up for a single local user — there is nothing to sign in to. Tell Aether what to call you and it will remember it.',
+  'settings.profile.nameLabel': 'Display name',
+  'settings.profile.namePlaceholder': 'e.g. Ada Lovelace',
+  'settings.profile.avatarColorLabel': 'Avatar colour',
+  'settings.profile.avatarTone.blue': 'Blue',
+  'settings.profile.avatarTone.iris': 'Iris',
+  'settings.profile.avatarTone.teal': 'Teal',
+  'settings.profile.avatarTone.sand': 'Sand',
+  'settings.profile.avatarTone.slate': 'Slate',
+  'settings.profile.create': 'Create profile',
+  'settings.profile.save': 'Save',
+  'settings.profile.cancel': 'Cancel',
+  'settings.profile.edit': 'Edit',
+  'settings.profile.reset': 'Reset profile',
+  'settings.profile.resetConfirmTitle': 'Reset your profile?',
+  'settings.profile.resetConfirmBody':
+    'This clears your display name and avatar colour. It will not delete any conversations, messages, tasks, agent results, artifact files or app appearance settings.',
+  'settings.profile.resetConfirmAction': 'Reset profile',
+  'settings.profile.resetDone': 'Profile reset. You can create a new one any time.',
+  'settings.profile.errorEmpty': 'Enter a name before saving.',
+  'settings.profile.errorSaveFailed':
+    'Could not save the profile — local storage is unavailable.',
+  'settings.profile.unnamed': 'Local user',
 } as const;
 
 export type SettingsMessages = typeof settings;

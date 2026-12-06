@@ -7,11 +7,17 @@ import { Card } from '@/components/ui/Card';
 import { SectionHeading } from '@/components/ui/SectionHeading';
 import { getAgent } from '@/data/agents';
 import { useI18n } from '@/i18n';
-import { useDemoData } from '@/state/demo-data';
+import { useTaskEngine } from '@/state/task-engine';
 import { useDesktop } from '@/state/desktop';
 
 export function RecentTasks() {
-  const { tasks } = useDemoData();
+  // OSS-3.7: real Tasks, not the demo store.
+  //
+  // `useTaskEngine` reads the Rust Core through the Host API, so this card lists
+  // what Aether actually ran on this machine. Ordering and normalisation already
+  // happen in the engine, which is why this component needs no adapter of its
+  // own; it renders the same `TaskRecord` shape either way.
+  const { tasks, loading, backendError } = useTaskEngine();
   const { navigate } = useDesktop();
   const { t, tr } = useI18n();
   const recent = tasks.slice(0, 3);
@@ -35,6 +41,32 @@ export function RecentTasks() {
       </div>
 
       <div className="min-h-0 flex-1">
+        {/* A read failure must be visible: an empty list here would look like
+            "no work yet" when the truth is "the Core could not be reached". */}
+        {backendError !== null && (
+          <p
+            className="px-4 py-6 text-center text-[10.5px] text-warning"
+            data-testid="home-recent-tasks-error"
+          >
+            {t('home.recentTasks.error')}
+          </p>
+        )}
+        {backendError === null && recent.length === 0 && loading && (
+          <p
+            className="px-4 py-6 text-center text-[10.5px] text-muted"
+            data-testid="home-recent-tasks-loading"
+          >
+            {t('home.recentTasks.loading')}
+          </p>
+        )}
+        {backendError === null && recent.length === 0 && !loading && (
+          <p
+            className="px-4 py-6 text-center text-[10.5px] text-muted"
+            data-testid="home-recent-tasks-empty"
+          >
+            {t('home.recentTasks.empty')}
+          </p>
+        )}
         {recent.map((task) => {
           const agent = getAgent(task.agentId);
           return (

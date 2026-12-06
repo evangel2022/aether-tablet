@@ -12,6 +12,8 @@ import memory from './memory';
 import settings from './settings';
 import notes from './notes';
 import weather from './weather';
+import auth from './auth';
+import authReset from './auth_reset';
 
 export const enUS = {
   ...common,
@@ -28,6 +30,8 @@ export const enUS = {
   ...settings,
   ...notes,
   ...weather,
+  ...auth,
+  ...authReset,
 } as const;
 
 export type TranslationKey = keyof typeof enUS;

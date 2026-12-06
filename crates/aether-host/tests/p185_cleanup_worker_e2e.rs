@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use aether_core::persistent_core::PersistentCore;
-use aether_host::http_host::{start_http_host_from_core, RunningHttpHost};
+use aether_host::http_host::{start_http_host_from_core_with_identity, RunningHttpHost};
 use aether_platform_windows::WindowsPlatform;
 use serde_json::{json, Value};
 
@@ -43,6 +43,8 @@ struct Harness {
     root: PathBuf,
     artifact_root: PathBuf,
     token: String,
+    /// AETHER-LOCAL-IDENTITY-2A-R1: the live login session this client presents.
+    session: String,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -64,12 +66,30 @@ impl Harness {
         let platform = WindowsPlatform::new();
         PersistentCore::initialize(&platform, &db, "aether-system", "0.1.0", 1).expect("init");
         let core = PersistentCore::open(&platform, &db, "aether-system", true).expect("open");
-        let host = start_http_host_from_core(core, 0).expect("http host");
+        // AETHER-LOCAL-IDENTITY-2A-R1: bootstrap and every business route now
+        // need the live login session, not just the bearer token.
+        let identity = aether_host::local_identity_host::IdentityStore::new(db.clone());
+        let host =
+            start_http_host_from_core_with_identity(core, identity, 0).expect("http host");
+        let session = {
+            let context = host.server().context();
+            context
+                .local_sessions
+                .login(aether_host::local_session::SessionPrincipal {
+                    display_name: "Test user".to_owned(),
+                    avatar_tone: "blue".to_owned(),
+                    credential_generation: 1,
+                })
+                .expect("test session")
+                .reveal()
+                .to_owned()
+        };
         let mut harness = Self {
             host: Some(host),
             root,
             artifact_root,
             token: String::new(),
+            session,
             _guard: guard,
         };
         harness.token = harness.bootstrap();
@@ -111,6 +131,11 @@ impl Harness {
         );
         if !self.token.is_empty() {
             request.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
+        }
+        // AETHER-LOCAL-IDENTITY-2A-R1: the session is required on bootstrap and
+        // on every business route.
+        if !self.session.is_empty() {
+            request.push_str(&format!("X-Aether-Session: {}\r\n", self.session));
         }
         for (name, value) in extra_headers {
             request.push_str(&format!("{name}: {value}\r\n"));

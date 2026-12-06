@@ -567,9 +567,12 @@ if (process.argv.includes('--self-test-test-principal-boundary')) {
  * `unsafe fn`). That means the boundary is now a *convention* unless something
  * enforces it mechanically — this is that something.
  *
- * Exactly two files may contain an `unsafe_code` allow:
+ * Exactly five files may contain an `unsafe_code` allow:
  *   crates/aether-platform-windows/src/acl.rs
  *   crates/aether-platform-windows/src/dpapi.rs
+ *   crates/aether-platform-windows/src/uac_reset.rs
+ *   crates/aether-platform-windows/src/process_identity.rs
+ *   crates/aether-platform-windows/src/authenticode.rs
  *
  * The list stays an exact enumeration: no prefix, no wildcard, no directory rule.
  * Adding an entry is a deliberate, reviewable act, which is the point of keeping
@@ -585,6 +588,21 @@ export const UNSAFE_ALLOW_MODULES = new Set([
   // credential store. A distinct file from the DACL boundary so each unsafe grant
   // corresponds to exactly one reviewed OS surface.
   'crates/aether-platform-windows/src/dpapi.rs',
+  // AETHER-LOCAL-IDENTITY-2C: the UAC password-reset boundary. It needs
+  // ShellExecuteW (raise the real elevation prompt), CreateNamedPipeW with an
+  // explicit DACL, GetNamedPipeClientProcessId (who actually connected), and
+  // OpenProcessToken + GetTokenInformation(TokenElevation) (is that process
+  // elevated). Every one of those is an `unsafe fn`. Keeping it in its own file
+  // preserves the one-grant-one-surface rule rather than piling a second OS
+  // surface into `acl.rs`.
+  'crates/aether-platform-windows/src/uac_reset.rs',
+  // AETHER-LOCAL-IDENTITY-2C-R1: OpenProcess + QueryFullProcessImageNameW, the
+  // handle-based identity check. Split from `uac_reset.rs` so the file that
+  // decides "is this our helper" is auditable on its own.
+  'crates/aether-platform-windows/src/process_identity.rs',
+  // AETHER-LOCAL-IDENTITY-2C-R2: WinVerifyTrust, the Authenticode check on the
+  // reset helper. Its own file so the signature policy is auditable in isolation.
+  'crates/aether-platform-windows/src/authenticode.rs',
 ]);
 
 /** Human-readable rendering of the allowlist, for violation messages. */

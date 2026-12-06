@@ -1,3 +1,4 @@
+import { AuthGate } from '@/components/auth/AuthGate';
 import { DesktopShell } from '@/components/desktop/DesktopShell';
 import { I18nProvider } from '@/i18n/I18nProvider';
 import { DesktopProvider } from '@/state/desktop';
@@ -14,6 +15,10 @@ export default function App() {
   return (
     <SettingsProvider>
       <I18nProvider>
+        {/* AETHER-LOCAL-IDENTITY-2B: nothing below mounts until the Host has
+            confirmed a session. The task engine starts fetching on mount, and
+            fetching before sign-in would paint errors over the login screen. */}
+        <AuthGate>
         <TaskEngineProvider>
           <DemoDataBridge>
             <DesktopProvider>
@@ -23,6 +28,7 @@ export default function App() {
             </DesktopProvider>
           </DemoDataBridge>
         </TaskEngineProvider>
+        </AuthGate>
       </I18nProvider>
     </SettingsProvider>
   );

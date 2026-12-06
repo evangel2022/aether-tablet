@@ -84,7 +84,11 @@ describe('i18n dictionary', () => {
   it('translates and interpolates for the active locale', () => {
     expect(translate('zh-CN', 'common.close')).toBe('关闭');
     expect(translate('en-US', 'common.close')).toBe('Close');
-    expect(translate('zh-CN', 'shell.profile.name')).toBe('陈艾薇');
+    // USER-002: the hard-coded display name is gone; identity now comes from the
+    // local profile, and this is the neutral stand-in the UI shows before one
+    // exists. Keeping an assertion here proves the fallback is translated.
+    expect(translate('zh-CN', 'settings.profile.unnamed')).toBe('本地用户');
+    expect(translate('en-US', 'settings.profile.unnamed')).toBe('Local user');
     expect(
       translate('zh-CN', 'home.summary', { working: 2, waiting: 1 }),
     ).toContain('2 个智能体');

@@ -10,6 +10,26 @@
 //! trust store. Certificate verification is never disabled and no builder here
 //! offers a way to disable it, so a TLS failure surfaces as
 //! [`LlmError::Transport`] rather than being smoothed over.
+//!
+//! # What cancellation can and cannot do (BATCH-3.1)
+//!
+//! `ureq` is a **blocking** client: once `send_bytes` is inside the socket read
+//! there is no handle to close it from another thread. Cancellation is therefore
+//! a set of checkpoints around the call, not an interrupt:
+//!
+//! | Point | Honoured |
+//! | --- | --- |
+//! | before the request is built | yes |
+//! | after `send_bytes` returns | yes |
+//! | before the body is read | yes |
+//! | **while `send_bytes` is in flight** | **no** |
+//!
+//! The third row is what makes a slow *response* stoppable; the fourth is the
+//! honest limit. An in-flight request runs to completion or to
+//! `GatewayLimits::request_timeout`. What the caller gets is still safe: a
+//! cancelled attempt never has its body read, never returns
+//! `HttpReply`, and surfaces as [`LlmError::Cancelled`] -- so a late provider
+//! response cannot become a success.
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,6 +100,13 @@ impl HttpTransport for UreqTransport {
         }
 
         let status = response.status();
+        // BATCH-3.1 (H1): a response body can still be a long read (a slow or
+        // dripping provider), so the cancellation signal is honoured once more
+        // before the body is pulled in. Without this a cancelled attempt would
+        // keep draining a response nobody wants.
+        if cancelled(cancel) {
+            return Err(LlmError::Cancelled);
+        }
         let body = read_bounded(response, limits.max_response_bytes)?;
         Ok(HttpReply { status, body })
     }

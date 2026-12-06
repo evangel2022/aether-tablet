@@ -505,6 +505,82 @@ export interface TaskBackend {
    * by whoever asked for it rather than being silently accepted here.
    */
   downloadArtifact?(artifactId: string): Promise<{ bytes: ArrayBuffer; headers: Headers }>;
+
+  /**
+   * Delete a Task permanently (P1-8-2 surface, reachable from the UI).
+   *
+   * This is not `cancel`: cancel moves a Task to a terminal state it keeps, while
+   * delete removes the Task and everything that hung off it. The Host refuses it
+   * for a Task that is still `queued`, `running` or `review` -- those must be
+   * cancelled first -- and it is revision-checked and idempotent exactly like the
+   * other transitions, so a duplicated request replays its first result rather
+   * than deleting twice.
+   *
+   * Optional: a backend without deletion omits the method rather than pretending
+   * to have deleted something.
+   */
+  deleteTask?(
+    taskId: string,
+    expectedRevision: number,
+    idempotencyKey: string,
+    requestId: string,
+  ): Promise<TaskDeleteResult>;
+
+  /**
+   * Delete a conversation and everything it exclusively owns.
+   *
+   * The Core decides the scope inside one transaction: its messages, its runs,
+   * the Tasks only that chat owns, and any delivered files (which are then queued
+   * for the cleanup worker). A Task another conversation also names is never
+   * touched, and a chat holding a Task that is still schedulable is refused.
+   *
+   * Conversations carry no revision, so the request names only the idempotency
+   * key and the request id.
+   */
+  deleteConversation?(
+    conversationId: string,
+    idempotencyKey: string,
+    requestId: string,
+  ): Promise<ConversationDeleteResult>;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Deletion results                                                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * What the Host reports after a successful Task delete.
+ *
+ * The Task itself is gone, so this carries its id and the outcome rather than a
+ * snapshot. `replayed` distinguishes a first commit from an idempotent replay,
+ * which is what lets the UI treat both as success without guessing.
+ */
+export interface TaskDeleteResult {
+  taskId: string;
+  outcome: 'committed';
+  replayed: boolean;
+}
+
+/**
+ * What the Host reports after a successful conversation delete.
+ *
+ * The counts are the Host's own account of what the transaction removed. They are
+ * shown to the user as confirmation that the cascade did what the dialog
+ * promised -- in particular `queuedCleanups`, which says how many files went to
+ * the cleanup worker instead of being unlinked inline.
+ */
+export interface ConversationDeleteResult {
+  conversationId: string;
+  outcome: 'deleted';
+  deletedMessages: number;
+  deletedRuns: number;
+  deletedResults: number;
+  deletedRecoveries: number;
+  deletedArtifacts: number;
+  /** Tasks this conversation exclusively owned; they are gone too. */
+  deletedTaskIds: string[];
+  /** Files handed to the cleanup worker. Zero when the chat carried no files. */
+  queuedCleanups: number;
 }
 
 /* -------------------------------------------------------------------------- */

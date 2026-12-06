@@ -22,9 +22,9 @@ exclude = ["../src-tauri"]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.0"
-license = "MIT"
+license = "Apache-2.0"
 authors = ["Aether OS"]
-repository = "https://github.com/evangel2022/aether-os"
+repository = "https://github.com/evangel2022/aether-tablet"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -35,6 +35,11 @@ tiny_http = "0.12"
 # P1-3A-4: blocking HTTPS client for the LLM gateway. `tls` pulls rustls and
 # the platform trust store; certificate verification is never disabled.
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# AETHER-LOCAL-IDENTITY-1: Argon2id for local password storage. A dedicated
+# memory-hard password hash, not a general digest: per-password random salt,
+# constant-time verification, and tunable cost. Authorised by the user for this
+# batch specifically; the `std` feature uses the OS RNG for salts.
+argon2 = { version = "0.5", features = ["std"] }
 
 [workspace.lints.rust]
 # P0-4C-B2-A6-P1-R1: relaxed from `forbid` to `deny` so exactly one module

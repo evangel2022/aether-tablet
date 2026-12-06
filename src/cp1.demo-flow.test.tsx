@@ -47,10 +47,29 @@ async function goToTasks(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe('CP1 customer demo flow', () => {
-  it('renders the desktop shell with dock and windows', async () => {
+  it('renders the desktop shell with the launch navigation', async () => {
     render(<App />);
     expect(await screen.findByTestId('desktop-shell')).toBeInTheDocument();
-    expect(screen.getByTestId('nav-home')).toBeInTheDocument();
+    // The rail lists every page of the shell, in its original order.
+    for (const id of [
+      'home',
+      'command',
+      'assistant',
+      'chat',
+      'agents',
+      'tasks',
+      'apps',
+      'files',
+      'memory',
+      'settings',
+    ]) {
+      expect(screen.getByTestId(`nav-${id}`)).toBeInTheDocument();
+    }
+  });
+
+  it('opens on Home', async () => {
+    render(<App />);
+    expect(await screen.findByTestId('home-page')).toBeInTheDocument();
   });
 
   it('creates a demo task from the Tasks page and runs it to completion', async () => {

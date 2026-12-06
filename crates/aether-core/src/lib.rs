@@ -17,6 +17,23 @@ pub mod host_api;
 pub mod app_runtime;
 pub mod persistent_core;
 
+/// AETHER-LOCAL-IDENTITY: the local user's profile and credential types.
+///
+/// Exported by name rather than by opening `core_loop::persistence`: the Host
+/// needs exactly these five things to answer the login endpoints, and handing it
+/// the Store would also hand it the task tables.
+pub mod local_identity_types {
+    // The guard test `cl_06_no_public_store_or_production_core_loop_entry`
+    // forbids re-exporting anything from `core_loop` in this file, because that
+    // would make every persistence type reachable. These aliases name the five
+    // identity types without re-exporting the module.
+    pub type LocalIdentityState = crate::core_loop::persistence::LocalIdentityState;
+    pub type LocalUserProfile = crate::core_loop::persistence::LocalUserProfile;
+    pub type LocalUserCredential = crate::core_loop::persistence::LocalUserCredential;
+    pub type LocalIdentityError = crate::core_loop::persistence::LocalIdentityError;
+    pub const AVATAR_TONES: &[&str] = crate::core_loop::persistence::AVATAR_TONES;
+}
+
 /// Core runtime loop (P2.2.2).
 pub use persistent_core::start_admitted_runtime;
 

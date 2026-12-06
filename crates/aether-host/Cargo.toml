@@ -16,6 +16,20 @@ path = "src/lib.rs"
 name = "aether-core"
 path = "src/main.rs"
 
+# AETHER-LOCAL-IDENTITY-2C: the executable Windows elevates when the user chooses
+# "forgot password". It ships next to `aether-core.exe`, and the Host resolves it
+# from its own directory (never PATH).
+[[bin]]
+name = "aether-reset-helper"
+path = "src/bin/aether-reset-helper.rs"
+
+# AETHER-LOCAL-IDENTITY-2C-R2: the attacker. A DIFFERENT executable that tries to
+# complete the reset handshake after being elevated, proving the Host keys on the
+# helper's image and not merely on "some elevated process connected".
+[[bin]]
+name = "reset-impostor"
+path = "tests/fixtures/reset-impostor.rs"
+
 [features]
 # P2.2.3-R1: enables the test-only close-failure entry in the b4c-child
 # harness binary. Never enabled for the production host binary.
@@ -44,8 +58,12 @@ serde_json.workspace = true
 tiny_http.workspace = true
 # CP2-B2 session-token CSPRNG (OS entropy source).
 getrandom = "0.2"
-
-[dev-dependencies]
+# AETHER-LOCAL-IDENTITY-1: Argon2id password hashing for the local user.
+argon2.workspace = true
+# AETHER-LOCAL-IDENTITY-2A: the auth routes read and write the identity tables
+# on their own connection. Moved up from `[dev-dependencies]` -- same crate,
+# same `=0.43.0` pin, no new dependency. Two connections to one WAL database is
+# supported; the Core's writer lock is what keeps writes serialised.
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 
 [lints]

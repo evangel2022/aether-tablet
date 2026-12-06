@@ -3,7 +3,8 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Aether OS — a polished, interactive AI-native desktop prototype. All agent activity is simulated.",
+  "description": "Aether Tablet — a local-first AI agent workspace for Windows desktop.",
+  "license": "Apache-2.0",
   "scripts": {
     "dev": "vite",
     "build": "node scripts/build.mjs",

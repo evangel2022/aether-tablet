@@ -204,6 +204,17 @@ const tasks = {
     'tasks.recovery.field.failureCode': 'Failure code',
     'tasks.recovery.readOnlyNote':
       'Read-only view. Deciding what to do with an unresolved run is not available in this build.',
+    // P1-8-2 surface: deleting a Task (distinct from cancelling it).
+    'tasks.delete.action': 'Delete',
+    'tasks.delete.title': 'Delete this task?',
+    'tasks.delete.description':
+      'The task and everything it produced will be removed permanently. This cannot be undone.',
+    'tasks.delete.confirm': 'Delete task',
+    'tasks.delete.cancelling': 'Delete',
+    'tasks.delete.cancel': 'Keep it',
+    'tasks.delete.success': 'Task deleted.',
+    'tasks.delete.successReplayed': 'Task was already deleted.',
+    'tasks.delete.failed': 'The task could not be deleted.',
 } as const;
 
 export type TasksMessages = typeof tasks;

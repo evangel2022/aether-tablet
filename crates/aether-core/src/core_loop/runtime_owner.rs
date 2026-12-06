@@ -42,6 +42,107 @@ impl CoreRuntime {
         self.api.clone()
     }
 
+    /* --------------------------------------------------------------------- */
+    /*  AETHER-LOCAL-IDENTITY-2A: identity surface on the runtime             */
+    /* --------------------------------------------------------------------- */
+    //
+    // The HTTP layer must authenticate the local user, but it holds only this
+    // runtime -- the `PersistentCore` was moved into the loop at startup and is
+    // deliberately not reachable from outside `aether-core`. These delegations
+    // are the minimum that lets the auth routes work without handing out the
+    // Store: each one names exactly one identity operation.
+    //
+    // Read paths take `&self`; the two that write (`initialize`, `replace
+    // password`) need `&mut` and therefore go through the loop's own mutable
+    // Core handle, which is the same thread that owns the worker.
+
+    /// The local identity state.
+    pub fn local_identity_state(
+        &self,
+    ) -> crate::core_loop::persistence::Result<crate::local_identity_types::LocalIdentityState>
+    {
+        self.loop_.core().local_identity_state()
+    }
+
+    /// The credential row, if any.
+    pub fn local_user_credential(
+        &self,
+    ) -> crate::core_loop::persistence::Result<
+        Option<crate::local_identity_types::LocalUserCredential>,
+    > {
+        self.loop_.core().local_user_credential_value()
+    }
+
+    /// The profile row, if any.
+    pub fn local_user_profile(
+        &self,
+    ) -> crate::core_loop::persistence::Result<
+        Option<crate::local_identity_types::LocalUserProfile>,
+    > {
+        self.loop_.core().local_user_profile()
+    }
+
+    /// Increment the failed-login counter.
+    pub fn record_failed_login(
+        &mut self,
+        now_ms: i64,
+    ) -> crate::core_loop::persistence::Result<i64> {
+        self.loop_.core_mut().record_failed_login(now_ms)
+    }
+
+    /// Clear the failed-login counter.
+    pub fn clear_failed_logins(&mut self) -> crate::core_loop::persistence::Result<()> {
+        self.loop_.core_mut().clear_failed_logins()
+    }
+
+    /// Create the local user.
+    pub fn initialize_local_identity(
+        &mut self,
+        display_name: &str,
+        avatar_tone: &str,
+        password_hash: &str,
+        now_ms: i64,
+    ) -> crate::core_loop::persistence::Result<
+        std::result::Result<(), crate::local_identity_types::LocalIdentityError>,
+    > {
+        self.loop_.core_mut().initialize_local_identity(
+            display_name,
+            avatar_tone,
+            password_hash,
+            now_ms,
+        )
+    }
+
+    /// Replace the password hash, bumping the credential generation.
+    pub fn replace_local_password(
+        &mut self,
+        password_hash: &str,
+        now_ms: i64,
+    ) -> crate::core_loop::persistence::Result<
+        std::result::Result<i64, crate::local_identity_types::LocalIdentityError>,
+    > {
+        self.loop_
+            .core_mut()
+            .replace_local_password(password_hash, now_ms)
+    }
+
+    /// Edit the profile.
+    pub fn update_local_profile(
+        &mut self,
+        display_name: &str,
+        avatar_tone: &str,
+        now_ms: i64,
+    ) -> crate::core_loop::persistence::Result<
+        std::result::Result<
+            crate::local_identity_types::LocalUserProfile,
+            crate::local_identity_types::LocalIdentityError,
+        >,
+    > {
+        self.loop_
+            .core_mut()
+            .update_local_profile(display_name, avatar_tone, now_ms)
+    }
+
     /// Request a controlled graceful shutdown.
     ///
     /// Returns the same admission-rejection semantics as the existing host

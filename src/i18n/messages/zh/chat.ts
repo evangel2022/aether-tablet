@@ -31,8 +31,17 @@ const chat = {
   'chat.artifact.failed': '下载失败',
   'chat.artifact.openInWindows':
     '在 Windows 中打开',
-  'chat.artifact.openFailed':
-    '打开失败',
+  'chat.artifact.openFailed': '打开失败',
+  // P1-8-3 surface: deleting a conversation.
+  'chat.delete.action': '删除会话',
+  'chat.delete.title': '删除此会话？',
+  'chat.delete.description': '该会话的消息、仅由它拥有的任务，以及它产出的文件将被永久移除，此操作无法撤销。',
+  'chat.delete.confirm': '删除会话',
+  'chat.delete.cancelling': '删除中',
+  'chat.delete.cancel': '保留',
+  'chat.delete.success': '会话已删除。',
+  'chat.delete.successWithTasks': '已删除，同时移除 {tasks} 个任务、{files} 个文件。',
+  'chat.delete.failed': '无法删除该会话。',
 } as const;
 
 export default chat;

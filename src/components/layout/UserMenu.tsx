@@ -1,15 +1,17 @@
 import { motion } from 'framer-motion';
-import { ChevronRight, Command, Moon, Settings2, Sun, X } from 'lucide-react';
+import { ChevronRight, Command, LogOut, Moon, Settings2, Sun, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { Avatar } from '@/components/ui/Avatar';
 import { Badge } from '@/components/ui/Badge';
 import { Kbd } from '@/components/ui/Kbd';
 import { useI18n } from '@/i18n';
+// AETHER-LOCAL-IDENTITY-3: the one way out of a session.
+import { signOut } from '@/components/auth/AuthGate';
 import { cn } from '@/lib/cn';
 import { commandShortcut } from '@/lib/platform';
 import { useDesktop } from '@/state/desktop';
-import { useSettings } from '@/state/settings';
+import { DEFAULT_AVATAR_TONE, useSettings } from '@/state/settings';
 import { useWindows } from '@/state/windows';
 
 function MenuRow({
@@ -38,9 +40,13 @@ function MenuRow({
 
 export function UserMenu() {
   const { closeOverlay, navigate, toggleOverlay } = useDesktop();
-  const { settings, resolvedTheme, updateSetting } = useSettings();
+  const { settings, resolvedTheme, updateSetting, profile } = useSettings();
   const { closeAllWindows, windows } = useWindows();
   const { t } = useI18n();
+
+  // USER-002: one source of identity for every surface. Before a profile exists
+  // this is the neutral placeholder -- the menu must never invent a person.
+  const displayName = profile?.displayName ?? t('settings.profile.unnamed');
 
   const appearanceLabel =
     settings.appearance === 'light'
@@ -71,19 +77,19 @@ export function UserMenu() {
       >
         <div className="flex items-center gap-3 px-2.5 py-2.5">
           <Avatar
-            name={t('shell.profile.name')}
+            name={displayName}
             size="lg"
-            tone="slate"
+            tone={profile?.avatarTone ?? DEFAULT_AVATAR_TONE}
             status="online"
           />
           <div className="min-w-0">
             <p className="truncate text-[13px] font-semibold tracking-[-0.015em] text-ink">
-              {t('shell.profile.name')}
+              {displayName}
             </p>
             <p className="mt-0.5 text-[10.5px] text-muted">
               {t('shell.userMenu.profileLocal')}
             </p>
-            <Badge tone="demo" className="mt-1.5 text-[8.5px]">
+            <Badge tone="neutral" className="mt-1.5 text-[8.5px]">
               {t('shell.userMenu.demoSession')}
             </Badge>
           </div>
@@ -122,6 +128,23 @@ export function UserMenu() {
               </span>
             }
             onClick={closeAllWindows}
+          />
+        </div>
+
+        {/* AETHER-LOCAL-IDENTITY-3: closing the session belongs in the user menu,
+            and it did not exist anywhere in the UI before this batch. It sits on
+            its own below a divider so it is not clicked by accident. */}
+        <div className="mx-1 my-1 h-px bg-line/[0.07]" />
+        <div className="space-y-0.5">
+          <MenuRow
+            icon={LogOut}
+            label={t('shell.userMenu.signOut')}
+            onClick={() => {
+              // Close the menu first: the gate unmounts the whole shell on a
+              // sign-out, and leaving an overlay mid-unmount looks like a freeze.
+              closeOverlay();
+              void signOut();
+            }}
           />
         </div>
 

@@ -11,6 +11,9 @@ use aether_platform_api::PlatformProvider;
 
 use crate::core_gate::{CoreGateError, CoreLifecycle, CoreQuarantineGate};
 use crate::core_loop::recovery_coordinator;
+use crate::core_loop::persistence::{
+    LocalIdentityError, LocalIdentityState, LocalUserCredential, LocalUserProfile,
+};
 use crate::core_loop::recovery_diagnostics::{
     RecoveryDiagnostics, RecoveryDiagnosticsCollector,
 };
@@ -99,6 +102,10 @@ fn map_store_open_error(error: PersistenceError) -> StartupError {
         }
         PersistenceError::SchemaMismatch(value) => StartupError::SchemaInvalid(value),
         PersistenceError::IntegrityCheckFailed(value) => StartupError::IntegrityFailure(value),
+        // AETHER-DB-BACKUP-ERROR-UX-1: a refused pre-migration backup is not a
+        // generic admission failure. It is a deliberate stop that has to reach
+        // the person in front of the screen, so it gets its own variant.
+        PersistenceError::BackupFailed(value) => StartupError::BackupFailed(value),
         other => StartupError::Open(other.to_string()),
     }
 }
@@ -114,6 +121,15 @@ pub enum StartupError {
     },
     SchemaInvalid(String),
     IntegrityFailure(String),
+    /// The pre-migration backup could not be taken or verified, so no schema
+    /// change was attempted. AETHER-DB-BACKUP-ERROR-UX-1.
+    ///
+    /// Split out of [`StartupError::Open`] so the desktop shell can tell the
+    /// person that the *upgrade* was refused for their protection, rather than
+    /// showing the generic admission failure. The payload is the Core's own
+    /// diagnostic text (already redacted of paths the user does not need and
+    /// never containing credentials); it is what the shell classifies.
+    BackupFailed(String),
     Open(String),
     /// Recovery evidence is not admissible; the Core must not enter Running.
     RecoveryUnresolved {
@@ -157,6 +173,14 @@ impl std::fmt::Display for StartupError {
             }
             Self::SchemaInvalid(value) => write!(formatter, "schema invalid: {value}"),
             Self::IntegrityFailure(value) => write!(formatter, "integrity failure: {value}"),
+            // AETHER-DB-BACKUP-ERROR-UX-1A: keep the `open failure:` prefix the
+            // text had before `BackupFailed` existed as its own variant. The
+            // variant is new, but the message a `startup_failed ... error=` line
+            // carries must not change under a reader that already parses it, so
+            // the rendered text stays exactly `open failure: backup failed: ...`.
+            // The structured `backup_diagnostics=` line is what the shell keys
+            // on; this string is for humans and for anything older.
+            Self::BackupFailed(value) => write!(formatter, "open failure: backup failed: {value}"),
             Self::Open(value) => write!(formatter, "open failure: {value}"),
             Self::RecoveryUnresolved { reason } => {
                 write!(formatter, "recovery unresolved: {reason}")
@@ -847,6 +871,119 @@ impl PersistentCore {
         self.store.as_mut()
     }
 
+    /* --------------------------------------------------------------------- */
+    /*  AETHER-LOCAL-IDENTITY: public identity surface                       */
+    /* --------------------------------------------------------------------- */
+    //
+    // The identity tables are the one part of the Store the Host is meant to
+    // reach: the HTTP layer authenticates the local user, and it cannot do that
+    // through the Core Loop. These methods are the whole of that surface --
+    // deliberately a named list, not a `&mut Store`, so the Host cannot start
+    // writing tasks with it by accident.
+    //
+    // Every one of them fails closed when the store is closed: a Host that lost
+    // its store cannot report "nobody is set up", it must report unusable.
+
+    /// The local identity state, for the login page's first decision.
+    pub fn local_identity_state(&self) -> crate::core_loop::persistence::Result<LocalIdentityState> {
+        match self.store.as_ref() {
+            Some(store) => store.local_identity_state(),
+            None => Err(PersistenceError::IdentityUnbound(
+                "the store is closed".to_owned(),
+            )),
+        }
+    }
+
+    /// Create the local user. Refuses when one already exists.
+    pub fn initialize_local_identity(
+        &mut self,
+        display_name: &str,
+        avatar_tone: &str,
+        password_hash: &str,
+        now_ms: i64,
+    ) -> crate::core_loop::persistence::Result<std::result::Result<(), LocalIdentityError>> {
+        match self.store.as_mut() {
+            Some(store) => store.initialize_local_identity(
+                display_name,
+                avatar_tone,
+                password_hash,
+                now_ms,
+            ),
+            None => Err(PersistenceError::IdentityUnbound(
+                "the store is closed".to_owned(),
+            )),
+        }
+    }
+
+    /// The credential row, for verifying a presented password.
+    pub fn local_user_credential_value(&self) -> crate::core_loop::persistence::Result<Option<LocalUserCredential>> {
+        match self.store.as_ref() {
+            Some(store) => store.local_user_credential(),
+            None => Err(PersistenceError::IdentityUnbound(
+                "the store is closed".to_owned(),
+            )),
+        }
+    }
+
+    /// The editable profile row.
+    pub fn local_user_profile(&self) -> crate::core_loop::persistence::Result<Option<LocalUserProfile>> {
+        match self.store.as_ref() {
+            Some(store) => store.local_user_profile(),
+            None => Err(PersistenceError::IdentityUnbound(
+                "the store is closed".to_owned(),
+            )),
+        }
+    }
+
+    /// Replace the password hash and bump the credential generation.
+    pub fn replace_local_password(
+        &mut self,
+        password_hash: &str,
+        now_ms: i64,
+    ) -> crate::core_loop::persistence::Result<std::result::Result<i64, LocalIdentityError>> {
+        match self.store.as_mut() {
+            Some(store) => store.replace_local_password(password_hash, now_ms),
+            None => Err(PersistenceError::IdentityUnbound(
+                "the store is closed".to_owned(),
+            )),
+        }
+    }
+
+    /// Edit the profile without touching the credential.
+    pub fn update_local_profile(
+        &mut self,
+        display_name: &str,
+        avatar_tone: &str,
+        now_ms: i64,
+    ) -> crate::core_loop::persistence::Result<std::result::Result<LocalUserProfile, LocalIdentityError>> {
+        match self.store.as_mut() {
+            Some(store) => store.update_local_profile(display_name, avatar_tone, now_ms),
+            None => Err(PersistenceError::IdentityUnbound(
+                "the store is closed".to_owned(),
+            )),
+        }
+    }
+
+    /// Increment the failed-login counter.
+    pub fn record_failed_login(&mut self, now_ms: i64) -> crate::core_loop::persistence::Result<i64> {
+        match self.store.as_mut() {
+            Some(store) => store.record_failed_login(now_ms),
+            None => Err(PersistenceError::IdentityUnbound(
+                "the store is closed".to_owned(),
+            )),
+        }
+    }
+
+    /// Reset the failed-login counter.
+    pub fn clear_failed_logins(&mut self) -> crate::core_loop::persistence::Result<()> {
+        match self.store.as_mut() {
+            Some(store) => store.clear_failed_logins(),
+            None => Err(PersistenceError::IdentityUnbound(
+                "the store is closed".to_owned(),
+            )),
+        }
+    }
+
     /// Whether the Core still holds a writable Store (business I/O possible).
     pub fn store_is_open(&self) -> bool {
         self.store.is_some()
@@ -1033,6 +1170,398 @@ fn run_startup_agent_run_recovery(runtime: &mut crate::core_loop::RuntimeLoop) {
             report.failures.len()
         );
     }
+    // BATCH-3 (R3): a run that already reached a terminal status still may not
+    // have settled its Task -- the process can die between the run's terminal
+    // commit and the Task write. `recover_unsettled_agent_runs` deliberately only
+    // scans `running`/`verifying`/`paused`, so those pairs are invisible to it.
+    //
+    // This pass closes that gap. It only settles Tasks whose run is *terminal*,
+    // so it can never turn an uncertain execution into a success, and the settle
+    // itself is idempotent.
+    reconcile_orphan_settles(runtime, now_ms);
+    // BATCH-3.1 (H2): the complementary window -- a Task that reached `cancelled`
+    // before its runs were told. Ordered after the settle pass so a run whose
+    // terminal status was already persisted is settled (never re-cancelled).
+    reconcile_cancelled_tasks(runtime, now_ms);
+    // BATCH-4.1 (H1): the last gap -- a run that finished but whose answer never
+    // reached the chat. Ordered last so the terminal runs it reads are the ones
+    // the passes above already settled, and so a run cancelled by the pass above
+    // is delivered as a cancellation rather than as a stale success.
+    reconcile_undelivered_for_runtime(runtime, now_ms);
+}
+
+/// BATCH-4.1 (H1): the delivery-recovery pass, against the runtime's own store.
+fn reconcile_undelivered_for_runtime(
+    runtime: &mut crate::core_loop::RuntimeLoop,
+    now_ms: u64,
+) {
+    let Some(artifact_store) = runtime.artifact_store_handle() else {
+        return;
+    };
+    let Some(store) = runtime.core_mut().store_mut() else {
+        return;
+    };
+    reconcile_undelivered_results(store, artifact_store.as_ref(), now_ms);
+}
+
+/// BATCH-3 (R3): settle Tasks whose AgentRun is already terminal but whose Task
+/// never left a non-terminal status.
+///
+/// Reads every terminal run, then for each Task that is still
+/// `queued`/`running`/`review` settles it from that run's recorded outcome.
+/// Three properties make this safe to run on every startup:
+///
+/// * a Task that is already terminal is skipped, so a repeated pass is a no-op;
+/// * the provenance comes from the run's own stored result, so a restart cannot
+///   manufacture a model claim that the run did not make;
+/// * nothing here re-executes anything -- the run is terminal, so the Provider is
+///   never called again.
+fn reconcile_orphan_settles(runtime: &mut crate::core_loop::RuntimeLoop, now_ms: u64) {
+    let Some(store) = runtime.core_mut().store_mut() else {
+        return;
+    };
+    // Terminal runs, oldest first, with the Task status they would settle.
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    for status in ["completed", "failed", "cancelled"] {
+        let Ok(runs) = store.agent_runs_by_status(status) else {
+            continue;
+        };
+        for run in runs {
+            match store.task_state(&run.task_id) {
+                Ok(Some(state))
+                    if !matches!(
+                        state.status.as_str(),
+                        "completed" | "failed" | "cancelled"
+                    ) =>
+                {
+                    candidates.push((
+                        run.agent_run_id.clone(),
+                        run.task_id.clone(),
+                        run.status.as_str().to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let reconciled = candidates.len();
+    // BATCH-3.1 (H3): the provenance comes from the run's own stored result.
+    //
+    // Batch 3 passed `None` here, which meant a real model run settled after a
+    // restart was recorded on its Task as `simulated` -- the Task then disagreed
+    // with `agent_results` about whether a model answered. That was conservative
+    // but wrong: the evidence had been persisted all along.
+    //
+    // The reconstruction is still evidence-based, not configuration-based: it
+    // reads `agent_results` for *this* run, requires `result_status == complete`
+    // and a recorded `model_id`, and copies the token counts verbatim. A run with
+    // no such row (a failure, a cancellation, or a run that never produced a
+    // result) settles with `None`, which keeps the simulated default. Nothing is
+    // inferred from the configured provider, and no number is invented.
+    // Collect the provenance for every candidate first: the read borrows the
+    // store, the settle borrows the runtime, and the two cannot overlap.
+    let work: Vec<(
+        String,
+        String,
+        aether_domain::TaskStatus,
+        Option<crate::core_loop::execution::DeliveryProvenance>,
+    )> = candidates
+        .into_iter()
+        .map(|(agent_run_id, task_id, run_status)| {
+            let target = match run_status.as_str() {
+                "completed" => aether_domain::TaskStatus::Completed,
+                "failed" => aether_domain::TaskStatus::Failed,
+                _ => aether_domain::TaskStatus::Cancelled,
+            };
+            // Only a `completed` run can have model evidence; a failed or
+            // cancelled one has nothing to claim and must not be dressed up as a
+            // model answer.
+            let delivery = if run_status == "completed" {
+                store
+                    .agent_result_for_run(&agent_run_id)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .and_then(crate::core_loop::provenance_from_stored_result)
+            } else {
+                None
+            };
+            (agent_run_id, task_id, target, delivery)
+        })
+        .collect();
+    for (agent_run_id, task_id, target, delivery) in work {
+        runtime.settle_task_from_agent_run_for(
+            Some(&agent_run_id),
+            &task_id,
+            target,
+            delivery.as_ref(),
+            now_ms,
+        );
+    }
+    eprintln!("task_settle_reconciliation reconciled={reconciled}");
+}
+
+/// BATCH-3.1 (H2): finish a cancellation that a crash interrupted.
+///
+/// Batch 3 writes `RequestCancellation` on every run attached to a Task the
+/// moment that Task commits as `cancelled`. If the process dies between the Task
+/// commit and that write, the database is left in a shape nothing else repairs:
+///
+/// ```text
+/// task_state.status = cancelled
+/// agent_runs.status = running  (or created / ready)
+/// agent_runs.cancel_requested = 0
+/// ```
+///
+/// `recover_unsettled_agent_runs` does not look at it (the run is not
+/// `running`/`verifying`/`paused` in the sense it means), and
+/// `reconcile_orphan_settles` does not either (the run is not terminal). So the
+/// run keeps its slot and the Task looks cancelled while work continues.
+///
+/// This pass closes that window. It is deliberately narrow:
+///
+/// * it only reads Tasks that are `cancelled` and runs that are NOT terminal —
+///   a finished run is never touched, so nothing is resurrected or overwritten;
+/// * it only writes the cancellation *intent*, the same command Batch 3 uses, so
+///   a second startup re-running this is an idempotent no-op
+///   (`cancel_requested` already set -> the command is skipped);
+/// * it never dispatches, never executes, never calls a provider. An in-flight
+///   attempt notices the flag through the existing `observe_agent_cancellation`
+///   path once the loop is running.
+fn reconcile_cancelled_tasks(runtime: &mut crate::core_loop::RuntimeLoop, now_ms: u64) {
+    let Some(store) = runtime.core_mut().store_mut() else {
+        return;
+    };
+    reconcile_cancelled_tasks_on(store, now_ms);
+}
+
+/// The pass itself, over one Store.
+fn reconcile_cancelled_tasks_on(store: &mut crate::core_loop::Store, now_ms: u64) {
+    // Walk the live runs and ask about *their* Tasks, rather than enumerating
+    // cancelled Tasks and asking about their runs. Both directions are correct,
+    // but this one is complete: a Task whose page of cancelled rows happens to be
+    // past the page bound would otherwise be skipped, and the run is what actually
+    // needs repairing.
+    let mut live_runs: Vec<(String, String, u64)> = Vec::new();
+    for status in ["created", "planning", "ready", "running", "verifying", "paused"] {
+        let Ok(runs) = store.agent_runs_by_status(status) else {
+            continue;
+        };
+        for run in runs {
+            if run.cancel_requested {
+                continue;
+            }
+            live_runs.push((run.agent_run_id.clone(), run.task_id.clone(), run.revision));
+        }
+    }
+    if live_runs.is_empty() {
+        return;
+    }
+    // Keep only those whose Task is already cancelled.
+    let cancelled_tasks: Vec<(String, String, u64)> = live_runs
+        .into_iter()
+        .filter(|(_, task_id, _)| {
+            matches!(
+                store.task_state(task_id),
+                Ok(Some(ref state)) if state.status == "cancelled"
+            )
+        })
+        .collect();
+    if cancelled_tasks.is_empty() {
+        return;
+    }
+
+    let mut reissued = 0usize;
+    for (agent_run_id, task_id, revision) in cancelled_tasks {
+        let command = crate::core_loop::agent_run::AgentRunCommand::RequestCancellation {
+            agent_run_id: agent_run_id.clone(),
+            expected_revision: revision,
+            now_ms,
+            provenance_json: agent_provenance_for_recovery(),
+        };
+        match crate::core_loop::agent_run::AgentRunProcessor.execute(store, &command) {
+            Ok(_) => reissued += 1,
+            Err(error) => {
+                // A revision race means someone else already moved it; that is the
+                // outcome we wanted, so it is reported and not retried.
+                eprintln!(
+                    "cancel_recovery_reissued_failed task_id={} agent_run_id={} error={:?}",
+                    task_id, agent_run_id, error
+                );
+            }
+        }
+    }
+    if reissued > 0 {
+        eprintln!("cancel_recovery reissued={reissued}");
+    }
+}
+
+/// Provenance for a recovery-issued cancellation.
+///
+/// A recovery pass is not a model, so this says so rather than borrowing the
+/// attempt's provenance from somewhere else.
+fn agent_provenance_for_recovery() -> String {
+    r#"{"kind":"simulated","provider_id":"aether-core-recovery"}"#.to_owned()
+}
+
+/// BATCH-3.1 test seam: the cancellation-recovery pass over a bare Store.
+#[cfg(test)]
+pub(crate) fn reconcile_cancelled_tasks_on_for_test(
+    store: &mut crate::core_loop::Store,
+    now_ms: u64,
+) {
+    reconcile_cancelled_tasks_on(store, now_ms);
+}
+
+/// BATCH-4.1 (H1): deliver the results a crash left behind.
+///
+/// Batch 4 made a terminal AgentRun write its answer into the chat inside
+/// `finish_agent_attempt`. That call sits *after* the run's terminal commit, so a
+/// process that dies in between leaves a run that is finished and a chat that
+/// never heard about it:
+///
+/// ```text
+/// agent_runs.status   = completed | failed | cancelled
+/// messages (by run)   = absent
+/// ```
+///
+/// Nothing else repairs this: `reconcile_orphan_settles` settles the Task and
+/// `reconcile_cancelled_tasks` reissues cancellations, but neither writes a
+/// message. So the Task reads "completed" and the chat stays empty.
+///
+/// # How it decides
+///
+/// The question "was this delivered?" is answered by the schema, not by a flag:
+/// `messages.agent_run_id` carries `messages_one_delivery_per_run`, so a run has
+/// either exactly one assistant message or none. `delivered_message` reads that.
+///
+/// The text is rebuilt from what the run itself recorded, never invented:
+///
+/// * `completed` -> the row in `agent_results` (its `content`, with the same
+///   truncation prefix the live path applies), or the deterministic template when
+///   the run had no result row;
+/// * `failed` -> the stored `failure_code`;
+/// * `cancelled` -> the cancellation notice.
+///
+/// Nothing here re-executes anything: a terminal run's provider call is over, and
+/// this pass only reads.
+///
+/// # What it refuses to do
+///
+/// A run that was never attached to a conversation has nowhere to go, and a
+/// conversation deleted between the crash and this pass must not be resurrected --
+/// both are skipped. `deliver_run_result` independently re-checks that the run
+/// belongs to the conversation it is asked to write into, so a stale association
+/// is refused rather than honoured.
+fn reconcile_undelivered_results(
+    store: &mut crate::core_loop::Store,
+    artifact_store: &dyn crate::ArtifactStore,
+    now_ms: u64,
+) {
+    use crate::core_loop::conversation::{DeliveryDraft, ArtifactPayload};
+
+    let mut delivered = 0usize;
+    for status in ["completed", "failed", "cancelled"] {
+        let Ok(runs) = store.agent_runs_by_status(status) else {
+            continue;
+        };
+        for run in runs {
+            // Already delivered? Then there is nothing to repair.
+            if matches!(store.delivered_message(&run.agent_run_id), Ok(Some(_))) {
+                continue;
+            }
+            // A run with no chat cannot be delivered into one, and a run whose
+            // conversation was deleted must not bring it back.
+            let Ok(Some((Some(conversation_id), _origin))) =
+                store.agent_run_conversation(&run.agent_run_id)
+            else {
+                continue;
+            };
+            // The conversation itself must still exist. `deliver_run_result`
+            // refuses a missing one, but checking here keeps the skip explicit in
+            // the log instead of surfacing as a delivery error per startup.
+            if !matches!(store.conversation(&conversation_id), Ok(Some(_))) {
+                continue;
+            }
+
+            let (mut content, artifacts): (String, Vec<ArtifactPayload>) = match status {
+                "completed" => match store.agent_result_for_run(&run.agent_run_id) {
+                    Ok(Some(result)) => {
+                        let truncated = result.result_status == "partial";
+                        let body = if truncated {
+                            format!(
+                                "> This answer was cut off at the model's output limit. It is not complete.\n\n{}",
+                                result.content
+                            )
+                        } else {
+                            result.content
+                        };
+                        (body, Vec::new())
+                    }
+                    // A completed run with no stored result still finished; the
+                    // deterministic template is what the live path would have
+                    // written in the same situation.
+                    _ => (
+                        crate::core_loop::deterministic_delivery::deterministic_short_article(
+                            &run.task_id,
+                        )
+                        .content,
+                        Vec::new(),
+                    ),
+                },
+                "failed" => (
+                    format!(
+                        "The agent could not finish this request.\n\nReason: {}",
+                        run.failure_code.as_deref().unwrap_or("unknown")
+                    ),
+                    Vec::new(),
+                ),
+                _ => (
+                    "The agent stopped because the task was cancelled.".to_owned(),
+                    Vec::new(),
+                ),
+            };
+            if content.trim().is_empty() {
+                content = "The agent finished without producing any text.".to_owned();
+            }
+
+            // The same deterministic message id the live path uses, so a later
+            // retry of this pass (or of the live path) lands on the same row.
+            let draft = DeliveryDraft {
+                message_id: format!("msg-run-{}", run.agent_run_id),
+                conversation_id,
+                agent_run_id: run.agent_run_id.clone(),
+                content,
+                artifacts,
+            };
+            match store.deliver_run_result(artifact_store, &draft) {
+                Ok(_) => delivered += 1,
+                Err(error) => {
+                    eprintln!(
+                        "undelivered_result_reconcile_failed agent_run_id={} error={error}",
+                        run.agent_run_id
+                    );
+                }
+            }
+        }
+    }
+    let _ = now_ms;
+    if delivered > 0 {
+        eprintln!("undelivered_result_reconciliation delivered={delivered}");
+    }
+}
+
+/// BATCH-4.1 test seam: the delivery-recovery pass over a bare Store.
+#[cfg(test)]
+pub(crate) fn reconcile_undelivered_results_for_test(
+    store: &mut crate::core_loop::Store,
+    artifact_store: &dyn crate::ArtifactStore,
+    now_ms: u64,
+) {
+    reconcile_undelivered_results(store, artifact_store, now_ms);
 }
 
 pub fn start_admitted_runtime(

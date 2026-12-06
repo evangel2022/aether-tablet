@@ -22,6 +22,10 @@ interface DesktopContextValue {
 const DesktopContext = createContext<DesktopContextValue | null>(null);
 
 export function DesktopProvider({ children }: { children: ReactNode }) {
+  // The app opens on Home.
+  //
+  // There is no persisted page selection to migrate: this value is plain
+  // component state and is never written to storage, so every launch starts here.
   const [page, setPage] = useState<PageId>('home');
   const [overlay, setOverlay] = useState<OverlayId | null>(null);
 

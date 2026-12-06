@@ -21,6 +21,14 @@ export interface NavigationItem {
   icon: LucideIcon;
 }
 
+/**
+ * The navigation rail.
+ *
+ * Every page of the desktop shell is listed, in the order it has always had.
+ * Some of them are backed by the Rust Core (Chat, Tasks, Assistant, Agents,
+ * Settings, and the recent-tasks card on Home); the rest are seeded surfaces,
+ * and each one says so on the page itself rather than being hidden from here.
+ */
 export const NAVIGATION: NavigationItem[] = [
   {
     id: 'home',
@@ -76,7 +84,7 @@ export const NAVIGATION: NavigationItem[] = [
   {
     id: 'memory',
     label: localized('记忆', 'Memory'),
-    description: localized('由你掌控的上下文', 'Context you control'),
+    description: localized('由你掌握的上下文', 'Context you control'),
     icon: Brain,
   },
   {

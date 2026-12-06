@@ -1,6 +1,14 @@
 /** Copy for the Files workspace: page header, sidebar, toolbar, list, grid and preview. */
 const files = {
   // Page header
+  'files.artifacts.title': 'Files Aether produced',
+  'files.artifacts.description': 'Real artifacts from your conversations, ready to download',
+  'files.artifacts.loading': 'Reading…',
+  'files.artifacts.empty': 'No artifacts yet. Ask Aether for a file in Chat and it will appear here.',
+  'files.artifacts.unavailable': 'Could not read the artifact list — the Core is unavailable.',
+  'files.artifacts.downloadFailed': 'Download failed.',
+  'files.artifacts.untitled': 'Untitled conversation',
+  'files.artifacts.download': 'Download {name}',
   'files.eyebrow': 'Your workspace',
   'files.title': 'Files',
   'files.description':

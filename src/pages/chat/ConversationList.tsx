@@ -6,7 +6,7 @@
  * dialog in front of it would be a step that buys nothing.
  */
 
-import { MessageSquarePlus } from 'lucide-react';
+import { MessageSquarePlus, Trash2 } from 'lucide-react';
 
 import { useI18n } from '@/i18n';
 import { cn } from '@/lib/cn';
@@ -28,12 +28,15 @@ export function ConversationList({
   loading,
   onSelect,
   onCreate,
+  onDelete,
 }: {
   conversations: ConversationSnapshot[] | null;
   activeId: string | null;
   loading: boolean;
   onSelect: (conversationId: string) => void;
   onCreate: () => void;
+  /** Ask to delete one conversation. Omitted by a caller with no delete surface. */
+  onDelete?: (conversation: ConversationSnapshot) => void;
 }) {
   const { t } = useI18n();
 
@@ -71,22 +74,38 @@ export function ConversationList({
         {conversations?.map((conversation) => {
           const active = conversation.conversation_id === activeId;
           return (
-            <button
-              key={conversation.conversation_id}
-              type="button"
-              data-testid="chat-conversation-item"
-              data-conversation-id={conversation.conversation_id}
-              data-active={active}
-              onClick={() => onSelect(conversation.conversation_id)}
-              className={cn(
-                'mb-1 block w-full truncate rounded-[12px] px-2.5 py-2 text-left text-[11px] transition-colors',
-                active
-                  ? 'bg-accent/12 font-medium text-ink'
-                  : 'text-muted hover:bg-surface/70 hover:text-ink',
-              )}
-            >
-              {conversationLabel(conversation, t('chat.untitled'))}
-            </button>
+            // The delete control sits beside the row rather than inside it: a
+            // button nested in a button is invalid markup, and a destructive
+            // action should never share the click target that opens the chat.
+            <div key={conversation.conversation_id} className="group/item mb-1 flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="chat-conversation-item"
+                data-conversation-id={conversation.conversation_id}
+                data-active={active}
+                onClick={() => onSelect(conversation.conversation_id)}
+                className={cn(
+                  'min-w-0 flex-1 truncate rounded-[12px] px-2.5 py-2 text-left text-[11px] transition-colors',
+                  active
+                    ? 'bg-accent/12 font-medium text-ink'
+                    : 'text-muted hover:bg-surface/70 hover:text-ink',
+                )}
+              >
+                {conversationLabel(conversation, t('chat.untitled'))}
+              </button>
+              {onDelete ? (
+                <button
+                  type="button"
+                  data-testid={`chat-conversation-delete-${conversation.conversation_id}`}
+                  aria-label={`${t('chat.delete.action')}: ${conversationLabel(conversation, t('chat.untitled'))}`}
+                  title={t('chat.delete.action')}
+                  onClick={() => onDelete(conversation)}
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted opacity-0 transition hover:bg-danger/10 hover:text-danger focus-visible:opacity-100 group-hover/item:opacity-100"
+                >
+                  <Trash2 className="size-3" strokeWidth={1.8} aria-hidden />
+                </button>
+              ) : null}
+            </div>
           );
         })}
       </div>

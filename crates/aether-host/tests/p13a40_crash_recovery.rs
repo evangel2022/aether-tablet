@@ -28,7 +28,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_core::persistent_core::{start_application_runtime, PersistentCore};
-use aether_host::http_host::{start_http_host, RunningHttpHost};
+use aether_host::http_host::{start_http_host_with_identity, RunningHttpHost};
 use aether_platform_windows::WindowsPlatform;
 use rusqlite::{Connection, OpenFlags};
 

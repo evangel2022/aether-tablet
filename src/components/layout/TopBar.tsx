@@ -18,7 +18,7 @@ import { formatClock, formatMenuDate } from '@/lib/format';
 import { commandShortcut } from '@/lib/platform';
 import { useDemoData } from '@/state/demo-data';
 import { useDesktop } from '@/state/desktop';
-import { useSettings } from '@/state/settings';
+import { DEFAULT_AVATAR_TONE, useSettings } from '@/state/settings';
 
 function TopBarIconButton({
   label,
@@ -58,7 +58,7 @@ function TopBarIconButton({
 export function TopBar() {
   const { page, navigate, overlay, toggleOverlay } = useDesktop();
   const { unreadCount } = useDemoData();
-  const { settings } = useSettings();
+  const { settings, profile } = useSettings();
   const { locale, t, tr } = useI18n();
   const [now, setNow] = useState(() => new Date());
 
@@ -85,9 +85,6 @@ export function TopBar() {
         <span className="hidden items-center gap-1.5 text-[11px] font-medium text-topbar-muted sm:flex">
           <span className="size-1 rounded-full bg-accent/75" aria-hidden />
           {activePage ? tr(activePage.label) : t('shell.aetherHomeAria')}
-        </span>
-        <span className="hidden rounded-full border border-line/10 bg-white/15 px-2 py-[2px] text-[9px] font-medium uppercase tracking-[0.12em] text-topbar-muted lg:inline-block">
-          {t('shell.prototype')}
         </span>
       </div>
 
@@ -164,9 +161,11 @@ export function TopBar() {
           )}
         >
           <Avatar
-            name={t('shell.profile.name')}
+            // USER-002: the profile is the only source of identity. Before one
+            // exists this shows the neutral placeholder, never a made-up name.
+            name={profile?.displayName ?? t('settings.profile.unnamed')}
             size="sm"
-            tone="slate"
+            tone={profile?.avatarTone ?? DEFAULT_AVATAR_TONE}
             status="online"
           />
         </button>

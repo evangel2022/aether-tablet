@@ -81,6 +81,71 @@ fn seed_task(store: &mut Store, task_id: &str, status: &str) -> TaskState {
     task
 }
 
+/// Insert one AgentRun row through the real AgentRun command path.
+///
+/// Runs through the processor rather than hand-written SQL so the row satisfies
+/// every v6 CHECK constraint and carries the same shape production produces.
+fn seed_run(store: &mut Store, task_id: &str, run_id: &str, status: &str) {
+    use crate::core_loop::agent_run::{AgentRunCommand, AgentRunProcessor};
+    AgentRunProcessor
+        .execute(
+            store,
+            &AgentRunCommand::Create {
+                agent_run_id: run_id.to_owned(),
+                task_id: task_id.to_owned(),
+                metadata_json: "{}".to_owned(),
+                now_ms: 2_000,
+                provenance_json:
+                    r#"{"kind":"simulated","provider_id":"aether.core.test"}"#.to_owned(),
+            },
+        )
+        .expect("seed agent run");
+    // `Create` always starts at `created`; a test that needs another status walks
+    // the real transition path.
+    if status != "created" {
+        let targets: &[&str] = match status {
+            "planning" => &["planning"],
+            "ready" => &["planning", "ready"],
+            "running" => &["planning", "ready", "running"],
+            "completed" => &["planning", "ready", "running", "verifying", "completed"],
+            "failed" => &["planning", "failed"],
+            "cancelled" => &["planning", "cancelled"],
+            other => panic!("unsupported run status {other}"),
+        };
+        for target in targets {
+            let revision = store
+                .agent_run(run_id)
+                .expect("read run")
+                .expect("run exists")
+                .revision;
+            AgentRunProcessor
+                .execute(
+                    store,
+                    &AgentRunCommand::Transition(
+                        crate::core_loop::agent_run::AgentRunTransition {
+                            agent_run_id: run_id.to_owned(),
+                            expected_revision: revision,
+                            target: aether_agent::AgentRunStatus::parse(target)
+                                .expect("known status"),
+                            failure_code: (*target == "failed")
+                                .then(|| "seed.failed".to_owned()),
+                            cancel_requested: *target == "cancelled",
+                            now_ms: 3_000,
+                            provenance_json:
+                                r#"{"kind":"simulated","provider_id":"aether.core.test"}"#
+                                    .to_owned(),
+                            attempt:
+                                crate::core_loop::agent_run::AttemptDirective::Preserve,
+                            result_json: None,
+                            recovery_state: None,
+                        },
+                    ),
+                )
+                .expect("seed run transition");
+        }
+    }
+}
+
 /// Pull the report counters out of a stored delete response.
 fn decode_report(raw: &str) -> TaskDeleteReport {
     let value: serde_json::Value = serde_json::from_str(raw).expect("delete response json");
@@ -223,26 +288,50 @@ fn a_failed_task_is_deleted() {
     assert!(!task_exists(&store, "t-fail"));
 }
 
+// BATCH-3 (R1): a `queued` Task with no executing AgentRun is now deletable.
+//
+// This was `a_queued_task_is_refused`. A `queued` Task that never had a run --
+// or whose run is still `created` -- has nothing in flight, so refusing the
+// delete stranded it forever. A `queued` Task WITH an active run is still
+// refused; that case is covered by `a_queued_task_with_an_active_run_is_refused`.
 #[test]
-fn a_queued_task_is_refused() {
+fn a_queued_task_without_a_run_is_deletable() {
     let (mut store, _path) = open_store("queued");
     let task = seed_task(&mut store, "t-queued", "queued");
-    let result = run_delete(
+    run_delete(
         &mut store,
         &delete_request("t-queued", "k1"),
         "t-queued",
         TEST_REQUEST_ID,
         task.revision,
         5_000,
+    )
+    .expect("a queued Task with no run must be deletable");
+    assert!(!task_exists(&store, "t-queued"), "the Task was removed");
+}
+
+/// A `queued` Task that owns an executing AgentRun is still refused: deleting it
+/// would be a way to skip cancellation.
+#[test]
+fn a_queued_task_with_an_active_run_is_refused() {
+    let (mut store, _path) = open_store("queued-active");
+    let task = seed_task(&mut store, "t-qa", "queued");
+    // BATCH-3: a `created` run is NOT "executing" -- it waits for a client to
+    // submit it. The status that blocks a delete is one the runtime owns.
+    seed_run(&mut store, "t-qa", "run-qa", "running");
+    let result = run_delete(
+        &mut store,
+        &delete_request("t-qa", "k1"),
+        "t-qa",
+        TEST_REQUEST_ID,
+        task.revision,
+        5_000,
     );
-    match result {
-        Err(PersistenceError::InvalidArgument(message)) => {
-            assert!(message.contains("not terminal"), "{message}");
-            assert!(message.contains("queued"), "{message}");
-        }
-        other => panic!("expected InvalidArgument, got {other:?}"),
-    }
-    assert!(task_exists(&store, "t-queued"), "nothing was removed");
+    assert!(
+        result.is_err(),
+        "a queued Task with an active run must be refused: {result:?}"
+    );
+    assert!(task_exists(&store, "t-qa"), "nothing was removed");
 }
 
 #[test]
@@ -427,7 +516,8 @@ fn the_same_key_with_a_different_payload_is_a_conflict() {
 #[test]
 fn a_failed_delete_leaves_no_idempotency_record() {
     let (mut store, _path) = open_store("no-record");
-    let task = seed_task(&mut store, "t-nr", "queued");
+    // A `running` Task is still refused, which is the failure this test needs.
+    let task = seed_task(&mut store, "t-nr", "running");
     let request = delete_request("t-nr", "k-nr");
     assert!(run_delete(
         &mut store,

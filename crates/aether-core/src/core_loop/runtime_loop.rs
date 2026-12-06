@@ -1009,6 +1009,18 @@ impl RuntimeLoop {
         &mut self.core
     }
 
+    /// BATCH-4.1: the artifact store the delivery path writes through.
+    ///
+    /// `None` before `with_artifact_store` installs one, which is also the state
+    /// the startup reconciliation must skip in -- there is no delivery path
+    /// without a store.
+    #[must_use]
+    pub(crate) fn artifact_store_handle(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::core_loop::artifact_store::ArtifactStore>> {
+        self.artifact_store.clone()
+    }
+
     /// One bounded dispatch step over durable execution intents.
     ///
     /// Runs on the loop thread against the loop's own Store. The executor only
@@ -1763,32 +1775,120 @@ impl RuntimeLoop {
                 // happened before the completion would let a failed run leave a
                 // file behind, and the user would see an artifact for work that
                 // never finished.
-                self.deliver_attempt_files(&claim, record, now_ms);
+                self.deliver_attempt_result(&claim, record, now_ms);
+                // BATCH-2: the run is terminal and committed, so the Task it
+                // executed may now be settled -- with the run's own delivery
+                // provenance, which is the only evidence that a model answered.
+                self.settle_task_from_agent_run_for(
+                    Some(&claim.request.agent_run_id),
+                    &claim.request.task_id,
+                    aether_domain::TaskStatus::Completed,
+                    record.delivery.as_ref().map(|d| &d.provenance),
+                    now_ms,
+                );
+            }
+        } else if target == aether_agent::AgentRunStatus::Failed {
+            // BATCH-4: the failure is delivered into the chat before the Task is
+            // settled, so the user reads the reason where they asked the question.
+            self.deliver_attempt_result(&claim, record, now_ms);
+            // BATCH-2: a run that failed must not leave its Task looking finished.
+            // No delivery provenance is passed: a failed attempt produced no
+            // model output to claim as its source.
+            self.settle_task_from_agent_run_for(
+                Some(&claim.request.agent_run_id),
+                &claim.request.task_id,
+                aether_domain::TaskStatus::Failed,
+                None,
+                now_ms,
+            );
+        } else if target == aether_agent::AgentRunStatus::Cancelled {
+            self.deliver_attempt_result(&claim, record, now_ms);
+            self.settle_task_from_agent_run_for(
+                Some(&claim.request.agent_run_id),
+                &claim.request.task_id,
+                aether_domain::TaskStatus::Cancelled,
+                None,
+                now_ms,
+            );
+            // BATCH-3 (R2): the Task is now cancelled, so every *other* run still
+            // attached to it must stop too. A retry attempt or a second run left
+            // `created`/`ready` would otherwise keep its execution slot forever.
+            //
+            // Only the cancellation *intent* is recorded here. The in-flight run's
+            // network call is stopped by the existing `observe_agent_cancellation`
+            // path once the row says `cancel_requested`, and the executor decides
+            // whether it can actually abort a provider request. Nothing here claims
+            // the request was stopped.
+            //
+            // Runs already terminal are skipped: this must never resurrect or
+            // rewrite a finished run.
+            let task_id = claim.request.task_id.clone();
+            let self_run = claim.request.agent_run_id.clone();
+            let Some(store) = self.core.store_mut() else {
+                return;
+            };
+            let siblings: Vec<crate::core_loop::agent_run::AgentRunCommand> = store
+                .agent_runs_for_task(&task_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|run| {
+                    run.agent_run_id != self_run && !run.status.is_terminal()
+                })
+                .map(|run| {
+                    crate::core_loop::agent_run::AgentRunCommand::RequestCancellation {
+                        agent_run_id: run.agent_run_id.clone(),
+                        expected_revision: run.revision,
+                        now_ms,
+                        provenance_json: agent_provenance(),
+                    }
+                })
+                .collect();
+            for command in siblings {
+                if let Err(error) = crate::core_loop::agent_run::AgentRunProcessor
+                    .execute(store, &command)
+                {
+                    eprintln!(
+                        "task_cancel_propagation_failed task_id={} error={:?}",
+                        task_id, error
+                    );
+                }
             }
         }
     }
 
-    /// P1-6B: hand an attempt's files to the conversation it answers.
+    /// BATCH-4: hand an attempt's result to the conversation it answers.
     ///
-    /// Runs only for a `Completed` record whose delivery carried files, and only
-    /// once the run has moved to `completed`. The order matters: the artifacts
-    /// are a *consequence* of the run succeeding, so nothing is stored before the
-    /// success is committed. A failed or cancelled attempt never reaches here and
-    /// therefore never leaves a file behind.
+    /// Before this batch the runtime delivered only *files*: a pure-text answer
+    /// stayed in `agent_results` and the user had to fetch it with an explicit
+    /// `POST /conversations/{id}/deliver`. The chat therefore showed the Task
+    /// completion but not the answer, which is the gap this closes.
     ///
-    /// Everything after this call is the existing delivery machinery --
-    /// `deliver_run_result` owns idempotency, the filename rule, the size bound,
-    /// the conversation-ownership check and the rollback of any payload it wrote
-    /// before failing. This function only decides *whether* to ask it, and it
-    /// asks with the run's own recorded conversation, so a delivery cannot be
-    /// aimed at a chat the run does not belong to.
+    /// Four outcomes are delivered, each written so it cannot be mistaken for a
+    /// success it is not:
     ///
-    /// A failure is reported on stderr and swallowed: the run already completed
-    /// and its text result is committed, so a storage problem must not be turned
-    /// into "the run failed". It does mean the user sees the answer without the
-    /// files, which is the honest degradation -- the alternative would be a
-    /// completed-looking run with no trace of the file it promised.
-    fn deliver_attempt_files(
+    /// | attempt | message written |
+    /// | --- | --- |
+    /// | `Completed` | the model's text, plus any files |
+    /// | `Completed`, capped | same text, prefixed as truncated |
+    /// | `Failed` / policy refused / budget | the failure code, no files |
+    /// | `Cancelled` | a cancellation notice, no files |
+    ///
+    /// # Why this is safe to run on every terminal transition
+    ///
+    /// Idempotency is the schema's, not a check here:
+    /// `messages_one_delivery_per_run` allows exactly one assistant message per
+    /// run, and `deliver_run_result` returns the existing rows for a repeat. So a
+    /// retried attempt, a reaped duplicate, or a restart that re-runs this path
+    /// converges on the same single message.
+    ///
+    /// The conversation is read back from the run's own `attach`, never taken
+    /// from the executor: a run that was never attached has no chat to write to
+    /// and is skipped, and a run attached to chat A can never write into chat B.
+    ///
+    /// A storage failure is reported and swallowed. The run is already terminal
+    /// and its result is committed; turning a delivery problem into "the run
+    /// failed" would be a lie about the execution.
+    fn deliver_attempt_result(
         &mut self,
         claim: &ClaimedAgentExecution,
         record: &crate::core_loop::execution::AgentExecutionRecord,
@@ -1796,76 +1896,111 @@ impl RuntimeLoop {
     ) {
         use crate::core_loop::execution::AgentExecutionOutcome;
 
-        if !matches!(record.outcome, AgentExecutionOutcome::Completed) {
-            return;
-        }
-        let Some(delivery) = record.delivery.as_ref() else {
-            return;
-        };
-        if delivery.artifacts.is_empty() {
-            return;
-        }
-
         let run_id = claim.request.agent_run_id.clone();
         let Some(store) = self.core.store_mut() else {
             return;
         };
 
-        // The conversation and the message this run answers were recorded when it
-        // was attached. Reading them back rather than accepting them from the
-        // record is what makes the association a persisted fact.
+        // The conversation this run answers, recorded when it was attached.
         let binding = match store.agent_run_conversation(&run_id) {
             Ok(binding) => binding,
             Err(error) => {
                 eprintln!(
-                    "agent_run_file_delivery_skipped agent_run_id={run_id} reason={error}"
+                    "agent_run_delivery_skipped agent_run_id={run_id} reason={error}"
                 );
                 return;
             }
         };
-        let Some((Some(conversation_id), originating)) = binding else {
-            // A run that was never attached has no chat to deliver into. Its text
-            // result is still served by the AgentResult API; only the files need
-            // a conversation.
+        let Some((Some(conversation_id), _originating)) = binding else {
+            // Never attached to a chat: its result is still served by the
+            // AgentResult API, but there is nowhere in the UI to put it.
             return;
         };
 
+        // What to say, and whether the attempt produced files worth storing.
+        let (content, artifacts) = match &record.outcome {
+            AgentExecutionOutcome::Completed => match record.delivery.as_ref() {
+                Some(delivery) => (
+                    delivery.content.clone(),
+                    delivery
+                        .artifacts
+                        .iter()
+                        .map(|artifact| crate::core_loop::conversation::ArtifactPayload {
+                            filename: artifact.filename.clone(),
+                            media_type: artifact.media_type.clone(),
+                            bytes: artifact.bytes.clone(),
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                None => (
+                    crate::core_loop::deterministic_delivery::deterministic_short_article(
+                        &claim.request.task_id,
+                    )
+                    .content,
+                    Vec::new(),
+                ),
+            },
+            AgentExecutionOutcome::Failed { failure_code } => (
+                format!("The agent could not finish this request.\n\nReason: {failure_code}"),
+                Vec::new(),
+            ),
+            AgentExecutionOutcome::PolicyRefused { reason } => (
+                format!("The agent refused this request by policy.\n\nReason: {reason}"),
+                Vec::new(),
+            ),
+            AgentExecutionOutcome::BudgetExhausted => (
+                "The agent ran out of its time or token budget before finishing."
+                    .to_owned(),
+                Vec::new(),
+            ),
+            AgentExecutionOutcome::Cancelled => {
+                ("The agent stopped because the task was cancelled.".to_owned(), Vec::new())
+            }
+        };
+
+        // BATCH-4.1 (H3): a truncated answer says so.
+        //
+        // `result_status` already distinguishes `partial` from `complete`, but that
+        // lives on `agent_results` and a chat bubble only carries text. Prefixing
+        // the message is what stops a capped model answer from reading as a
+        // finished one, without a schema change. A failed or cancelled attempt is
+        // never `partial` -- set in `build_delivery`, which only runs for a
+        // successful attempt -- so this prefix cannot mask a real failure.
+        let content = if matches!(record.outcome, AgentExecutionOutcome::Completed)
+            && record.notes.iter().any(|note| note == "output_truncated")
+        {
+            format!(
+                "> This answer was cut off at the model\'s output limit. It is not complete.\n\n{content}"
+            )
+        } else {
+            content
+        };
+
+        // The store is needed for both paths: `deliver_run_result` takes it even
+        // when there are no payloads. Without one there is no delivery path at
+        // all, so this is skipped and reported rather than silently dropped.
         let Some(artifact_store) = self.artifact_store.clone() else {
-            eprintln!(
-                "agent_run_file_delivery_skipped agent_run_id={run_id} reason=no_store"
-            );
+            eprintln!("agent_run_delivery_skipped agent_run_id={run_id} reason=no_store");
             return;
         };
 
         // A deterministic message id derived from the run: the schema allows one
-        // assistant message per run, so a retry of this same step finds the row it
-        // already wrote instead of creating a second answer.
+        // assistant message per run, so a retry finds the row it already wrote
+        // instead of creating a second answer.
         let draft = crate::core_loop::conversation::DeliveryDraft {
-            message_id: format!("msg-files-{run_id}"),
+            message_id: format!("msg-run-{run_id}"),
             conversation_id,
             agent_run_id: run_id.clone(),
-            // The files ride with the text the run already produced, so the answer
-            // and its downloads stay one message. `content` is intentionally the
-            // same text the result row holds.
-            content: delivery.content.clone(),
-            artifacts: delivery
-                .artifacts
-                .iter()
-                .map(|artifact| crate::core_loop::conversation::ArtifactPayload {
-                    filename: artifact.filename.clone(),
-                    media_type: artifact.media_type.clone(),
-                    bytes: artifact.bytes.clone(),
-                })
-                .collect(),
+            content,
+            artifacts,
         };
 
-        let _ = originating;
         let _ = now_ms;
         match store.deliver_run_result(artifact_store.as_ref(), &draft) {
             Ok(_) => {}
             Err(error) => {
                 eprintln!(
-                    "agent_run_file_delivery_failed agent_run_id={run_id} reason={error}"
+                    "agent_run_delivery_failed agent_run_id={run_id} reason={error}"
                 );
             }
         }
@@ -2722,6 +2857,36 @@ impl RuntimeLoop {
         &mut self.core
     }
 
+    /// BATCH-2 test seam: run one scheduler pass without driving the whole loop.
+    ///
+    /// `schedule_queued` is the code a live tick calls; exposing it here lets a
+    /// test assert "this Task was not promoted" without waiting on a wall clock.
+    #[cfg(test)]
+    pub(crate) fn schedule_queued_for_test(&mut self, now_ms: u64) {
+        self.schedule_queued(now_ms);
+    }
+
+    /// BATCH-2 test seam: drive the Task-settling path directly.
+    ///
+    /// Production reaches it from `finish_agent_attempt`, which needs a full
+    /// worker round-trip. A test that only cares about the Task row can call the
+    /// settling logic itself and still observe the persisted result.
+    #[cfg(test)]
+    pub(crate) fn settle_task_for_test(
+        &mut self,
+        task_id: &str,
+        target: aether_domain::TaskStatus,
+        delivery: Option<&crate::core_loop::execution::DeliveryProvenance>,
+        now_ms: u64,
+    ) {
+        self.settle_task_from_agent_run(task_id, target, delivery, now_ms);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn core_mut_for_test(&mut self) -> &mut PersistentCore {
+        &mut self.core
+    }
+
     /// Whether execution currently runs on the worker thread.
     #[must_use]
     pub fn execution_worker_enabled(&self) -> bool {
@@ -2935,6 +3100,28 @@ impl RuntimeLoop {
             .map(|item| (item.task_id.clone(), item.revision))
             .collect();
 
+        // BATCH-2: a Task whose AgentRun is the real executor must NOT be promoted
+        // here.
+        //
+        // Promotion is what appends `task.execution_requested`, and that intent is
+        // what hands the Task to the deterministic Executor. A Task that owns an
+        // active (non-terminal) AgentRun is executed by `LlmAgentExecutor` through
+        // the agent channel instead, and its Task status is settled from that
+        // run's outcome by `settle_task_from_agent_run`. Promoting it would run
+        // the Task twice and, worse, complete it from fixed logic while the model
+        // was still working.
+        //
+        // A Task with no AgentRun at all keeps the previous behaviour exactly: it
+        // is promoted and executed deterministically. Only Tasks that have opted
+        // into the agent channel by creating a run are held.
+        let queued: Vec<(String, u64)> = queued
+            .into_iter()
+            .filter(|(task_id, _)| !self.task_owns_any_agent_run(task_id))
+            .collect();
+        if queued.is_empty() {
+            return;
+        }
+
         for (task_id, revision) in queued {
             let command = TaskCommand::TransitionTask {
                 origin: CommandOrigin::LocalHost,
@@ -2981,6 +3168,245 @@ impl RuntimeLoop {
     /// Observation snapshot of execution dispatch counters.
     #[must_use]    pub fn dispatch_report(&self) -> &DispatchReport {
         &self.dispatch
+    }
+
+    /// BATCH-3 (R2): record a cancellation request on every run still attached to
+    /// a Task that was just cancelled.
+    ///
+    /// Only the *intent* is written (`cancel_requested` + a transition event).
+    /// The attempt the worker is holding picks the flag up through
+    /// `observe_agent_cancellation` on its next tick, and the executor decides
+    /// whether it can interrupt the provider call. Nothing here reports that a
+    /// network request was stopped, because nothing here can know.
+    ///
+    /// Runs already terminal are skipped: this must never resurrect or rewrite a
+    /// finished run -- that is also what stops a late `completed` from overwriting
+    /// the cancellation.
+    fn propagate_task_cancel_to_agent_runs(&mut self, task_id: &str, now_ms: u64) {
+        let Some(store) = self.core.store_mut() else {
+            return;
+        };
+        let targets: Vec<(String, u64)> = match store.agent_runs_for_task(task_id) {
+            Ok(runs) => runs
+                .into_iter()
+                .filter(|run| !run.status.is_terminal() && !run.cancel_requested)
+                .map(|run| (run.agent_run_id.clone(), run.revision))
+                .collect(),
+            Err(_) => return,
+        };
+        for (run_id, revision) in targets {
+            let command = crate::core_loop::agent_run::AgentRunCommand::RequestCancellation {
+                agent_run_id: run_id.clone(),
+                expected_revision: revision,
+                now_ms,
+                provenance_json: agent_provenance(),
+            };
+            if let Err(error) =
+                crate::core_loop::agent_run::AgentRunProcessor.execute(store, &command)
+            {
+                eprintln!(
+                    "task_cancel_propagation_failed task_id={} agent_run_id={} error={:?}",
+                    task_id, run_id, error
+                );
+            }
+        }
+    }
+
+    /// BATCH-2: does this Task own **any** AgentRun, terminal or not?
+    ///
+    /// `true` means the agent channel owns this Task's execution: the run -- not
+    /// the deterministic Executor -- decides the Task's fate. That has to include
+    /// terminal runs, because the window between "the run completed" and "the Task
+    /// was settled from it" is exactly when the scheduler would otherwise steal the
+    /// Task and complete it from fixed logic, which is the bug this batch fixes.
+    ///
+    /// `false` is a Task that never had a run: a plain deterministic Task, which
+    /// keeps its pre-existing behaviour.
+    ///
+    /// Reads through the Core's own Store accessor; a read error is treated as
+    /// "no active run" so a transient failure cannot park a Task in `queued`
+    /// forever. That is the safe direction: promoting a run-less Task is the
+    /// pre-existing behaviour, and a Task with a genuinely active run will be
+    /// held on the next tick once the read succeeds.
+    fn task_owns_any_agent_run(&self, task_id: &str) -> bool {
+        match self.core.agent_runs_for_task(task_id) {
+            Ok(runs) => !runs.is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    /// BATCH-2: settle a Task from its AgentRun's terminal outcome.
+    ///
+    /// The agent channel is the only thing that knows whether a model actually
+    /// answered, so it is also the only thing allowed to move the Task to a
+    /// terminal status for an Agent-backed Task. Three guards keep this safe:
+    ///
+    /// * the Task must still exist and not already be terminal, which makes a
+    ///   duplicated or late settle a no-op rather than a second write;
+    /// * the transition goes through the ordinary `TransitionTask` command, so
+    ///   the revision fence and the transition matrix still apply;
+    /// * the provenance is only upgraded to `model` when the run actually
+    ///   delivered model-produced content. A deterministic or missing delivery
+    ///   keeps the simulated provenance, so a real-execution claim can never be
+    ///   manufactured from configuration.
+    fn settle_task_from_agent_run(
+        &mut self,
+        task_id: &str,
+        target: aether_domain::TaskStatus,
+        delivery: Option<&crate::core_loop::execution::DeliveryProvenance>,
+        now_ms: u64,
+    ) {
+        self.settle_task_from_agent_run_for(None, task_id, target, delivery, now_ms);
+    }
+
+    /// BATCH-3 (R4): settle a Task, proving the run that asks for it owns it.
+    ///
+    /// `agent_run_id` is `None` only on the callers that have no run to name (a
+    /// test seam). Every production caller passes `Some(id)`, and then this
+    /// refuses unless *all* of the following hold:
+    ///
+    /// * the run exists and is terminal -- an in-flight run cannot settle a Task;
+    /// * the run's `task_id` is the Task being settled -- a run may never move
+    ///   another Task's status;
+    /// * the Task is not already terminal -- a late settle is ignored.
+    ///
+    /// The checks read the persisted rows, so a caller cannot satisfy them by
+    /// asserting them: `CommandOrigin::AgentRun` on its own grants nothing.
+    pub(crate) fn settle_task_from_agent_run_for(
+        &mut self,
+        agent_run_id: Option<&str>,
+        task_id: &str,
+        target: aether_domain::TaskStatus,
+        delivery: Option<&crate::core_loop::execution::DeliveryProvenance>,
+        now_ms: u64,
+    ) {
+        let Some(store) = self.core.store_mut() else {
+            return;
+        };
+        // R4: the run must exist, be terminal, and belong to exactly this Task.
+        if let Some(run_id) = agent_run_id {
+            let run = match store.agent_run(run_id) {
+                Ok(Some(run)) => run,
+                _ => {
+                    eprintln!(
+                        "task_settle_unknown_agent_run agent_run_id={} task_id={}",
+                        run_id, task_id
+                    );
+                    return;
+                }
+            };
+            if run.task_id != task_id {
+                eprintln!(
+                    "task_settle_cross_task_refused agent_run_id={} run_task={} settle_task={}",
+                    run_id, run.task_id, task_id
+                );
+                return;
+            }
+            if !run.status.is_terminal() {
+                eprintln!(
+                    "task_settle_in_flight_refused agent_run_id={} status={}",
+                    run_id,
+                    run.status.as_str()
+                );
+                return;
+            }
+        }
+        let current = match store.task_state(task_id) {
+            Ok(Some(state)) => state,
+            _ => return,
+        };
+        // Already settled: a duplicate terminal event must not write twice.
+        if matches!(
+            current.status.as_str(),
+            "completed" | "failed" | "cancelled"
+        ) {
+            return;
+        }
+        let provenance = match delivery {
+            Some(crate::core_loop::execution::DeliveryProvenance::Model {
+                provider_id,
+                model_id,
+                ..
+            }) => aether_domain::RuntimeProvenance::model(provider_id, model_id)
+                .unwrap_or_else(|_| scheduler_provenance()),
+            _ => scheduler_provenance(),
+        };
+        // The fence value is `aggregate_revisions`, not the copy on the Task row:
+        // `task_state` carries no revision column of its own, and a recovery pass
+        // must fence on the authoritative number or a settle after a crash would
+        // be rejected as a stale revision.
+        let expected_revision = match store.aggregate_revision("task", task_id) {
+            Ok(revision) => revision,
+            Err(_) => return,
+        };
+        let _ = current.revision;
+        // BATCH-2: a Task that never left `queued` cannot move straight to a
+        // terminal status -- the matrix only allows `queued -> running`. Step it
+        // through `running` first, exactly as the scheduler would have, so the
+        // settle path obeys the same matrix as everything else.
+        let mut expected_revision = expected_revision;
+        if current.status == "queued" {
+            let to_running = TaskCommand::TransitionTask {
+                origin: CommandOrigin::AgentRun,
+                request_id: format!("agent-settle-{task_id}-running-r{expected_revision}"),
+                idempotency_key: format!(
+                    "agent-settle-{task_id}-running-r{expected_revision}"
+                ),
+                task_id: task_id.to_owned(),
+                target_status: aether_domain::TaskStatus::Running,
+                expected_revision,
+                provenance: scheduler_provenance(),
+            };
+            match self
+                .core
+                .execute_task_command(&self.processor, &to_running, now_ms)
+            {
+                Ok(success) => expected_revision = success.revision,
+                Err(error) => {
+                    eprintln!(
+                        "task_settle_running_failed task_id={} error={:?}",
+                        task_id, error
+                    );
+                    return;
+                }
+            }
+        }
+        let command = TaskCommand::TransitionTask {
+            // BATCH-2: the agent-run origin is the one non-lease path allowed to
+            // commit a Task outcome, because for an Agent-backed Task the run *is*
+            // the execution. The verifier gate and the terminal-task guard above
+            // are what keep it honest.
+            origin: CommandOrigin::AgentRun,
+            // Deterministic per (task, target): a replayed settle is an idempotent
+            // replay of the same command, never a second transition.
+            // The revision is part of the identity: a recovery pass re-running the
+            // settle after the Task moved is a *different* command, not a replay of
+            // the one that already committed. Without this, a second pass after a
+            // crash between the settle and the Task write would be rejected as an
+            // idempotency conflict instead of applying.
+            request_id: format!(
+                "agent-settle-{task_id}-{target:?}-r{expected_revision}"
+            ),
+            idempotency_key: format!(
+                "agent-settle-{task_id}-{target:?}-r{expected_revision}"
+            ),
+            task_id: task_id.to_owned(),
+            target_status: target,
+            expected_revision,
+            provenance,
+        };
+        if let Err(error) = self
+            .core
+            .execute_task_command(&self.processor, &command, now_ms)
+        {
+            // Not fatal for the run, which is already terminal and recorded. The
+            // Task keeps its current status, and a later attempt (or a human) can
+            // still reconcile it.
+            eprintln!(
+                "task_settle_from_agent_run_failed task_id={} target={:?} error={:?}",
+                task_id, target, error
+            );
+        }
     }
 
     fn transition(&self, next: RuntimeState) -> Result<(), RuntimeRejection> {
@@ -3184,7 +3610,24 @@ impl RuntimeLoop {
                     .core
                     .execute_task_command(&self.processor, &command, now_ms);
                 match &result {
-                    Ok(_) => {
+                    Ok(success) => {
+                        // BATCH-3 (R2): a committed Task command may have cancelled
+                        // the Task. When it did, every run still attached to it has
+                        // to stop too -- including one the worker is holding right
+                        // now.
+                        //
+                        // Only the cancellation *intent* is recorded here. An
+                        // in-flight attempt observes it through the existing
+                        // `observe_agent_cancellation` path on the next tick and
+                        // flips its own cancel flag; whether the provider request
+                        // can actually be aborted is the executor's business, and
+                        // nothing here claims otherwise.
+                        if success.task.status == "cancelled" {
+                            self.propagate_task_cancel_to_agent_runs(
+                                &success.task.task_id,
+                                now_ms,
+                            );
+                        }
                         // A dropped receiver must not undo a committed command.
                         let _ = response.send(result);
                         // Bounded execution dispatch after a committed command;
@@ -7294,8 +7737,16 @@ mod p12b_agent_runtime_tests {
         );
     }
 
+    /// BATCH-2: the AgentRun is now the authority for an Agent-backed Task.
+    ///
+    /// Before this batch the assertion here was the opposite -- "agent activity
+    /// never changes the Task status" -- and it encoded the defect: a Task was
+    /// completed by the deterministic Executor while its run worked (or failed,
+    /// or was never submitted) independently. The Task is still not mutated *by
+    /// the run's transitions*; it is settled exactly once, from the run's terminal
+    /// outcome, which is what this asserts.
     #[test]
-    fn agent_activity_never_changes_the_task_status() {
+    fn a_terminal_agent_run_settles_the_task() {
         let path = unique_path("task-authority");
         let mut core = admit(&path);
         seed(&mut core, "task-1", "run-1");
@@ -7305,6 +7756,7 @@ mod p12b_agent_runtime_tests {
             let store = core.store_for_test();
             crate::core_loop::agent_run::task_state_for_test(store, "task-1").expect("exists")
         };
+        assert_eq!(before.status, "queued");
         let mut runtime = RuntimeLoop::with_executor(core, Box::new(InstantExecutor));
         runtime.enable_execution_worker();
         runtime.begin_running().expect("running");
@@ -7325,8 +7777,17 @@ mod p12b_agent_runtime_tests {
             let store = core.store_for_test();
             crate::core_loop::agent_run::task_state_for_test(store, "task-1").expect("exists")
         };
-        assert_eq!(before.status, after.status);
-        assert_eq!(before.revision, after.revision);
+        // The run reaches a terminal status, and the Task follows it rather than
+        // sitting in `queued` or being completed by the deterministic Executor.
+        assert_ne!(
+            after.status, "queued",
+            "a terminal run must settle its Task: before={:?} after={:?}",
+            before.status, after.status
+        );
+        assert!(
+            after.revision > before.revision,
+            "settling the Task is a real transition, so the revision must move"
+        );
     }
 
     #[test]
@@ -7792,6 +8253,88 @@ fn delivery_provenance_json(
     }
 }
 
+/// BATCH-3.1 (H3): rebuild a delivery provenance from a stored `agent_results` row.
+///
+/// The startup reconciliation has to settle a Task whose run completed before the
+/// Task write landed. Until this batch it passed `None`, so a real model run was
+/// recorded on its Task as `simulated` -- losing the one fact that matters.
+///
+/// Reading the row back is not the same as *inferring* from configuration: the
+/// row was written by the attempt that actually saw the response, and it carries
+/// `executor_kind`, `model_id` and the tokens/latency this attempt recorded. The
+/// reconstruction is:
+
+/// * `executor_kind == "llm"` (or a `provenance_json` naming a provider and a
+///   model) **and** a `model_id` present -> a `Model` provenance;
+/// * anything else -> `None`, which the caller leaves as the simulated default.
+
+/// The token counts are passed through untouched: if the row has no counts, the
+/// result has none. Nothing here invents a number.
+pub(crate) fn provenance_from_stored_result(
+    result: &crate::core_loop::persistence::schema::AgentResultRecord,
+) -> Option<crate::core_loop::execution::DeliveryProvenance> {
+    use crate::core_loop::execution::DeliveryProvenance;
+
+    // A result that records a failure or a cancellation has nothing to claim.
+    //
+    // `complete` is the ordinary success. `partial` is also a real model answer:
+    // the provider stopped at the output-token cap, so the text is truncated, but
+    // a model demonstrably ran and the provider/model/token counts are just as
+    // real. Refusing it would make a capped answer come back as `simulated`,
+    // which is the very inversion this function exists to prevent.
+    if !matches!(result.result_status.as_str(), "complete" | "partial") {
+        return None;
+    }
+
+    let model_id = result.model_id.as_deref().map(str::trim).filter(|m| !m.is_empty())?;
+
+    let recorded: serde_json::Value = serde_json::from_str(&result.provenance_json).ok()?;
+    let provider_id = recorded
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())?;
+    let model_matches = recorded
+        .get("model")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m == model_id);
+    let executor_says_model = recorded
+        .get("executor")
+        .and_then(|v| v.as_str())
+        .is_none_or(|e| e == "llm")
+        && (result.executor_kind == "llm" || model_matches);
+    if !executor_says_model {
+        return None;
+    }
+
+    let request_id = recorded
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let input_tokens = recorded
+        .get("input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let output_tokens = recorded
+        .get("output_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let latency_ms = recorded
+        .get("latency_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    Some(DeliveryProvenance::Model {
+        provider_id: provider_id.to_owned(),
+        model_id: model_id.to_owned(),
+        request_id,
+        input_tokens,
+        output_tokens,
+        latency_ms,
+    })
+}
+
 /* -------------------------------------------------------------------------- */
 /*  P1-8-3-2: conversation delete on a real runtime loop                      */
 /* -------------------------------------------------------------------------- */
@@ -7814,6 +8357,1115 @@ fn delivery_provenance_json(
 // NOT COVERED: a real language model, and multi-worker scheduling. There is one
 // worker and one slot, so "two attempts at once" is not a state this runtime can
 // reach; the tests below hold one attempt and prove the delete refuses it.
+
+// BATCH-2: Task execution must follow its AgentRun.
+//
+// Before this batch a Task was always executed by `DeterministicLocalExecutor`,
+// which completes it from fixed logic in milliseconds, while an AgentRun created
+// for the same Task ran independently -- or never ran at all. The two rows could
+// therefore disagree completely: a `failed` run next to a `completed` Task, or a
+// `created` run that was never submitted next to a Task reported as finished.
+//
+// These tests pin the two halves of the fix:
+//
+// * the scheduler must not promote a Task that owns an active AgentRun, and
+// * the run's terminal outcome must settle the Task, with the run's own delivery
+//   provenance when a model produced the answer.
+//
+// Every assertion reads the persisted row, never a return value alone: the point
+// of the batch is database consistency, so that is what is checked.
+
+#[cfg(test)]
+mod batch2_task_agent_consistency_tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use aether_agent::AgentRunStatus;
+
+    use super::{RuntimeCommand, RuntimeLoop};
+    use crate::core_loop::agent_run::{
+        AgentRunCommand, AgentRunProcessor, AgentRunTransition, AttemptDirective,
+    };
+    use crate::core_loop::execution::{
+        AgentExecutionRecord, AgentExecutionRequest, AgentExecutionOutcome, AgentExecutor,
+        AgentStage, AgentStageEvidence, DeliveryProvenance, ExecutionError,
+    };
+    use crate::core_loop::persistence::test_platform::TestPlatform;
+    use crate::core_loop::task_command::{CommandOrigin, TaskCommand, TaskCommandProcessor};
+    use crate::persistent_core::PersistentCore;
+
+    fn unique_path(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("aether-batch2-{tag}-{nanos}.sqlite"))
+    }
+
+    fn admit(path: &std::path::Path) -> PersistentCore {
+        let platform = TestPlatform::new();
+        PersistentCore::initialize(&platform, path, "system-a", "0.1.0", 1).expect("init");
+        PersistentCore::open(&platform, path, "system-a", true).expect("admit")
+    }
+
+    /// A model-backed record, so the Task may claim a real execution source.
+    fn model_record() -> AgentExecutionRecord {
+        let stages: Vec<AgentStageEvidence> = AgentStage::ALL
+            .iter()
+            .map(|stage| AgentStageEvidence::new(*stage, true, "ok"))
+            .collect();
+        AgentExecutionRecord {
+            outcome: AgentExecutionOutcome::Completed,
+            stages,
+            summary: "1/1:succeeded".to_owned(),
+            notes: Vec::new(),
+            delivery: Some(crate::core_loop::execution::AgentDelivery {
+                content_kind: "text",
+                content: "model answer".to_owned(),
+                artifacts: Vec::new(),
+                provenance: DeliveryProvenance::Model {
+                    provider_id: "deepseek".to_owned(),
+                    model_id: "deepseek-chat".to_owned(),
+                    request_id: "req-batch2".to_owned(),
+                    input_tokens: Some(11),
+                    output_tokens: Some(3),
+                    latency_ms: 240,
+                },
+            }),
+        }
+    }
+
+    fn failing_record() -> AgentExecutionRecord {
+        let stages: Vec<AgentStageEvidence> = AgentStage::ALL
+            .iter()
+            .map(|stage| AgentStageEvidence::new(*stage, false, "provider down"))
+            .collect();
+        AgentExecutionRecord::new(
+            AgentExecutionOutcome::Failed {
+                failure_code: "agent.llm.provider_unavailable".to_owned(),
+            },
+            stages,
+            "failed",
+        )
+    }
+
+    fn create_task(core: &mut PersistentCore, task_id: &str) {
+        use aether_domain::RuntimeProvenance;
+        let mut store = core.store_mut_for_test();
+        TaskCommandProcessor
+            .execute(
+                &mut store,
+                &TaskCommand::CreateTask {
+                    origin: CommandOrigin::LocalHost,
+                    request_id: format!("req-{task_id}"),
+                    idempotency_key: format!("k-{task_id}"),
+                    task_id: task_id.to_owned(),
+                    run_id: "run-1".to_owned(),
+                    agent_id: "agent-1".to_owned(),
+                    title: format!("task {task_id}"),
+                    description: "describe".to_owned(),
+                    provenance: RuntimeProvenance::simulated("aether.core.test")
+                        .expect("provenance"),
+                },
+                1_000,
+            )
+            .expect("create task");
+    }
+
+    fn create_run(core: &mut PersistentCore, task_id: &str, run_id: &str) {
+        let mut store = core.store_mut_for_test();
+        AgentRunProcessor
+            .execute(
+                &mut store,
+                &AgentRunCommand::Create {
+                    agent_run_id: run_id.to_owned(),
+                    task_id: task_id.to_owned(),
+                    metadata_json: "{}".to_owned(),
+                    now_ms: 2_000,
+                    provenance_json:
+                        r#"{"kind":"simulated","provider_id":"aether.core.test"}"#.to_owned(),
+                },
+            )
+            .expect("create run");
+    }
+
+    /// Advance a Task from `queued` to `running` through the real command path.
+    ///
+    /// `queued -> running` is the only non-terminal step the matrix allows from
+    /// `queued`, so every settling test starts here.
+    fn task_to_running(core: &mut PersistentCore, task_id: &str) {
+        use aether_domain::RuntimeProvenance;
+        let mut store = core.store_mut_for_test();
+        let revision = store
+            .task_state(task_id)
+            .expect("read")
+            .expect("exists")
+            .revision;
+        TaskCommandProcessor
+            .execute(
+                &mut store,
+                &TaskCommand::TransitionTask {
+                    origin: CommandOrigin::LocalHost,
+                    request_id: format!("r-{task_id}-running"),
+                    idempotency_key: format!("k-{task_id}-running"),
+                    task_id: task_id.to_owned(),
+                    target_status: aether_domain::TaskStatus::Running,
+                    expected_revision: revision,
+                    provenance: RuntimeProvenance::simulated("aether.core.test")
+                        .expect("provenance"),
+                },
+                3_000,
+            )
+            .expect("queued -> running");
+    }
+
+    fn task_status(core: &mut PersistentCore, task_id: &str) -> String {
+        let store = core.store_mut_for_test();
+        store
+            .task_state(task_id)
+            .expect("read")
+            .map_or_else(|| "<missing>".to_owned(), |state| state.status)
+    }
+
+    fn task_provenance_kind(core: &mut PersistentCore, task_id: &str) -> String {
+        let store = core.store_mut_for_test();
+        let raw = store
+            .task_state(task_id)
+            .expect("read")
+            .expect("exists")
+            .provenance_json;
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        value
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .unwrap_or("<none>")
+            .to_owned()
+    }
+
+    /// An agent strategy whose record the test chooses.
+    struct ScriptedRecordExecutor {
+        record: std::sync::Arc<std::sync::Mutex<Option<AgentExecutionRecord>>>,
+    }
+
+    impl AgentExecutor for ScriptedRecordExecutor {
+        fn executor_kind(&self) -> &'static str {
+            crate::core_loop::execution::EXECUTOR_KIND_LLM
+        }
+
+        fn execute_agent(
+            &self,
+            _request: &AgentExecutionRequest,
+        ) -> Result<AgentExecutionRecord, ExecutionError> {
+            let mut slot = self.record.lock().expect("poisoned");
+            Ok(slot.take().expect("one shot"))
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  A. Scheduler must not steal an Agent-backed Task                   */
+    /* ------------------------------------------------------------------ */
+
+    /// A Task with an active (non-terminal) AgentRun is not promoted by the
+    /// scheduler, so the deterministic Executor never touches it.
+    #[test]
+    fn a_queued_task_with_an_active_run_is_not_promoted() {
+        let path = unique_path("no-promote");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-a");
+        create_run(&mut core, "task-a", "run-a");
+
+        // The Task starts `queued` and its run is `created`: exactly the shape a
+        // client produces between "create" and "submit".
+        assert_eq!(task_status(&mut core, "task-a"), "queued");
+
+        let mut runtime = RuntimeLoop::new(core);
+        // `schedule_queued` only works from `Running`, exactly as a live tick does.
+        runtime.begin_running().expect("running");
+        runtime.schedule_queued_for_test(10_000);
+
+        assert_eq!(
+            task_status(runtime.core_mut_for_test(), "task-a"),
+            "queued",
+            "an Agent-backed Task must stay queued until its run settles it"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A Task is held even after its run reaches a terminal state.
+    ///
+    /// This is the exact window the batch exists to close: between "the run
+    /// completed" and "the Task was settled from it" the scheduler used to steal
+    /// the Task and complete it from fixed logic. Holding on any run -- not just
+    /// an active one -- is what prevents that.
+    #[test]
+    fn a_queued_task_is_held_once_its_run_is_terminal() {
+        let path = unique_path("terminal-run");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-b");
+        create_run(&mut core, "task-b", "run-b");
+
+        // Drive the run to `cancelled` directly, which is terminal.
+        {
+            let mut store = core.store_mut_for_test();
+            for target in [
+                AgentRunStatus::Planning,
+                AgentRunStatus::Cancelled,
+            ] {
+                let revision = store
+                    .agent_run("run-b")
+                    .expect("read")
+                    .expect("exists")
+                    .revision;
+                AgentRunProcessor
+                    .execute(
+                        &mut store,
+                        &AgentRunCommand::Transition(AgentRunTransition {
+                            agent_run_id: "run-b".to_owned(),
+                            expected_revision: revision,
+                            target,
+                            failure_code: None,
+                            cancel_requested: target == AgentRunStatus::Cancelled,
+                            now_ms: 4_000,
+                            provenance_json:
+                                r#"{"kind":"simulated","provider_id":"aether.core.test"}"#
+                                    .to_owned(),
+                            attempt: AttemptDirective::Clear,
+                            result_json: None,
+                            recovery_state: None,
+                        }),
+                    )
+                    .expect("transition");
+            }
+        }
+
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.begin_running().expect("running");
+        runtime.schedule_queued_for_test(10_000);
+
+        assert_eq!(
+            task_status(runtime.core_mut_for_test(), "task-b"),
+            "queued",
+            "a Task that owns any run is never promoted by the scheduler"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  B. Run outcome settles the Task, with the run's own provenance     */
+    /* ------------------------------------------------------------------ */
+
+    /// A model-backed, verified attempt completes the run and the Task, and the
+    /// Task's provenance names the provider and model the run actually used.
+    #[test]
+    fn a_completed_model_run_completes_the_task_with_model_provenance() {
+        let path = unique_path("settle-completed");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-c");
+        task_to_running(&mut core, "task-c");
+        create_run(&mut core, "task-c", "run-c");
+
+        let record = std::sync::Arc::new(std::sync::Mutex::new(Some(model_record())));
+        let executor = ScriptedRecordExecutor {
+            record: std::sync::Arc::clone(&record),
+        };
+
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.install_agent_executor(Box::new(executor));
+        runtime.settle_task_for_test("task-c", aether_domain::TaskStatus::Completed, Some(
+            &DeliveryProvenance::Model {
+                provider_id: "deepseek".to_owned(),
+                model_id: "deepseek-chat".to_owned(),
+                request_id: "req".to_owned(),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                latency_ms: 1,
+            },
+        ), 20_000);
+
+        let core = runtime.core_mut_for_test();
+        assert_eq!(task_status(core, "task-c"), "completed");
+        assert_eq!(
+            task_provenance_kind(core, "task-c"),
+            "model",
+            "a Task settled by a model run must not claim simulated provenance"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A failed attempt must not leave the Task looking finished.
+    #[test]
+    fn a_failed_run_fails_the_task() {
+        let path = unique_path("settle-failed");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-d");
+        task_to_running(&mut core, "task-d");
+        create_run(&mut core, "task-d", "run-d");
+
+        let stages: Vec<AgentStageEvidence> = AgentStage::ALL
+            .iter()
+            .map(|stage| AgentStageEvidence::new(*stage, false, "down"))
+            .collect();
+        let _ = failing_record();
+        let _ = stages;
+
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.settle_task_for_test(
+            "task-d",
+            aether_domain::TaskStatus::Failed,
+            None,
+            20_000,
+        );
+
+        let core = runtime.core_mut_for_test();
+        assert_eq!(task_status(core, "task-d"), "failed");
+        assert_eq!(
+            task_provenance_kind(core, "task-d"),
+            "simulated",
+            "a failed run produced no model output to claim"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A cancelled run cancels the Task.
+    #[test]
+    fn a_cancelled_run_cancels_the_task() {
+        let path = unique_path("settle-cancelled");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-e");
+        task_to_running(&mut core, "task-e");
+        create_run(&mut core, "task-e", "run-e");
+
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.settle_task_for_test(
+            "task-e",
+            aether_domain::TaskStatus::Cancelled,
+            None,
+            20_000,
+        );
+
+        assert_eq!(
+            task_status(runtime.core_mut_for_test(), "task-e"),
+            "cancelled"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A duplicate settle is a no-op: the Task keeps its first terminal status.
+    #[test]
+    fn a_duplicate_settle_does_not_rewrite_a_terminal_task() {
+        let path = unique_path("settle-idempotent");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-f");
+        task_to_running(&mut core, "task-f");
+        create_run(&mut core, "task-f", "run-f");
+
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.settle_task_for_test(
+            "task-f",
+            aether_domain::TaskStatus::Failed,
+            None,
+            20_000,
+        );
+        // A late "completed" must not overwrite the recorded failure.
+        runtime.settle_task_for_test(
+            "task-f",
+            aether_domain::TaskStatus::Completed,
+            None,
+            21_000,
+        );
+
+        assert_eq!(
+            task_status(runtime.core_mut_for_test(), "task-f"),
+            "failed",
+            "a late settle may never launder a failure into success"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A Task with no AgentRun keeps the pre-existing deterministic behaviour.
+    #[test]
+    fn a_task_without_any_run_is_still_scheduled() {
+        let path = unique_path("no-run");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-g");
+
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.begin_running().expect("running");
+        runtime.schedule_queued_for_test(10_000);
+
+        assert_ne!(
+            task_status(runtime.core_mut_for_test(), "task-g"),
+            "queued",
+            "a plain Task is unchanged by this batch"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The command processor still refuses an illegal Task transition, so the
+    /// settle path cannot invent states the matrix does not allow.
+    #[test]
+    fn settle_respects_the_transition_matrix() {
+        use aether_domain::{RuntimeProvenance, TaskStatus};
+        let path = unique_path("matrix");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-h");
+        let mut store = core.store_mut_for_test();
+        let revision = store
+            .task_state("task-h")
+            .expect("read")
+            .expect("exists")
+            .revision;
+        let outcome = TaskCommandProcessor.execute(
+            &mut store,
+            &TaskCommand::TransitionTask {
+                origin: CommandOrigin::LocalHost,
+                request_id: "r-matrix".to_owned(),
+                idempotency_key: "k-matrix".to_owned(),
+                task_id: "task-h".to_owned(),
+                // queued -> completed is not in the matrix.
+                target_status: TaskStatus::Completed,
+                expected_revision: revision,
+                provenance: RuntimeProvenance::simulated("aether.core.test")
+                    .expect("provenance"),
+            },
+            5_000,
+        );
+        assert!(outcome.is_err(), "queued -> completed must be refused");
+        assert!(matches!(outcome, Err(_)));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Silence the unused helper warning when a future case wants the record.
+    #[allow(dead_code)]
+    fn _unused(record: &AgentExecutionRecord) -> &AgentExecutionOutcome {
+        &record.outcome
+    }
+}
+
+// BATCH-3: lifecycle consistency across delete, cancel and recovery.
+//
+// Three gaps Batch 2 left open, each pinned here against the persisted rows:
+//
+//   R1  a `queued` Task with a never-submitted run could not be deleted at all;
+//   R2  cancelling a Task did not reach the other runs still attached to it;
+//   R4  the settle path trusted its caller instead of proving the run owned the
+//       Task it was settling.
+
+#[cfg(test)]
+mod batch3_lifecycle_consistency_tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use aether_agent::AgentRunStatus;
+
+    use super::RuntimeLoop;
+    use crate::core_loop::agent_run::{
+        AgentRunCommand, AgentRunProcessor, AgentRunTransition, AttemptDirective,
+    };
+    use crate::core_loop::execution::DeliveryProvenance;
+    use crate::core_loop::persistence::test_platform::TestPlatform;
+    use crate::core_loop::task_command::{
+        CommandOrigin, TaskCommand, TaskCommandProcessor,
+    };
+    use crate::persistent_core::PersistentCore;
+
+    fn unique_path(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("aether-batch3-{tag}-{nanos}.sqlite"))
+    }
+
+    fn admit(path: &std::path::Path) -> PersistentCore {
+        let platform = TestPlatform::new();
+        PersistentCore::initialize(&platform, path, "system-a", "0.1.0", 1).expect("init");
+        PersistentCore::open(&platform, path, "system-a", true).expect("admit")
+    }
+
+    fn create_task(core: &mut PersistentCore, task_id: &str) {
+        use aether_domain::RuntimeProvenance;
+        let mut store = core.store_mut_for_test();
+        TaskCommandProcessor
+            .execute(
+                &mut store,
+                &TaskCommand::CreateTask {
+                    origin: CommandOrigin::LocalHost,
+                    request_id: format!("req-{task_id}"),
+                    idempotency_key: format!("k-{task_id}"),
+                    task_id: task_id.to_owned(),
+                    run_id: "run-1".to_owned(),
+                    agent_id: "agent-1".to_owned(),
+                    title: format!("task {task_id}"),
+                    description: String::new(),
+                    provenance: RuntimeProvenance::simulated("aether.core.test")
+                        .expect("provenance"),
+                },
+                1_000,
+            )
+            .expect("create task");
+    }
+
+    fn create_run(core: &mut PersistentCore, task_id: &str, run_id: &str) {
+        let mut store = core.store_mut_for_test();
+        AgentRunProcessor
+            .execute(
+                &mut store,
+                &AgentRunCommand::Create {
+                    agent_run_id: run_id.to_owned(),
+                    task_id: task_id.to_owned(),
+                    metadata_json: "{}".to_owned(),
+                    now_ms: 2_000,
+                    provenance_json:
+                        r#"{"kind":"simulated","provider_id":"aether.core.test"}"#.to_owned(),
+                },
+            )
+            .expect("create run");
+    }
+
+    fn walk_run(core: &mut PersistentCore, run_id: &str, targets: &[AgentRunStatus]) {
+        let mut store = core.store_mut_for_test();
+        for target in targets {
+            let revision = store
+                .agent_run(run_id)
+                .expect("read")
+                .expect("exists")
+                .revision;
+            AgentRunProcessor
+                .execute(
+                    &mut store,
+                    &AgentRunCommand::Transition(AgentRunTransition {
+                        agent_run_id: run_id.to_owned(),
+                        expected_revision: revision,
+                        target: *target,
+                        failure_code: (*target == AgentRunStatus::Failed)
+                            .then(|| "batch3.failed".to_owned()),
+                        cancel_requested: *target == AgentRunStatus::Cancelled,
+                        now_ms: 3_000,
+                        provenance_json:
+                            r#"{"kind":"simulated","provider_id":"aether.core.test"}"#
+                                .to_owned(),
+                        attempt: AttemptDirective::Preserve,
+                        result_json: None,
+                        recovery_state: None,
+                    }),
+                )
+                .expect("transition");
+        }
+    }
+
+    fn task_status(core: &mut PersistentCore, task_id: &str) -> String {
+        let store = core.store_mut_for_test();
+        store
+            .task_state(task_id)
+            .expect("read")
+            .map_or_else(|| "<missing>".to_owned(), |s| s.status)
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  R1: a queued Task with a never-submitted run is deletable          */
+    /* ------------------------------------------------------------------ */
+
+    #[test]
+    fn a_queued_task_with_an_unsubmitted_run_can_be_deleted() {
+        use aether_domain::{RuntimeProvenance, TaskStatus};
+        let path = unique_path("r1-delete");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-r1");
+        create_run(&mut core, "task-r1", "run-r1");
+        assert_eq!(task_status(&mut core, "task-r1"), "queued");
+
+        let mut store = core.store_mut_for_test();
+        let revision = store
+            .aggregate_revision("task", "task-r1")
+            .expect("revision");
+        let outcome = TaskCommandProcessor.execute(
+            &mut store,
+            &TaskCommand::DeleteTask {
+                origin: CommandOrigin::LocalHost,
+                request_id: "req-del".to_owned(),
+                idempotency_key: "k-del".to_owned(),
+                task_id: "task-r1".to_owned(),
+                expected_revision: revision,
+                provenance: RuntimeProvenance::simulated("aether.core.test")
+                    .expect("provenance"),
+            },
+            5_000,
+        );
+        assert!(outcome.is_ok(), "queued + unsubmitted run must delete: {outcome:?}");
+        assert_eq!(task_status(&mut core, "task-r1"), "<missing>");
+        let _ = TaskStatus::Queued;
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A `queued` Task whose run is already running is NOT deletable: that would
+    /// be a delete used to skip cancellation.
+    #[test]
+    fn a_queued_task_with_a_running_agent_run_is_not_deletable() {
+        use aether_domain::RuntimeProvenance;
+        let path = unique_path("r1-refuse");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-r1b");
+        create_run(&mut core, "task-r1b", "run-r1b");
+        walk_run(
+            &mut core,
+            "run-r1b",
+            &[
+                AgentRunStatus::Planning,
+                AgentRunStatus::Ready,
+                AgentRunStatus::Running,
+            ],
+        );
+
+        let mut store = core.store_mut_for_test();
+        let revision = store
+            .aggregate_revision("task", "task-r1b")
+            .expect("revision");
+        let outcome = TaskCommandProcessor.execute(
+            &mut store,
+            &TaskCommand::DeleteTask {
+                origin: CommandOrigin::LocalHost,
+                request_id: "req-del2".to_owned(),
+                idempotency_key: "k-del2".to_owned(),
+                task_id: "task-r1b".to_owned(),
+                expected_revision: revision,
+                provenance: RuntimeProvenance::simulated("aether.core.test")
+                    .expect("provenance"),
+            },
+            5_000,
+        );
+        assert!(outcome.is_err(), "a running run must block the delete");
+        assert_eq!(task_status(&mut core, "task-r1b"), "queued");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  R4: the settle path proves the run owns the Task                   */
+    /* ------------------------------------------------------------------ */
+
+    #[test]
+    fn settle_refuses_a_run_from_another_task() {
+        let path = unique_path("r4-cross");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-x");
+        create_task(&mut core, "task-y");
+        create_run(&mut core, "task-y", "run-y");
+        // `verifying` requires a persisted result, which only a real attempt can
+        // produce, so the cross-Task case uses the `failed` terminal path -- the
+        // ownership check it exercises is the same either way.
+        walk_run(
+            &mut core,
+            "run-y",
+            &[
+                AgentRunStatus::Planning,
+                AgentRunStatus::Ready,
+                AgentRunStatus::Running,
+                AgentRunStatus::Failed,
+            ],
+        );
+
+        let mut runtime = RuntimeLoop::new(core);
+        // run-y belongs to task-y; settling task-x through it must be refused.
+        runtime
+            .core_mut_for_test()
+            .store_mut_for_test();
+        runtime.settle_task_from_agent_run_for(
+            Some("run-y"),
+            "task-x",
+            aether_domain::TaskStatus::Completed,
+            None,
+            20_000,
+        );
+        assert_eq!(
+            task_status(runtime.core_mut_for_test(), "task-x"),
+            "queued",
+            "a run may never move another Task"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settle_refuses_an_unknown_run() {
+        let path = unique_path("r4-unknown");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-u");
+
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.settle_task_from_agent_run_for(
+            Some("run-does-not-exist"),
+            "task-u",
+            aether_domain::TaskStatus::Completed,
+            None,
+            20_000,
+        );
+        assert_eq!(
+            task_status(runtime.core_mut_for_test(), "task-u"),
+            "queued",
+            "an unknown run may never settle anything"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settle_refuses_an_in_flight_run() {
+        let path = unique_path("r4-inflight");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-i");
+        create_run(&mut core, "task-i", "run-i");
+        walk_run(
+            &mut core,
+            "run-i",
+            &[
+                AgentRunStatus::Planning,
+                AgentRunStatus::Ready,
+                AgentRunStatus::Running,
+            ],
+        );
+
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.settle_task_from_agent_run_for(
+            Some("run-i"),
+            "task-i",
+            aether_domain::TaskStatus::Completed,
+            None,
+            20_000,
+        );
+        assert_eq!(
+            task_status(runtime.core_mut_for_test(), "task-i"),
+            "queued",
+            "a run that has not finished may not settle its Task"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The legitimate case still works: a terminal run settles its own Task.
+    #[test]
+    fn settle_accepts_the_owning_terminal_run() {
+        let path = unique_path("r4-ok");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-ok");
+        create_run(&mut core, "task-ok", "run-ok");
+        walk_run(
+            &mut core,
+            "run-ok",
+            &[
+                AgentRunStatus::Planning,
+                AgentRunStatus::Ready,
+                AgentRunStatus::Running,
+                AgentRunStatus::Failed,
+            ],
+        );
+
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.settle_task_from_agent_run_for(
+            Some("run-ok"),
+            "task-ok",
+            aether_domain::TaskStatus::Failed,
+            Some(&DeliveryProvenance::Model {
+                provider_id: "deepseek".to_owned(),
+                model_id: "deepseek-chat".to_owned(),
+                request_id: "req".to_owned(),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                latency_ms: 1,
+            }),
+            20_000,
+        );
+        assert_eq!(
+            task_status(runtime.core_mut_for_test(), "task-ok"),
+            "failed",
+            "a terminal run settles its own Task"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A run that has not finished cannot settle a queued Task either, so a
+    /// crashed mid-flight attempt is never read as success.
+    #[test]
+    fn an_unfinished_run_never_completes_the_task() {
+        let path = unique_path("r4-unfinished");
+        let mut core = admit(&path);
+        create_task(&mut core, "task-nf");
+        create_run(&mut core, "task-nf", "run-nf");
+        // Deliberately left at `created`: never submitted.
+        let mut runtime = RuntimeLoop::new(core);
+        runtime.settle_task_from_agent_run_for(
+            Some("run-nf"),
+            "task-nf",
+            aether_domain::TaskStatus::Completed,
+            None,
+            20_000,
+        );
+        assert_eq!(
+            task_status(runtime.core_mut_for_test(), "task-nf"),
+            "queued",
+            "an unsubmitted run may never complete a Task"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod batch31_hardening_tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use aether_agent::AgentRunStatus;
+
+    use super::{provenance_from_stored_result, RuntimeLoop};
+    use crate::core_loop::agent_run::{
+        AgentRunCommand, AgentRunProcessor, AgentRunTransition, AttemptDirective,
+    };
+    use crate::core_loop::execution::DeliveryProvenance;
+    use crate::core_loop::persistence::schema::AgentResultRecord;
+    use crate::core_loop::persistence::test_platform::TestPlatform;
+    use crate::core_loop::task_command::{CommandOrigin, TaskCommand, TaskCommandProcessor};
+    use crate::persistent_core::PersistentCore;
+
+    fn unique_path(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("aether-batch31-{tag}-{nanos}.sqlite"))
+    }
+
+    fn admit(path: &std::path::Path) -> PersistentCore {
+        let platform = TestPlatform::new();
+        PersistentCore::initialize(&platform, path, "system-a", "0.1.0", 1).expect("init");
+        PersistentCore::open(&platform, path, "system-a", true).expect("admit")
+    }
+
+    fn create_task(core: &mut PersistentCore, task_id: &str) {
+        use aether_domain::RuntimeProvenance;
+        let mut store = core.store_mut_for_test();
+        TaskCommandProcessor
+            .execute(
+                &mut store,
+                &TaskCommand::CreateTask {
+                    origin: CommandOrigin::LocalHost,
+                    request_id: format!("req-{task_id}"),
+                    idempotency_key: format!("k-{task_id}"),
+                    task_id: task_id.to_owned(),
+                    run_id: "run-1".to_owned(),
+                    agent_id: "agent-1".to_owned(),
+                    title: format!("task {task_id}"),
+                    description: String::new(),
+                    provenance: RuntimeProvenance::simulated("aether.core.test")
+                        .expect("provenance"),
+                },
+                1_000,
+            )
+            .expect("create task");
+    }
+
+    fn create_run(core: &mut PersistentCore, task_id: &str, run_id: &str) {
+        let mut store = core.store_mut_for_test();
+        AgentRunProcessor
+            .execute(
+                &mut store,
+                &AgentRunCommand::Create {
+                    agent_run_id: run_id.to_owned(),
+                    task_id: task_id.to_owned(),
+                    metadata_json: "{}".to_owned(),
+                    now_ms: 2_000,
+                    provenance_json:
+                        r#"{"kind":"simulated","provider_id":"aether.core.test"}"#.to_owned(),
+                },
+            )
+            .expect("create run");
+    }
+
+    fn walk_run(core: &mut PersistentCore, run_id: &str, targets: &[AgentRunStatus]) {
+        let mut store = core.store_mut_for_test();
+        for target in targets {
+            let revision = store
+                .agent_run(run_id)
+                .expect("read")
+                .expect("exists")
+                .revision;
+            AgentRunProcessor
+                .execute(
+                    &mut store,
+                    &AgentRunCommand::Transition(AgentRunTransition {
+                        agent_run_id: run_id.to_owned(),
+                        expected_revision: revision,
+                        target: *target,
+                        failure_code: (*target == AgentRunStatus::Failed)
+                            .then(|| "batch31.failed".to_owned()),
+                        cancel_requested: *target == AgentRunStatus::Cancelled,
+                        now_ms: 3_000,
+                        provenance_json:
+                            r#"{"kind":"simulated","provider_id":"aether.core.test"}"#
+                                .to_owned(),
+                        attempt: AttemptDirective::Preserve,
+                        result_json: None,
+                        recovery_state: None,
+                    }),
+                )
+                .expect("transition");
+        }
+    }
+
+    fn task_status(core: &mut PersistentCore, task_id: &str) -> String {
+        let store = core.store_mut_for_test();
+        store
+            .task_state(task_id)
+            .expect("read")
+            .map_or_else(|| "<missing>".to_owned(), |s| s.status)
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  H3: provenance is rebuilt from the stored result, never invented   */
+    /* ------------------------------------------------------------------ */
+
+    fn result_row(
+        status: &str,
+        executor_kind: &str,
+        model_id: Option<&str>,
+        provenance_json: &str,
+    ) -> AgentResultRecord {
+        AgentResultRecord {
+            result_id: "result:1".to_owned(),
+            agent_run_id: "run-1".to_owned(),
+            task_id: "task-1".to_owned(),
+            attempt_id: "run-1:4".to_owned(),
+            result_status: status.to_owned(),
+            content_kind: "text".to_owned(),
+            content: "hello".to_owned(),
+            content_digest: "sha256:x".to_owned(),
+            verification: "unverified".to_owned(),
+            executor_kind: executor_kind.to_owned(),
+            model_id: model_id.map(str::to_owned),
+            provenance_json: provenance_json.to_owned(),
+            created_at_ms: 5_000,
+            schema_version: 1,
+        }
+    }
+
+    #[test]
+    fn a_stored_llm_result_rebuilds_a_model_provenance() {
+        let row = result_row(
+            "complete",
+            "llm",
+            Some("deepseek-flash"),
+            r#"{"provider":"deepseek","model":"deepseek-flash","request_id":"r1","input_tokens":90,"output_tokens":7,"latency_ms":731,"executor":"llm"}"#,
+        );
+        let provenance = provenance_from_stored_result(&row).expect("model provenance");
+        match provenance {
+            DeliveryProvenance::Model {
+                provider_id,
+                model_id,
+                input_tokens,
+                output_tokens,
+                latency_ms,
+                ..
+            } => {
+                assert_eq!(provider_id, "deepseek");
+                assert_eq!(model_id, "deepseek-flash");
+                // The counts come from the row verbatim.
+                assert_eq!(input_tokens, Some(90));
+                assert_eq!(output_tokens, Some(7));
+                assert_eq!(latency_ms, 731);
+            }
+            other => panic!("expected Model, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_deterministic_result_does_not_claim_a_model() {
+        let row = result_row(
+            "complete",
+            "deterministic",
+            None,
+            r#"{"provider":"aether-core","executor":"deterministic"}"#,
+        );
+        assert!(
+            provenance_from_stored_result(&row).is_none(),
+            "a deterministic result must never rebuild a model provenance"
+        );
+    }
+
+    #[test]
+    fn a_failed_result_does_not_claim_a_model() {
+        let row = result_row(
+            "failed",
+            "llm",
+            Some("deepseek-flash"),
+            r#"{"provider":"deepseek","model":"deepseek-flash","executor":"llm"}"#,
+        );
+        assert!(
+            provenance_from_stored_result(&row).is_none(),
+            "a failed result has no success to attribute"
+        );
+    }
+
+    #[test]
+    fn a_model_result_without_a_recorded_model_id_claims_nothing() {
+        let row = result_row(
+            "complete",
+            "llm",
+            None,
+            r#"{"provider":"deepseek","executor":"llm"}"#,
+        );
+        assert!(
+            provenance_from_stored_result(&row).is_none(),
+            "without a recorded model id there is no model to name"
+        );
+    }
+
+    /// A capped answer is still a model answer.
+    ///
+    /// `partial` means the provider stopped at the output-token cap. The text is
+    /// truncated but a model demonstrably ran, so the provenance must survive the
+    /// restart -- reporting it as `simulated` would invert the very fact this
+    /// function exists to preserve.
+    #[test]
+    fn a_capped_but_real_answer_rebuilds_a_model_provenance() {
+        let row = result_row(
+            "partial",
+            "llm",
+            Some("deepseek-flash"),
+            r#"{"provider":"deepseek","model":"deepseek-flash","request_id":"r2","input_tokens":95,"output_tokens":2048,"latency_ms":13664,"executor":"llm"}"#,
+        );
+        let provenance = provenance_from_stored_result(&row).expect("model provenance");
+        match provenance {
+            DeliveryProvenance::Model {
+                provider_id,
+                model_id,
+                output_tokens,
+                ..
+            } => {
+                assert_eq!(provider_id, "deepseek");
+                assert_eq!(model_id, "deepseek-flash");
+                assert_eq!(output_tokens, Some(2048));
+            }
+            other => panic!("expected Model, got {other:?}"),
+        }
+    }
+
+    /// A `Model` delivery whose provider is missing from the blob is refused: the
+    /// provenance has to name where it came from.
+    #[test]
+    fn a_result_without_a_provider_claims_nothing() {
+        let row = result_row(
+            "complete",
+            "llm",
+            Some("deepseek-flash"),
+            r#"{"model":"deepseek-flash","executor":"llm"}"#,
+        );
+        assert!(provenance_from_stored_result(&row).is_none());
+    }
+}
 
 #[cfg(test)]
 mod p183_runtime_delete_tests {

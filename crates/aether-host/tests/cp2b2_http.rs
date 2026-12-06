@@ -24,20 +24,60 @@ const ORIGIN: &str = "http://127.0.0.1:4173";
 struct Harness {
     host: Option<RunningHttpHost>,
     db: PathBuf,
+    /// The session id this harness's client presents on every request.
+    ///
+    /// AETHER-LOCAL-IDENTITY-2A-R1: the business API now requires the request to
+    /// carry the live session, not just the bearer token.
+    session: String,
 }
 
 impl Harness {
     fn start(label: &str) -> Self {
+        Self::start_with_session(label, true)
+    }
+
+    /// Start a Host, optionally with a live local login session.
+    ///
+    /// AETHER-LOCAL-IDENTITY-2A: `/api/v1/bootstrap` now refuses without one, and
+    /// the auth routes need an identity store. Both are installed here the way
+    /// production would: a second SQLite connection to the same database, and a
+    /// session minted the way a successful login would mint one.
+    ///
+    /// The auth *tests* that check the gate itself use `start_with_session(_,
+    /// false)`, where no session exists but the identity store is present.
+    fn start_with_session(label: &str, signed_in: bool) -> Self {
         let path = unique_db(label);
         let platform = WindowsPlatform::new();
         PersistentCore::initialize(&platform, &path, "aether-system", "0.1.0", 1).expect("init");
         let core = PersistentCore::open(&platform, &path, "aether-system", true).expect("open");
         let runtime = start_application_runtime(core);
+        // The Host's own connection to the identity tables, exactly as `main.rs`
+        // builds it.
+        let identity = aether_host::local_identity_host::IdentityStore::new(path.clone());
         // Port 0 lets the OS choose a free loopback port for this test only.
-        let host = start_http_host(runtime, 0).expect("http host");
+        let host = aether_host::http_host::start_http_host_with_identity(runtime, identity, 0)
+            .expect("http host");
+        let mut session = String::new();
+        if signed_in {
+            let context = host.server().context();
+            let id = context
+                .local_sessions
+                .login(aether_host::local_session::SessionPrincipal {
+                    display_name: "Test user".to_owned(),
+                    avatar_tone: "blue".to_owned(),
+                    credential_generation: 1,
+                })
+                .expect("test session");
+            session = id.reveal().to_owned();
+        }
+        register_session(
+            SocketAddr::from(([127, 0, 0, 1], host.port())),
+            &session,
+        );
         Self {
             host: Some(host),
             db: path,
+            session,
         }
     }
 
@@ -164,6 +204,34 @@ fn parse(buffer: &[u8]) -> Response {
     }
 }
 
+/// Sessions by listener address, so the many `request(...)` call sites do not
+/// each have to thread a session id through.
+///
+/// AETHER-LOCAL-IDENTITY-2A-R1. The business API now requires `X-Aether-Session`
+/// on every request, and two sessions must not be able to sign for each other --
+/// which is exactly why the value is kept per address rather than globally. A
+/// test that wants to send the *wrong* session uses `request_with_session`
+/// directly.
+fn session_registry() -> &'static std::sync::Mutex<std::collections::HashMap<SocketAddr, String>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<SocketAddr, String>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn register_session(addr: SocketAddr, session: &str) {
+    if let Ok(mut registry) = session_registry().lock() {
+        registry.insert(addr, session.to_owned());
+    }
+}
+
+fn session_for(addr: SocketAddr) -> Option<String> {
+    session_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(&addr).cloned())
+}
+
 fn request(
     addr: SocketAddr,
     authority: &str,
@@ -181,6 +249,12 @@ fn request(
     raw.push_str("Sec-Fetch-Mode: cors\r\n");
     if let Some(token) = token {
         raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        // A token alone no longer authorises a business request: the caller must
+        // also present the live session. Every test that sends a token therefore
+        // sends this harness's session, which is what a signed-in client does.
+        if let Some(session) = session_for(addr) {
+            raw.push_str(&format!("X-Aether-Session: {session}\r\n"));
+        }
     }
     if let Some(body) = body {
         raw.push_str("Content-Type: application/json\r\n");
@@ -191,6 +265,49 @@ fn request(
         raw.push_str(body);
     }
     exchange(addr, raw.as_bytes())
+}
+
+/// A request carrying `session` in `X-Aether-Session`.
+fn request_with_session(
+    addr: SocketAddr,
+    authority: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    session: Option<&str>,
+    body: Option<&str>,
+) -> Response {
+    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {ORIGIN}\r\n");
+    raw.push_str("Sec-Fetch-Site: same-origin\r\n");
+    raw.push_str("Sec-Fetch-Mode: cors\r\n");
+    if let Some(token) = token {
+        raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(session) = session {
+        raw.push_str(&format!("X-Aether-Session: {session}\r\n"));
+    }
+    if let Some(body) = body {
+        raw.push_str("Content-Type: application/json\r\n");
+        raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    raw.push_str("Connection: close\r\n\r\n");
+    if let Some(body) = body {
+        raw.push_str(body);
+    }
+    exchange(addr, raw.as_bytes())
+}
+
+/// The common case: an authenticated request from this harness's client.
+fn authed(harness: &Harness, method: &str, path: &str, body: Option<&str>) -> Response {
+    request_with_session(
+        harness.addr(),
+        &harness.authority(),
+        method,
+        path,
+        Some(&harness.token()),
+        Some(&harness.session),
+        body,
+    )
 }
 
 fn create_body(task_id: &str, key: &str) -> String {
@@ -354,6 +471,7 @@ fn raw_request(
     origin: Option<&str>,
     fetch_site: Option<&str>,
     token: Option<&str>,
+    session: Option<&str>,
 ) -> String {
     let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(value) = origin {
@@ -366,6 +484,9 @@ fn raw_request(
     if let Some(value) = token {
         raw.push_str(&format!("Authorization: Bearer {value}\r\n"));
     }
+    if let Some(value) = session {
+        raw.push_str(&format!("X-Aether-Session: {value}\r\n"));
+    }
     raw.push_str("Connection: close\r\n\r\n");
     raw
 }
@@ -374,7 +495,7 @@ fn raw_request(
 fn s1_absent_origin_same_origin_get_is_admitted_then_authenticated() {
     let h = Harness::start("s1-get");
     let token = h.token();
-    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("same-origin"), Some(&token));
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("same-origin"), Some(&token), Some(&h.session));
     let response = exchange(h.addr(), raw.as_bytes());
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(response.json()["items"].is_array());
@@ -386,7 +507,7 @@ fn s1_absent_origin_same_origin_head_is_admitted() {
     let token = h.token();
     // HEAD has no route, so the router answers 404 -- but it must NOT be 403,
     // which proves the Origin gate admitted it.
-    let raw = raw_request(&h.authority(), "HEAD", "/api/v1/tasks", None, Some("same-origin"), Some(&token));
+    let raw = raw_request(&h.authority(), "HEAD", "/api/v1/tasks", None, Some("same-origin"), Some(&token), Some(&h.session));
     let response = exchange(h.addr(), raw.as_bytes());
     assert_ne!(response.status, 403, "{}", response.body);
 }
@@ -394,7 +515,7 @@ fn s1_absent_origin_same_origin_head_is_admitted() {
 #[test]
 fn s1_absent_origin_same_origin_get_without_token_is_unauthorized() {
     let h = Harness::start("s1-get-noauth");
-    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("same-origin"), None);
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("same-origin"), None, None);
     let response = exchange(h.addr(), raw.as_bytes());
     // Passing the Origin gate must NOT imply authentication.
     assert_eq!(response.status, 401, "{}", response.body);
@@ -404,7 +525,7 @@ fn s1_absent_origin_same_origin_get_without_token_is_unauthorized() {
 #[test]
 fn s1_absent_origin_head_without_token_is_unauthorized() {
     let h = Harness::start("s1-head-noauth");
-    let raw = raw_request(&h.authority(), "HEAD", "/api/v1/tasks", None, Some("same-origin"), None);
+    let raw = raw_request(&h.authority(), "HEAD", "/api/v1/tasks", None, Some("same-origin"), None, None);
     let response = exchange(h.addr(), raw.as_bytes());
     assert_eq!(response.status, 401, "{}", response.body);
 }
@@ -413,7 +534,7 @@ fn s1_absent_origin_head_without_token_is_unauthorized() {
 fn s1_absent_origin_with_cross_site_is_rejected() {
     let h = Harness::start("s1-cross-site");
     let token = h.token();
-    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("cross-site"), Some(&token));
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("cross-site"), Some(&token), Some(&h.session));
     let response = exchange(h.addr(), raw.as_bytes());
     assert_eq!(response.status, 403, "{}", response.body);
     assert_eq!(response.json()["error"]["code"], "FORBIDDEN_ORIGIN");
@@ -423,7 +544,7 @@ fn s1_absent_origin_with_cross_site_is_rejected() {
 fn s1_absent_origin_with_same_site_is_rejected() {
     let h = Harness::start("s1-same-site");
     let token = h.token();
-    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("same-site"), Some(&token));
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("same-site"), Some(&token), Some(&h.session));
     let response = exchange(h.addr(), raw.as_bytes());
     assert_eq!(response.status, 403, "{}", response.body);
 }
@@ -432,7 +553,7 @@ fn s1_absent_origin_with_same_site_is_rejected() {
 fn s1_absent_origin_with_fetch_site_none_is_rejected() {
     let h = Harness::start("s1-none");
     let token = h.token();
-    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("none"), Some(&token));
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", None, Some("none"), Some(&token), Some(&h.session));
     let response = exchange(h.addr(), raw.as_bytes());
     assert_eq!(response.status, 403, "{}", response.body);
 }
@@ -449,7 +570,7 @@ fn s1_absent_origin_write_methods_are_rejected() {
     ] {
         let h = Harness::start(&format!("s1-write-{label}"));
         let token = h.token();
-        let raw = raw_request(&h.authority(), method, path, None, Some("same-origin"), Some(&token));
+        let raw = raw_request(&h.authority(), method, path, None, Some("same-origin"), Some(&token), Some(&h.session));
         let response = exchange(h.addr(), raw.as_bytes());
         assert_eq!(response.status, 403, "{method} must be rejected: {}", response.body);
     }
@@ -459,7 +580,7 @@ fn s1_absent_origin_write_methods_are_rejected() {
 fn s1_empty_origin_is_not_treated_as_absent() {
     let h = Harness::start("s1-empty-origin");
     let token = h.token();
-    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", Some(""), Some("same-origin"), Some(&token));
+    let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", Some(""), Some("same-origin"), Some(&token), Some(&h.session));
     let response = exchange(h.addr(), raw.as_bytes());
     assert_eq!(response.status, 403, "{}", response.body);
 }
@@ -475,7 +596,7 @@ fn s1_prefix_and_suffix_origin_tricks_are_rejected() {
         "https://127.0.0.1:4173",
         "http://localhost:4173",
     ] {
-        let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", Some(origin), Some("same-origin"), Some(&token));
+        let raw = raw_request(&h.authority(), "GET", "/api/v1/tasks", Some(origin), Some("same-origin"), Some(&token), Some(&h.session));
         let response = exchange(h.addr(), raw.as_bytes());
         assert_eq!(response.status, 403, "origin {origin} must be rejected: {}", response.body);
     }
@@ -485,7 +606,7 @@ fn s1_prefix_and_suffix_origin_tricks_are_rejected() {
 fn s1_bootstrap_without_origin_is_rejected() {
     let h = Harness::start("s1-bootstrap");
     // Bootstrap is a POST, so the absent-Origin exception must not apply.
-    let raw = raw_request(&h.authority(), "POST", "/api/v1/bootstrap", None, Some("same-origin"), None);
+    let raw = raw_request(&h.authority(), "POST", "/api/v1/bootstrap", None, Some("same-origin"), None, None);
     let response = exchange(h.addr(), raw.as_bytes());
     assert_eq!(response.status, 403, "{}", response.body);
     assert_eq!(response.json()["error"]["code"], "FORBIDDEN_ORIGIN");
@@ -517,6 +638,7 @@ fn s1_exact_origin_head_is_not_forbidden() {
         Some("http://127.0.0.1:4173"),
         Some("same-origin"),
         Some(&token),
+        Some(&h.session),
     );
     let response = exchange(h.addr(), raw.as_bytes());
     assert_ne!(response.status, 403, "{}", response.body);
@@ -577,9 +699,11 @@ fn b2_preflight_from_untrusted_origin_is_rejected() {
 #[test]
 fn b2_bootstrap_issues_a_stable_token() {
     let h = Harness::start("bootstrap");
-    let raw = format!(
-        "POST /api/v1/bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        h.authority()
+    // AETHER-LOCAL-IDENTITY-2A-R1: bootstrap requires the live session header.
+    let mut raw = format!(
+        "POST /api/v1/bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\nX-Aether-Session: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        h.authority(),
+        h.session
     );
     let first = exchange(h.addr(), raw.as_bytes());
     assert_eq!(first.status, 200, "{}", first.body);
@@ -1351,5 +1475,374 @@ fn b282_worker_active_maps_to_409_and_its_own_code() {
     assert!(
         !text.contains("still executing"),
         "internal wording must not leak: {text}"
+    );
+}
+
+
+/* -------------------------------------------------------------------------- */
+/*  AETHER-LOCAL-IDENTITY-2A: the bootstrap gate                              */
+/* -------------------------------------------------------------------------- */
+
+/// Request with only an Origin header -- what a local script can trivially send.
+fn raw_bootstrap(authority: &str, session: &str) -> Vec<u8> {
+    format!(
+        "POST /api/v1/bootstrap HTTP/1.1\r\nHost: {authority}\r\nOrigin: {ORIGIN}\r\n\
+         Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n\
+         X-Aether-Session: {session}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// A raw request to an arbitrary path with no bearer token.
+fn raw_no_auth(authority: &str, method: &str, path: &str, session: Option<&str>) -> Vec<u8> {
+    let mut raw = format!(
+        "{} {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {ORIGIN}\r\n\
+         Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n",
+        method
+    );
+    if let Some(session) = session {
+        raw.push_str(&format!("X-Aether-Session: {session}\r\n"));
+    }
+    raw.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+    raw.into_bytes()
+}
+
+/// A raw request carrying a JSON body, with no bearer token.
+fn raw_json_no_auth(authority: &str, path: &str, body: &str) -> Vec<u8> {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {ORIGIN}\r\n\
+         Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+/// The hinge of the whole design: without a login session, a local process that
+/// knows the port cannot mint a bearer token.
+#[test]
+fn bootstrap_is_refused_without_a_local_session() {
+    let h = Harness::start_with_session("bootstrap-locked", false);
+    let response = exchange(h.addr(), &raw_bootstrap(&h.authority(), &h.session));
+    assert_eq!(
+        response.status, 401,
+        "an unauthenticated bootstrap must be refused: {}",
+        response.body
+    );
+    assert!(
+        !response.body.contains(&h.token()),
+        "the token must not appear in a refusal: {}",
+        response.body
+    );
+}
+
+/// And once signed in, the same request succeeds.
+#[test]
+fn bootstrap_succeeds_with_a_local_session() {
+    let h = Harness::start("bootstrap-allowed");
+    let response = exchange(h.addr(), &raw_bootstrap(&h.authority(), &h.session));
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
+/// Logging out kills the ability to bootstrap, immediately.
+#[test]
+fn logout_revokes_the_bootstrap_ability() {
+    let h = Harness::start("bootstrap-logout");
+    assert_eq!(
+        exchange(h.addr(), &raw_bootstrap(&h.authority(), &h.session)).status,
+        200
+    );
+    let logout = exchange(
+        h.addr(),
+        &raw_no_auth(&h.authority(), "POST", "/api/v1/auth/logout", Some(&h.session)),
+    );
+    assert_eq!(logout.status, 200, "{}", logout.body);
+    assert_eq!(
+        exchange(h.addr(), &raw_bootstrap(&h.authority(), &h.session)).status,
+        401,
+        "after logout the token must not be issuable"
+    );
+}
+
+/// Business routes remain closed to a caller with no token.
+#[test]
+fn business_routes_are_refused_without_a_token() {
+    let h = Harness::start_with_session("business-locked", false);
+    for (method, path) in [("GET", "/api/v1/tasks"), ("GET", "/api/v1/events")] {
+        let response = exchange(h.addr(), &raw_no_auth(&h.authority(), method, path, None));
+        assert_eq!(
+            response.status, 401,
+            "{method} {path} must be refused without a token: {}",
+            response.body
+        );
+    }
+}
+
+/// The pre-login surface is exactly what the login page needs, and no more.
+#[test]
+fn the_auth_state_route_is_reachable_without_a_token() {
+    let h = Harness::start_with_session("auth-state", false);
+    let response = exchange(
+        h.addr(),
+        &raw_no_auth(&h.authority(), "GET", "/api/v1/auth/state", None),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    // No user has been created in this fixture.
+    assert_eq!(body["initialized"], serde_json::Value::Bool(false));
+}
+
+/// An unauthenticated caller cannot reach the password-change route.
+#[test]
+fn changing_the_password_needs_a_session() {
+    let h = Harness::start_with_session("password-gate", false);
+    let body = r#"{"current_password":"aaaaaaaa","new_password":"bbbbbbbb"}"#;
+    let response = exchange(
+        h.addr(),
+        &raw_json_no_auth(&h.authority(), "/api/v1/auth/password", body),
+    );
+    assert!(
+        response.status == 401 || response.status == 409,
+        "a password change must not be available without a credential: {}",
+        response.body
+    );
+}
+
+/// Login against a database with no user is refused rather than creating one.
+#[test]
+fn login_without_a_user_does_not_create_one() {
+    let h = Harness::start_with_session("login-nouser", false);
+    let body = r#"{"password":"whatever-password"}"#;
+    let response = exchange(
+        h.addr(),
+        &raw_json_no_auth(&h.authority(), "/api/v1/auth/login", body),
+    );
+    assert_eq!(
+        response.status, 409,
+        "login must not initialise: {}",
+        response.body
+    );
+}
+
+
+/* -------------------------------------------------------------------------- */
+/*  AETHER-LOCAL-IDENTITY-2A-R1: per-request session isolation                */
+/* -------------------------------------------------------------------------- */
+//
+// These prove the fix, not the old behaviour: every case below FAILED before the
+// session header was required on bootstrap and on business routes.
+
+/// Bootstrap with no session header, while somebody IS signed in.
+///
+/// Before the fix this succeeded, because the endpoint only asked "has anybody
+/// in this process signed in". That is the exact hole: a second local process
+/// could bootstrap while the user was signed in.
+#[test]
+fn bootstrap_without_a_session_header_is_refused_even_when_signed_in() {
+    let h = Harness::start("r1-boot-nohdr");
+    let raw = format!(
+        "POST /api/v1/bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\n\
+         Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n",
+        h.authority()
+    );
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(
+        response.status, 401,
+        "a bootstrap with no session header must be refused while signed in: {}",
+        response.body
+    );
+}
+
+/// Bootstrap with a random session id.
+#[test]
+fn bootstrap_with_a_random_session_is_refused() {
+    let h = Harness::start("r1-boot-random");
+    let response = exchange(h.addr(), &raw_bootstrap(&h.authority(), "deadbeef".repeat(8).as_str()));
+    assert_eq!(
+        response.status, 401,
+        "a guessed session must not bootstrap: {}",
+        response.body
+    );
+}
+
+/// A second client with a different session cannot bootstrap into the first's.
+#[test]
+fn a_second_session_cannot_bootstrap_replacing_the_first() {
+    let h = Harness::start("r1-boot-second");
+    // The harness's own session still works.
+    assert_eq!(
+        exchange(h.addr(), &raw_bootstrap(&h.authority(), &h.session)).status,
+        200
+    );
+    // A different (well-formed) value does not.
+    let other = "a".repeat(64);
+    assert_eq!(
+        exchange(h.addr(), &raw_bootstrap(&h.authority(), &other)).status,
+        401,
+        "a session this Host never issued must not bootstrap"
+    );
+}
+
+/// Business API with no session header, despite a valid bearer token.
+#[test]
+fn a_bearer_token_without_a_session_is_refused_on_business_routes() {
+    let h = Harness::start("r1-business-nohdr");
+    let token = h.token();
+    let raw = format!(
+        "GET /api/v1/tasks HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\n\
+         Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n\
+         Authorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+        h.authority()
+    );
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(
+        response.status, 401,
+        "a token alone must not authorize a business route: {}",
+        response.body
+    );
+}
+
+/// Business API with a random session header.
+#[test]
+fn a_random_session_is_refused_on_business_routes() {
+    let h = Harness::start("r1-business-random");
+    let token = h.token();
+    let raw = format!(
+        "GET /api/v1/tasks HTTP/1.1\r\nHost: {}\r\nOrigin: {ORIGIN}\r\n\
+         Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n\
+         Authorization: Bearer {token}\r\nX-Aether-Session: {}\r\n\
+         Connection: close\r\n\r\n",
+        h.authority(),
+        "b".repeat(64)
+    );
+    let response = exchange(h.addr(), raw.as_bytes());
+    assert_eq!(
+        response.status, 401,
+        "a guessed session must not authorize: {}",
+        response.body
+    );
+}
+
+/// After logout the token is useless without a session, and the session is dead.
+#[test]
+fn after_logout_the_old_token_cannot_reach_a_business_route() {
+    let h = Harness::start("r1-logout-token");
+    assert_eq!(authed(&h, "GET", "/api/v1/tasks", None).status, 200);
+    // Log out with the session.
+    assert_eq!(
+        exchange(
+            h.addr(),
+            &raw_no_auth(&h.authority(), "POST", "/api/v1/auth/logout", Some(&h.session))
+        )
+        .status,
+        200
+    );
+    // The old token plus the old session id is now refused.
+    assert_eq!(
+        request_with_session(
+            h.addr(),
+            &h.authority(),
+            "GET",
+            "/api/v1/tasks",
+            Some(&h.token()),
+            Some(&h.session),
+            None
+        )
+        .status,
+        401,
+        "a revoked session must stop authorizing immediately"
+    );
+}
+
+/// Logout with no session header must not end a live session.
+#[test]
+fn an_anonymous_logout_cannot_end_a_live_session() {
+    let h = Harness::start("r1-logout-anon");
+    let response = exchange(
+        h.addr(),
+        &raw_no_auth(&h.authority(), "POST", "/api/v1/auth/logout", None),
+    );
+    assert_eq!(
+        response.status, 401,
+        "an anonymous logout must be refused: {}",
+        response.body
+    );
+    // The legitimate session is untouched.
+    assert_eq!(
+        authed(&h, "GET", "/api/v1/tasks", None).status,
+        200,
+        "an unauthenticated caller must not be able to log the user out"
+    );
+}
+
+/// Logout with the wrong session id must not end a live session either.
+#[test]
+fn a_logout_with_the_wrong_session_cannot_end_the_live_one() {
+    let h = Harness::start("r1-logout-wrong");
+    let response = exchange(
+        h.addr(),
+        &raw_no_auth(
+            &h.authority(),
+            "POST",
+            "/api/v1/auth/logout",
+            Some("c".repeat(64).as_str()),
+        ),
+    );
+    assert_eq!(
+        response.status, 401,
+        "a logout with an unknown session must be refused: {}",
+        response.body
+    );
+    assert_eq!(
+        authed(&h, "GET", "/api/v1/tasks", None).status,
+        200,
+        "the live session must survive a logout attempt with a wrong id"
+    );
+}
+
+/// A repeated logout with the same (now dead) id is harmless.
+#[test]
+fn a_repeated_logout_is_idempotent() {
+    let h = Harness::start("r1-logout-repeat");
+    let first = exchange(
+        h.addr(),
+        &raw_no_auth(&h.authority(), "POST", "/api/v1/auth/logout", Some(&h.session)),
+    );
+    assert_eq!(first.status, 200, "{}", first.body);
+    let second = exchange(
+        h.addr(),
+        &raw_no_auth(&h.authority(), "POST", "/api/v1/auth/logout", Some(&h.session)),
+    );
+    // Nothing is live, so there is nothing to revoke; the end state matches the
+    // request and the call reports success rather than an error.
+    assert_eq!(second.status, 200, "a repeat logout must not error: {}", second.body);
+}
+
+/// A token from a previous Host cannot work against a new one.
+#[test]
+fn a_token_from_a_previous_host_cannot_reach_a_new_one() {
+    let old = Harness::start("r1-restart-old");
+    let old_token = old.token();
+    let old_session = old.session.clone();
+    let new_host = Harness::start("r1-restart-new");
+    // Both a fresh Host: the old credentials name nothing here.
+    let response = request_with_session(
+        new_host.addr(),
+        &new_host.authority(),
+        "GET",
+        "/api/v1/tasks",
+        Some(&old_token),
+        Some(&old_session),
+        None,
+    );
+    assert!(
+        response.status == 401 || response.status == 400,
+        "credentials from a previous Host must not carry over (got {}): {}",
+        response.status,
+        response.body
     );
 }

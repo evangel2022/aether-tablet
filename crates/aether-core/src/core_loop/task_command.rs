@@ -69,11 +69,19 @@ pub enum CommandOrigin {
     /// boundary: any in-crate code can construct it. It exists so the execution
     /// outcome cannot be reached through the ordinary command API.
     ExecutionResult,
+    /// BATCH-2: the internal agent-run path. Allowed to commit a Task outcome
+    /// because for an Agent-backed Task the AgentRun *is* the execution.
+    ///
+    /// The verifier gate is unchanged and still applies: the Runtime only reaches
+    /// here for an attempt the verifier accepted, and `settle_task_from_agent_run`
+    /// refuses once the Task is already terminal. As with `ExecutionResult`, this
+    /// is a crate-internal marker, not an external permission.
+    AgentRun,
 }
 
 impl CommandOrigin {
     const fn can_commit_execution_outcome(self) -> bool {
-        matches!(self, Self::ExecutionResult)
+        matches!(self, Self::ExecutionResult | Self::AgentRun)
     }
 }
 
@@ -369,7 +377,9 @@ struct TaskDeleteReportV1 {
 
 fn validate_origin(origin: CommandOrigin) -> Result<(), TaskCommandError> {
     match origin {
-        CommandOrigin::LocalHost | CommandOrigin::ExecutionResult => Ok(()),
+        CommandOrigin::LocalHost | CommandOrigin::ExecutionResult | CommandOrigin::AgentRun => {
+            Ok(())
+        }
     }
 }
 
@@ -745,10 +755,41 @@ impl TaskCommandProcessor {
         // it re-reads both values in its own transaction and refuses again if the
         // world moved between the two reads.
         let from = parse_status(&snapshot.status)?;
-        if !matches!(
+        // BATCH-3 (R1): a Task may also be deleted while still `queued`, provided
+        // it owns no AgentRun that is actually executing.
+        //
+        // A `queued` Task with a `created` run is the "asked for it, never
+        // submitted it" shape: nothing is running, nothing will run unless
+        // somebody submits, and refusing the delete stranded the row forever.
+        // A `queued` Task with a `running`/`verifying`/`paused` run is *not*
+        // deletable -- that would be a delete used to skip cancellation.
+        //
+        // `running` Tasks stay undeletable for the same reason as before: the
+        // executor owns the row, and the delete must be reached through cancel.
+        let deletable = if matches!(
             from,
             TaskStatus::Completed | TaskStatus::Cancelled | TaskStatus::Failed
         ) {
+            true
+        } else if from == TaskStatus::Queued {
+            // BATCH-3 (R1): "executing" excludes `created`. A run that was created
+            // but never submitted is waiting for a client, not for the executor --
+            // it holds no worker slot and will never run on its own. Treating it
+            // as active stranded the Task forever.
+            //
+            // `planning`/`ready`/`running`/`verifying`/`paused` DO count: those
+            // have been handed to the scheduler or are in the worker now, and
+            // deleting under them would be deleting to skip cancellation.
+            match store.agent_runs_for_task(task_id.as_str()) {
+                Ok(runs) => !runs
+                    .iter()
+                    .any(|run| !run.status.is_terminal() && run.status.as_str() != "created"),
+                Err(error) => return Err(map_persistence_error(&error)),
+            }
+        } else {
+            false
+        };
+        if !deletable {
             return Err(TaskCommandError::InvalidTransition {
                 task_id: task_id.as_str().to_owned(),
                 from,

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TaskDetailSheet } from '@/components/tasks/TaskDetailSheet';
 import { TaskRow } from '@/components/tasks/TaskRow';
 import { TaskToolbar, type TaskFilter } from '@/components/tasks/TaskToolbar';
+import { DeleteTaskDialog } from '@/components/tasks/DeleteTaskDialog';
 import { TaskCreateDialog } from '@/components/tasks/TaskCreateDialog';
 import { Button } from '@/components/ui/Button';
 import { DemoBadge } from '@/components/ui/Badge';
@@ -268,6 +269,30 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
 
   const closeCreate = () => setCreateOpen(false);
 
+  /**
+   * The Task the delete dialog is open for, or `null`.
+   *
+   * Holding the whole record rather than just an id is what lets the dialog show
+   * the title the user is about to lose.
+   */
+  /** One-shot confirmation shown above the list after a successful delete. */
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TaskRecord | null>(null);
+
+  const handleDelete = (task: TaskRecord) => {
+    clearActionError();
+    setActionError(null);
+    setDeleteTarget(task);
+  };
+
+  const handleDeleted = (_taskId: string, replayed: boolean) => {
+    // The engine has already dropped the row. This only announces it -- and says
+    // "already deleted" when the Host replayed an earlier identical request, so a
+    // double click is not reported as a fresh deletion.
+    setActionError(null);
+    setDeleteNotice(replayed ? t('tasks.delete.successReplayed') : t('tasks.delete.success'));
+  };
+
   const trimmedQuery = query.trim();
   const emptyTitle = trimmedQuery
     ? t('tasks.empty.searchTitle')
@@ -351,6 +376,18 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
               </p>
             ) : null}
 
+            {/* The delete confirmation is a one-shot acknowledgement: it is
+                cleared as soon as another action starts, so it never lingers next
+                to a list that has moved on. */}
+            {deleteNotice !== null ? (
+              <p
+                data-testid="tasks-delete-notice"
+                className="mt-3 rounded-[12px] border border-accent/25 bg-accent/[0.05] px-3 py-2 text-[11px] leading-relaxed text-accent-strong"
+              >
+                {deleteNotice}
+              </p>
+            ) : null}
+
             {/* P0-7.3: the demo/simulation note only applies when the demo
                 dataset is the source of truth. In core mode the list is real
                 Host data, so showing it would misreport the product. */}
@@ -429,6 +466,7 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
                   onOpen={openTask}
                   onStart={handleStart}
                   onCancel={handleCancel}
+                  onDelete={handleDelete}
                 />
               </motion.div>
             ))}
@@ -442,6 +480,11 @@ export function TasksPage({ embedded = false }: { embedded?: boolean }) {
         onClose={closeSheet}
         onStart={handleStart}
         onCancel={handleCancel}
+      />
+      <DeleteTaskDialog
+        task={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={handleDeleted}
       />
       <TaskCreateDialog
         open={createOpen}

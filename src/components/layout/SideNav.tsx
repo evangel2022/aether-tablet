@@ -15,7 +15,7 @@ export function SideNav() {
         <button
           type="button"
           onClick={() => navigate('home')}
-          aria-label={t('shell.aetherHomeAria')}
+          aria-label={t('shell.goHomeAria')}
           className="group mx-auto flex size-11 items-center justify-center rounded-2xl transition-transform duration-300 ease-aether hover:scale-[1.04] active:scale-95"
         >
           <span className="relative">

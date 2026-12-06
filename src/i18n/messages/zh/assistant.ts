@@ -5,6 +5,7 @@ const assistant = {
   'assistant.title': '助手',
   'assistant.description': '描述你想要的结果。先审阅计划，确认之后才会运行。',
   'assistant.simulationBadge': '模拟执行',
+  'assistant.coreNotice': '计划确认后由本机 Core 智能体运行时执行，不接触系统命令、文件或进程。',
   'assistant.simulationNotice':
     '所有步骤都以确定性模拟方式运行，不会触碰宿主命令、文件或进程。',
   'assistant.backend.demo': '演示后端',

@@ -6,7 +6,7 @@
  * mapping are all covered without opening a socket.
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_CORE_ORIGIN,
   RustCoreBackend,
@@ -14,8 +14,19 @@ import {
   isLoopbackOrigin,
 } from '@/core/backend/rust-core-backend';
 import { DemoBackend, type DemoTaskStore } from '@/core/backend/demo-backend';
-import { readBackendSelection, resolveCoreOrigin } from '@/core/backend';
+import {
+  createCoreBackend,
+  createTaskBackend,
+  readBackendSelection,
+  resolveCoreOrigin,
+} from '@/core/backend';
 import { TaskBackendError, type CreateTaskRequest } from '@/core/backend/types';
+import {
+  clearLocalProfile,
+  loadLocalProfile,
+  loadOperatorName,
+  saveLocalProfile,
+} from '@/state/settings';
 import type { TaskSnapshot } from '@/core/generated/protocol';
 
 /* -------------------------------------------------------------------------- */
@@ -747,6 +758,180 @@ describe('operator display name header', () => {
 });
 
 /* -------------------------------------------------------------------------- */
+/*  USER-002-R1: the live profile drives the real request header              */
+/* -------------------------------------------------------------------------- */
+//
+// The block above proves `RustCoreBackend` honours whatever `operatorName`
+// returns. These tests close the remaining gap: they wire the *real*
+// `loadOperatorName` -- the function `createCoreBackend` actually passes -- and
+// read the header off the captured request. Nothing here mocks the storage
+// layer's semantics, so a regression in the profile -> header path fails here.
+
+describe('X-Operator-Name from the stored profile', () => {
+  /** An in-memory `Storage`, matching the shape `loadOperatorName` reads. */
+  class MemoryStorage implements Storage {
+    private store = new Map<string, string>();
+    get length(): number {
+      return this.store.size;
+    }
+    clear(): void {
+      this.store.clear();
+    }
+    getItem(key: string): string | null {
+      return this.store.get(key) ?? null;
+    }
+    key(index: number): string | null {
+      return [...this.store.keys()][index] ?? null;
+    }
+    removeItem(key: string): void {
+      this.store.delete(key);
+    }
+    setItem(key: string, value: string): void {
+      this.store.set(key, value);
+    }
+  }
+
+  /** Capture the headers of every request, with bootstrap answered. */
+  function captureHeaders() {
+    const seen: Array<Record<string, string>> = [];
+    const impl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({ ...((init?.headers ?? {}) as Record<string, string>) });
+      const url = String(input);
+      if (url.endsWith('/api/v1/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            session_token: 'token-abc',
+            token_type: 'Bearer',
+            api_version: 1,
+            origin: 'http://127.0.0.1:4173',
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          system_revision: 1,
+          items: [],
+          has_more: false,
+          total: 0,
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    return { impl, seen };
+  }
+
+  /** The header values seen on requests that are not the bootstrap probe. */
+  function operatorHeaders(seen: Array<Record<string, string>>): Array<string | undefined> {
+    return seen.map((headers) => headers['X-Operator-Name']);
+  }
+
+  let storage: MemoryStorage;
+
+  beforeEach(() => {
+    storage = new MemoryStorage();
+    vi.stubGlobal('localStorage', storage);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sends the stored profile name on every request', async () => {
+    saveLocalProfile({ displayName: 'Ada Lovelace', avatarTone: 'blue' });
+
+    const { impl, seen } = captureHeaders();
+    const backend = createCoreBackend(
+      { kind: 'core', origin: DEFAULT_CORE_ORIGIN },
+      impl,
+    );
+
+    await backend.list();
+
+    expect(seen.length).toBeGreaterThan(0);
+    for (const value of operatorHeaders(seen)) {
+      if (value !== undefined) expect(value).toBe('Ada Lovelace');
+    }
+    // At least one authenticated request carried it.
+    expect(operatorHeaders(seen)).toContain('Ada Lovelace');
+  });
+
+  it('sends no header when no profile exists', async () => {
+    expect(loadLocalProfile()).toBeNull();
+
+    const { impl, seen } = captureHeaders();
+    const backend = createCoreBackend(
+      { kind: 'core', origin: DEFAULT_CORE_ORIGIN },
+      impl,
+    );
+
+    await backend.list();
+
+    for (const value of operatorHeaders(seen)) {
+      expect(value).toBeUndefined();
+    }
+  });
+
+  it('stops sending the old name once the profile is reset', async () => {
+    saveLocalProfile({ displayName: 'Ada Lovelace', avatarTone: 'blue' });
+
+    const { impl, seen } = captureHeaders();
+    const backend = createCoreBackend(
+      { kind: 'core', origin: DEFAULT_CORE_ORIGIN },
+      impl,
+    );
+    await backend.list();
+    expect(operatorHeaders(seen)).toContain('Ada Lovelace');
+
+    const before = seen.length;
+    clearLocalProfile();
+    expect(loadLocalProfile()).toBeNull();
+
+    await backend.list();
+
+    const after = operatorHeaders(seen.slice(before));
+    expect(after.length).toBeGreaterThan(0);
+    for (const value of after) {
+      expect(value).toBeUndefined();
+    }
+  });
+
+  it('reports a migrated legacy name', async () => {
+    // No profile object yet -- only the label an older build wrote.
+    storage.setItem('aether-os-operator-name-v1', '  Legacy   Name  ');
+    expect(loadLocalProfile()?.displayName).toBe('Legacy Name');
+    expect(loadOperatorName()).toBe('Legacy Name');
+
+    const { impl, seen } = captureHeaders();
+    const backend = createCoreBackend(
+      { kind: 'core', origin: DEFAULT_CORE_ORIGIN },
+      impl,
+    );
+
+    await backend.list();
+
+    expect(operatorHeaders(seen)).toContain('Legacy Name');
+  });
+
+  it('never sends a whitespace-only name', async () => {
+    storage.setItem('aether-os-operator-name-v1', '   ');
+    expect(loadOperatorName()).toBe('');
+
+    const { impl, seen } = captureHeaders();
+    const backend = createCoreBackend(
+      { kind: 'core', origin: DEFAULT_CORE_ORIGIN },
+      impl,
+    );
+
+    await backend.list();
+
+    for (const value of operatorHeaders(seen)) {
+      expect(value).toBeUndefined();
+    }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /*  P1-3A-8: AgentRun create + submit                                         */
 /* -------------------------------------------------------------------------- */
 //
@@ -993,3 +1178,105 @@ describe('RustCoreBackend: create carries the Task description', () => {
   });
 });
 
+/* -------------------------------------------------------------------------- */
+/*  OSS-3.6-R1: which env object the factory reads                            */
+/* -------------------------------------------------------------------------- */
+//
+// The desktop shell injects the real configuration as `window.__AETHER_ENV__`
+// before the page runs, because a build cannot know the Host port at compile
+// time. Reading `import.meta.env` alone pointed the backend at the default
+// loopback Host while the page was served from the shell's own origin, and the
+// Host refused every call with FORBIDDEN_ORIGIN. These pin the precedence.
+
+describe('createTaskBackend env resolution', () => {
+  /** Capture the headers of every request the backend makes. */
+  function capture() {
+    const seen: string[] = [];
+    const impl = vi.fn(async (input: string | URL | Request) => {
+      seen.push(String(input));
+      const url = String(input);
+      if (url.endsWith('/api/v1/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            session_token: 'token-abc',
+            token_type: 'Bearer',
+            api_version: 1,
+            origin: 'http://127.0.0.1:4173',
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ system_revision: 1, items: [], has_more: false, total: 0 }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    return { impl, seen };
+  }
+
+  afterEach(() => {
+    delete (globalThis as { __AETHER_ENV__?: unknown }).__AETHER_ENV__;
+  });
+
+  it('prefers the injected __AETHER_ENV__ over import.meta.env', async () => {
+    (globalThis as { __AETHER_ENV__?: Record<string, string> }).__AETHER_ENV__ = {
+      VITE_TASK_BACKEND: 'core',
+      VITE_CORE_ORIGIN: 'http://127.0.0.1:4173',
+    };
+    const { impl, seen } = capture();
+
+    const backend = await createTaskBackend({ fetchImpl: impl });
+    await backend.list();
+
+    expect(seen.length).toBeGreaterThan(0);
+    // Every call goes to the injected origin, never the compiled default.
+    expect(seen.every((url) => url.startsWith('http://127.0.0.1:4173/'))).toBe(true);
+  });
+
+  it('falls back past the injected object when it is absent', async () => {
+    // No injection: the factory must still resolve a selection rather than throw
+    // in a test environment that has no Vite env either.
+    const { impl, seen } = capture();
+
+    // `options.env` is the documented escape hatch for exactly this case, so the
+    // assertion here is that the factory accepts it and uses only that origin.
+    const backend = await createTaskBackend({
+      env: { VITE_TASK_BACKEND: 'core', VITE_CORE_ORIGIN: 'http://127.0.0.1:4999' },
+      fetchImpl: impl,
+    });
+    await backend.list();
+
+    expect(seen.every((url) => url.startsWith('http://127.0.0.1:4999/'))).toBe(true);
+  });
+
+  it('lets an explicit options.env win over the injected object', async () => {
+    (globalThis as { __AETHER_ENV__?: Record<string, string> }).__AETHER_ENV__ = {
+      VITE_TASK_BACKEND: 'core',
+      VITE_CORE_ORIGIN: 'http://127.0.0.1:4173',
+    };
+    const { impl, seen } = capture();
+
+    const backend = await createTaskBackend({
+      env: { VITE_TASK_BACKEND: 'core', VITE_CORE_ORIGIN: 'http://127.0.0.1:4888' },
+      fetchImpl: impl,
+    });
+    await backend.list();
+
+    expect(seen.every((url) => url.startsWith('http://127.0.0.1:4888/'))).toBe(true);
+  });
+
+  it('only ever talks to a loopback origin', async () => {
+    (globalThis as { __AETHER_ENV__?: Record<string, string> }).__AETHER_ENV__ = {
+      VITE_TASK_BACKEND: 'core',
+      VITE_CORE_ORIGIN: 'http://127.0.0.1:4173',
+    };
+    const { impl, seen } = capture();
+
+    const backend = await createTaskBackend({ fetchImpl: impl });
+    await backend.list();
+
+    for (const url of seen) {
+      expect(new URL(url).hostname).toBe('127.0.0.1');
+    }
+  });
+});

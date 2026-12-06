@@ -4,6 +4,8 @@ const assistant = {
   'assistant.description':
     'Describe an outcome. Review the plan, then confirm before anything runs.',
   'assistant.simulationBadge': 'Simulation mode',
+  'assistant.coreNotice':
+    'Once you confirm the plan, the local Core agent runtime runs it. It does not touch host commands, files or processes.',
   'assistant.simulationNotice':
     'Every step runs as a deterministic simulation. No host command, file or process is touched.',
   'assistant.backend.demo': 'Demo backend',

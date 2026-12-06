@@ -3,11 +3,12 @@ import { useState } from 'react';
 import { AppearanceSection } from '@/components/settings/AppearanceSection';
 import { DesktopSection } from '@/components/settings/DesktopSection';
 import { PrivacySection, type ResetPhase } from '@/components/settings/PrivacySection';
+import { PasswordSection } from '@/components/settings/PasswordSection';
+import { ProfileSection } from '@/components/settings/ProfileSection';
 import { ProviderSection } from '@/components/settings/ProviderSection';
 import { SettingsNav } from '@/components/settings/SettingsNav';
 import { SystemSection } from '@/components/settings/SystemSection';
 import { SETTINGS_TABS, type SettingsTabId } from '@/components/settings/settings-options';
-import { DemoBadge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { useI18n } from '@/i18n';
@@ -15,7 +16,9 @@ import { cn } from '@/lib/cn';
 
 export function SettingsPage({ embedded = false }: { embedded?: boolean }) {
   const { t } = useI18n();
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('appearance');
+  // USER-002: Profile is the default tab. Someone using the app for the first
+  // time should be able to name themselves before anything else is configurable.
+  const [activeTab, setActiveTab] = useState<SettingsTabId>('profile');
   const [resetPhase, setResetPhase] = useState<ResetPhase>('idle');
 
   const active = SETTINGS_TABS.find((tab) => tab.id === activeTab) ?? SETTINGS_TABS[0];
@@ -59,7 +62,10 @@ export function SettingsPage({ embedded = false }: { embedded?: boolean }) {
               <span className="size-1 rounded-full bg-positive" aria-hidden />
               {t('settings.savedInBrowser')}
             </span>
-            <DemoBadge />
+            {/* OSS-3.6: no page-wide "demo data" badge. Appearance, Desktop,
+                Provider and Profile all persist real values; the sections that
+                are still simulated (Privacy's demo reset, System's telemetry)
+                carry their own notice where it applies. */}
           </div>
           {resetButton}
         </div>
@@ -68,12 +74,7 @@ export function SettingsPage({ embedded = false }: { embedded?: boolean }) {
           eyebrow={t('settings.eyebrow')}
           title={t('settings.title')}
           description={t('settings.description')}
-          actions={
-            <>
-              {resetButton}
-              <DemoBadge />
-            </>
-          }
+          actions={resetButton}
         />
       )}
 
@@ -109,6 +110,16 @@ export function SettingsPage({ embedded = false }: { embedded?: boolean }) {
             )}
           </div>
 
+          {activeTab === 'profile' && (
+          <div className="space-y-3.5">
+            <ProfileSection />
+            {/* AETHER-LOCAL-IDENTITY-2C: the password lives under the profile
+                because there is one local user and no account screen to put it
+                on. Changing it revokes the session, so the gate sends the person
+                back to sign in. */}
+            <PasswordSection />
+          </div>
+        )}
           {activeTab === 'appearance' && <AppearanceSection />}
           {activeTab === 'desktop' && (
             <div className="space-y-3.5">

@@ -34,8 +34,11 @@ const VERSION_TEN_SQL: &str =
 // otherwise agree on.
 const VERSION_ELEVEN_SQL: &str =
     include_str!("../../../migrations/0011_artifact_cleanup_queue.sql");
+// AETHER-LOCAL-IDENTITY-1: the local user profile and password credential.
+const VERSION_TWELVE_SQL: &str =
+    include_str!("../../../migrations/0012_local_identity.sql");
 
-const CHECKSUM_VERSION: u32 = 1;
+pub(super) const CHECKSUM_VERSION: u32 = 1;
 const INITIAL_CHECKSUM: u64 = 16_425_296_560_739_916_283;
 const VERSION_TWO_CHECKSUM: u64 = 3_583_432_469_611_216_262;
 const VERSION_THREE_CHECKSUM: u64 = 2_620_536_609_640_538_348;
@@ -47,15 +50,16 @@ const VERSION_EIGHT_CHECKSUM: u64 = 10_146_948_793_734_634_923;
 const VERSION_NINE_CHECKSUM: u64 = 9_687_629_668_545_884_355;
 const VERSION_TEN_CHECKSUM: u64 = 7_203_859_033_078_042_049;
 const VERSION_ELEVEN_CHECKSUM: u64 = 17_564_208_590_660_522_894;
+const VERSION_TWELVE_CHECKSUM: u64 = 8_472_212_867_198_088_026;
 
-struct MigrationSpec {
-    version: u32,
-    name: &'static str,
-    sql: &'static str,
-    checksum: u64,
+pub(super) struct MigrationSpec {
+    pub(super) version: u32,
+    pub(super) name: &'static str,
+    pub(super) sql: &'static str,
+    pub(super) checksum: u64,
 }
 
-const MIGRATIONS: &[MigrationSpec] = &[
+pub(super) const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 1,
         name: "0001_initial",
@@ -121,6 +125,12 @@ const MIGRATIONS: &[MigrationSpec] = &[
         name: "0011_artifact_cleanup_queue",
         sql: VERSION_ELEVEN_SQL,
         checksum: VERSION_ELEVEN_CHECKSUM,
+    },
+    MigrationSpec {
+        version: 12,
+        name: "0012_local_identity",
+        sql: VERSION_TWELVE_SQL,
+        checksum: VERSION_TWELVE_CHECKSUM,
     },
 ];
 
@@ -270,13 +280,78 @@ pub fn validate_history(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The highest `user_version` that can legitimately still have an empty history.
+///
+/// `0001_initial.sql` states in its own header that "there is no
+/// `schema_migrations` table in P1.3"; the table is created by
+/// `0002_idempotency_versions_and_migration_history.sql`. So a database that has
+/// only reached version 1 has no table at all, and one that has only reached
+/// version 2 has the table and nothing in it. Neither shape has ever had a row
+/// written, and for both the rows have to be backfilled the first time this
+/// build opens the file.
+///
+/// Anything at version 2 or above, though, was migrated by this
+/// `insert_history`: every successful `migrate()` writes one row per version it
+/// passed through, inside the same transaction that raises `user_version`. A v5
+/// file with an empty history therefore contradicts itself -- and a `user_version`
+/// with no history behind it is exactly the shape left behind by a file whose
+/// history was deleted, or by a migration whose rows never committed. Backfilling
+/// it would invent a past rather than record one.
+const MAX_VERSION_WITHOUT_HISTORY: u32 = 1;
+
+/// Record the migration history rows this call must leave behind.
+///
+/// # The three shapes a database can be in
+///
+/// `validate_history` requires `schema_migrations` to hold exactly versions
+/// `1..=user_version`, with no gaps and no extras. Which rows this call owes
+/// depends on how far the file had already got:
+///
+/// * **History present, `1..=from`.** The rows are already there, one per
+///   version. Writing them again is what made a real v8 file fail to open with
+///   `UNIQUE constraint failed: schema_migrations.version`; record only the
+///   migrations this call actually ran, `(from, to]`.
+///
+/// * **History empty, `from <=` [`MAX_VERSION_WITHOUT_HISTORY`].** The table was
+///   either absent (v1) or newly created by this very run (v2 arrived with an
+///   empty table and no rows), because `0001_initial` has no
+///   `schema_migrations` table at all. Those migrations did run -- `user_version`
+///   says so -- and there is no history to contradict them, so backfilling
+///   `1..=to` records the truth.
+///
+/// * **History empty, `from >` [`MAX_VERSION_WITHOUT_HISTORY`].** Refused. A file
+///   at v5 or v8 was migrated by this code, and this code always wrote its
+///   history in the same transaction. An empty table there means the rows were
+///   lost, never committed, or deleted -- the schema and its record disagree, and
+///   synthesising `1..=to` would hide that.
+///
+/// Anything else -- rows present but not exactly `1..=from`, a gap, a version
+/// beyond `user_version`, a name or checksum that does not match -- is a
+/// contradiction too, and is refused before any row is written by
+/// [`verify_history_prefix`].
+///
+/// The whole operation is inside the caller's transaction, so a failure here
+/// rolls back the DDL from this run as well.
 fn insert_history(transaction: &Transaction<'_>, from: u32, to: u32) -> Result<()> {
-    // Backfill history for a version-1 database as well as recording the new
-    // migration. The whole operation is inside the caller's transaction.
-    let _ = from;
+    let history_present = verify_history_prefix(transaction, from)?;
+    // A file with history at `from` already has `1..=from`, so only the
+    // migrations this run applied are new. A file with an empty history has
+    // none of them, so every version up to the target is still owed a row --
+    // but only while an empty history is a shape this version can actually
+    // produce. Past that, an empty table is a lost record, not a young file.
+    let lowest_unrecorded = if history_present {
+        from + 1
+    } else if from <= MAX_VERSION_WITHOUT_HISTORY {
+        1
+    } else {
+        return Err(PersistenceError::SchemaMismatch(format!(
+            "migration history is empty but user_version is {from}: \
+             versions above {MAX_VERSION_WITHOUT_HISTORY} always record their history"
+        )));
+    };
     for migration in MIGRATIONS
         .iter()
-        .filter(|migration| migration.version <= to)
+        .filter(|migration| migration.version >= lowest_unrecorded && migration.version <= to)
     {
         transaction
             .execute(
@@ -297,6 +372,102 @@ fn insert_history(transaction: &Transaction<'_>, from: u32, to: u32) -> Result<(
             })?;
     }
     Ok(())
+}
+
+/// Fail-closed check that `schema_migrations` is either empty or exactly
+/// `1..=from`, matching the embedded migrations.
+///
+/// Returns `true` when the rows are present, `false` when the table is empty.
+///
+/// # What is refused, and why nothing is repaired
+///
+/// A `user_version` of `from` is a claim that migrations `1..=from` ran. If the
+/// history says otherwise -- a gap, a duplicate, a name or checksum that does
+/// not match the embedded SQL -- the two disagree about what the schema is, and
+/// no automatic repair can tell which one is wrong. Deleting rows or rewriting
+/// checksums would paper over a file that may have been edited or produced by a
+/// different build, so this returns the mismatch and leaves the file untouched
+/// for a human to inspect.
+fn verify_history_prefix(transaction: &Transaction<'_>, from: u32) -> Result<bool> {
+    let mut statement = transaction.prepare(
+        "SELECT version, name, checksum, checksum_version
+         FROM schema_migrations ORDER BY version",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut seen = 0_u32;
+    for row in rows {
+        let (stored_version, name, checksum, checksum_version) = row?;
+        let stored_version = u32::try_from(stored_version).map_err(|_| {
+            PersistenceError::SchemaMismatch("invalid migration version".to_owned())
+        })?;
+        seen += 1;
+        // Out-of-range, duplicated or out-of-order rows all land here: the
+        // table has a primary key on `version`, and the query is ordered, so a
+        // duplicate would have to be a different row claiming the same number.
+        if stored_version != seen {
+            return Err(PersistenceError::SchemaMismatch(format!(
+                "migration history is not contiguous at position {seen}: found version {stored_version}"
+            )));
+        }
+        if stored_version > from {
+            return Err(PersistenceError::SchemaMismatch(format!(
+                "migration history contains version {stored_version} beyond user_version {from}"
+            )));
+        }
+        let expected = MIGRATIONS.get(stored_version as usize - 1).ok_or_else(|| {
+            PersistenceError::SchemaMismatch(format!(
+                "no embedded migration for history version {stored_version}"
+            ))
+        })?;
+        if name != expected.name
+            || checksum != expected.checksum.to_string()
+            || checksum_version != i64::from(CHECKSUM_VERSION)
+        {
+            return Err(PersistenceError::SchemaMismatch(format!(
+                "migration history mismatch at version {stored_version}"
+            )));
+        }
+    }
+    if seen == 0 {
+        return Ok(false);
+    }
+    if seen != from {
+        return Err(PersistenceError::SchemaMismatch(format!(
+            "migration history covers {seen} versions but user_version is {from}"
+        )));
+    }
+    Ok(true)
+}
+
+/// The embedded name for `version`, for tests that build a realistic history.
+#[cfg(test)]
+pub(super) fn embedded_name_for_test(version: u32) -> String {
+    MIGRATIONS[version as usize - 1].name.to_owned()
+}
+
+/// The embedded checksum for `version`, as the history column stores it.
+#[cfg(test)]
+pub(super) fn embedded_checksum_for_test(version: u32) -> String {
+    MIGRATIONS[version as usize - 1].checksum.to_string()
+}
+
+/// The checksum scheme version the history column records.
+#[cfg(test)]
+pub(super) fn checksum_version_for_test() -> u32 {
+    CHECKSUM_VERSION
+}
+
+/// Run `validate_history` from a test that lives outside this module.
+#[cfg(test)]
+pub(super) fn validate_history_for_test(connection: &Connection) -> Result<()> {
+    validate_history(connection)
 }
 
 fn validate_embedded_checksums() -> Result<()> {
@@ -469,6 +640,7 @@ mod tests {
 
     #[test]
     fn version_two_upgrades_to_version_three_with_history() {
+        use super::{CHECKSUM_VERSION, MIGRATIONS};
         let path = temp_database("upgrade-v2");
         let mut connection = Connection::open(&path).expect("open temp db");
         let transaction = connection
@@ -478,6 +650,26 @@ mod tests {
         transaction
             .execute_batch(VERSION_TWO_SQL)
             .expect("version two SQL");
+        // A6: a real v2 file carries the rows the migration runner writes. No
+        // production path leaves `user_version = 2` with an empty
+        // `schema_migrations`, and since AETHER-DB-MIGRATION-FIX-1A that shape is
+        // refused rather than backfilled, so the fixture has to be the real one.
+        for version in 1..=2_u32 {
+            transaction
+                .execute(
+                    "INSERT INTO schema_migrations
+                        (version, name, checksum, checksum_version, applied_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        i64::from(version),
+                        MIGRATIONS[version as usize - 1].name,
+                        MIGRATIONS[version as usize - 1].checksum.to_string(),
+                        i64::from(CHECKSUM_VERSION),
+                        1000 + i64::from(version)
+                    ],
+                )
+                .expect("record history");
+        }
         transaction
             .pragma_update(None, "user_version", 2_i64)
             .expect("version two");

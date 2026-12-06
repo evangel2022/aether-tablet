@@ -4,7 +4,7 @@ const agents = {
   'agents.title': '智能体',
   'agents.eyebrow': '协作伙伴',
   'agents.description':
-    '三位专家共同分担工作——每位都有清晰的重点、专属工具和可见的活动轨迹。这里展示的全部是模拟演示数据，并非真实的智能体后端。',
+    '三位专家共同分担工作——每位都有清晰的重点、专属工具和可见的活动轨迹。下方「需要关注的执行」是从 Core 实时读取的真实运行；专家档案与活动轨迹为示例内容。',
   'agents.createPlan': '创建计划',
   'agents.viewTasks': '查看任务',
   'agents.section.title': '你的团队',
@@ -13,8 +13,11 @@ const agents = {
   'agents.workingNow.other': '{count} 位正在工作',
   'agents.summary.one': '1 位专家 · {working} 位执行中 · 无智能体后端',
   'agents.summary.other': '{count} 位专家 · {working} 位执行中 · 无智能体后端',
-  'agents.demoNote.title': '演示沙盒 · 无智能体后端。',
-  'agents.demoNote.body': '状态、进度与活动均为示意内容，仅保存在本地。',
+  'agents.templateNote.title': '配置模板 · 不是已注册的智能体。',
+  'agents.templateNote.body':
+    '下方卡片描述的是可配置的角色模板，其中的状态、进度与统计均为示意内容，本页面无法启动它们。真实执行记录请查看上方的执行恢复。',
+  'agents.demoNote.title': '示例档案 · 真实运行见下方。',
+  'agents.demoNote.body': '这里的专家档案、状态与活动为示例展示；真实任务的执行结果请在「对话」「任务」或下方恢复面板中查看。',
 
   'agents.card.currentFocus': '当前重点',
   'agents.card.focusProgress': '{name} 的重点进度',

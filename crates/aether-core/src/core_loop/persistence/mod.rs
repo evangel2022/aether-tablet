@@ -21,6 +21,7 @@ pub(super) mod error;
 pub(super) mod hashing;
 pub(super) mod execution_result;
 pub(super) mod lifecycle;
+mod local_identity;
 mod migrations;
 pub(super) mod process_owner;
 mod query;
@@ -58,12 +59,29 @@ pub(crate) use schema::{
     TEST_DATABASE_APPLICATION_ID,
 };
 #[allow(unused_imports)]
+// AETHER-LOCAL-IDENTITY: these are the one part of persistence the Host is
+// meant to reach (it authenticates the local user over HTTP). Everything else
+// in this module stays crate-internal; `lib.rs` re-exports only this list.
+pub use local_identity::{
+    LocalIdentityError, LocalIdentityState, LocalUserCredential, LocalUserProfile,
+    AVATAR_TONES,
+};
 pub(crate) use sqlite::{PersistedSystemIdentity, Store, WriteTransaction};
 #[allow(unused_imports)]
 pub(crate) use task_events::MAX_TASK_EVENT_PAGE_SIZE;
 
 #[cfg(test)]
 mod b2_lifecycle_tests;
+#[cfg(test)]
+mod b31_cancel_recovery_tests;
+
+#[cfg(test)]
+mod backup_verification_tests;
+
+#[cfg(test)]
+mod pre_migration_backup_tests;
+#[cfg(test)]
+mod b41_delivery_recovery_tests;
 #[cfg(test)]
 mod b3a_writer_lock_tests;
 #[cfg(test)]

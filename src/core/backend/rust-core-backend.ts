@@ -34,11 +34,13 @@ import {
   type CreateTaskRequest,
   type RecoveryDecisionRecord,
   type TaskBackend,
+  type TaskDeleteResult,
   type TaskEventPage,
   type TaskEventRecord,
   type TaskListPage,
   type TaskListQuery,
   ArtifactSnapshot,
+  ConversationDeleteResult,
   ConversationListPage,
   ConversationSnapshot,
   MessageListPage,
@@ -77,6 +79,15 @@ export interface RustCoreBackendOptions {
    * label for the audit trail, never a credential.
    */
   operatorName?: () => string;
+  /**
+   * AETHER-LOCAL-IDENTITY-2B: returns the live login session id, or `null`.
+   *
+   * The Host requires `X-Aether-Session` on bootstrap and on every business
+   * request. The id is held by the Tauri shell (`auth_get_state` / `auth_login`)
+   * and mirrored here in memory only -- see `auth_ipc.rs` for why it crosses the
+   * IPC boundary at all.
+   */
+  sessionProvider?: () => string | null;
 }
 
 /** True when the URL host resolves to a loopback name/address. */
@@ -116,6 +127,8 @@ export class RustCoreBackend implements TaskBackend {
    * treated as an identity.
    */
   private readonly operatorName: (() => string) | null;
+  /** AETHER-LOCAL-IDENTITY-2B: the live login session id, or `null`. */
+  private readonly sessionProvider: (() => string | null) | null;
   private token: string | null = null;
   private bootstrap: Promise<string> | null = null;
 
@@ -139,6 +152,7 @@ export class RustCoreBackend implements TaskBackend {
     this.fetchImpl = injected ? injected.bind(globalThis) : globalThis.fetch.bind(globalThis);
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.operatorName = options.operatorName ?? null;
+    this.sessionProvider = options.sessionProvider ?? null;
   }
 
   /* ---------------------------------------------------------------------- */
@@ -572,6 +586,102 @@ export class RustCoreBackend implements TaskBackend {
     return { bytes: await response.arrayBuffer(), headers: response.headers };
   }
 
+  /**
+   * Delete a Task through the Host's `DELETE /tasks/{id}`.
+   *
+   * The expected revision is sent for the same reason `cancel` sends it: the
+   * delete must land on the Task the user was looking at. A stale revision is
+   * refused by the Host (409) rather than deleting a newer Task.
+   */
+  async deleteTask(
+    taskId: string,
+    expectedRevision: number,
+    idempotencyKey: string,
+    requestId: string,
+  ): Promise<TaskDeleteResult> {
+    const body = await this.send('DELETE', `/api/v1/tasks/${encodeURIComponent(taskId)}`, {
+      expected_revision: expectedRevision,
+      idempotency_key: idempotencyKey,
+      request_id: requestId,
+    });
+    return this.parseTaskDelete(body, taskId);
+  }
+
+  /**
+   * Delete a conversation through the Host's `DELETE /conversations/{id}`.
+   *
+   * The body carries no scope: the Core decides inside one transaction which
+   * Tasks, messages, runs and files belong to this chat and queues the files for
+   * the cleanup worker. Parsing the counts back is what lets the UI say what was
+   * actually removed instead of assuming.
+   */
+  async deleteConversation(
+    conversationId: string,
+    idempotencyKey: string,
+    requestId: string,
+  ): Promise<ConversationDeleteResult> {
+    const body = await this.send(
+      'DELETE',
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+      { idempotency_key: idempotencyKey, request_id: requestId },
+    );
+    return this.parseConversationDelete(body, conversationId);
+  }
+
+  private parseTaskDelete(value: unknown, expectedTaskId: string): TaskDeleteResult {
+    if (typeof value !== 'object' || value === null) {
+      throw new TaskBackendError('InvalidResponse', {
+        message: 'task delete response was not an object',
+      });
+    }
+    const payload = value as Record<string, unknown>;
+    if (payload.outcome !== 'committed') {
+      throw new TaskBackendError('InvalidResponse', {
+        message: `unexpected delete outcome: ${String(payload.outcome)}`,
+      });
+    }
+    return {
+      taskId: expectedTaskId,
+      outcome: 'committed',
+      replayed: payload.replayed === true,
+    };
+  }
+
+  private parseConversationDelete(
+    value: unknown,
+    expectedConversationId: string,
+  ): ConversationDeleteResult {
+    if (typeof value !== 'object' || value === null) {
+      throw new TaskBackendError('InvalidResponse', {
+        message: 'conversation delete response was not an object',
+      });
+    }
+    const payload = value as Record<string, unknown>;
+    if (payload.outcome !== 'deleted') {
+      throw new TaskBackendError('InvalidResponse', {
+        message: `unexpected delete outcome: ${String(payload.outcome)}`,
+      });
+    }
+    const count = (name: string): number => {
+      const raw = payload[name];
+      return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0;
+    };
+    const taskIds = Array.isArray(payload.deleted_task_ids)
+      ? payload.deleted_task_ids.filter((id): id is string => typeof id === 'string')
+      : [];
+    return {
+      conversationId: expectedConversationId,
+      outcome: 'deleted',
+      deletedMessages: count('deleted_messages'),
+      deletedRuns: count('deleted_runs'),
+      deletedResults: count('deleted_results'),
+      deletedRecoveries: count('deleted_recoveries'),
+      deletedArtifacts: count('deleted_artifacts'),
+      deletedTaskIds: taskIds,
+      queuedCleanups: count('queued_cleanups'),
+    };
+  }
+
   private parseConversation(value: unknown): ConversationSnapshot {
     if (typeof value !== 'object' || value === null) {
       throw new TaskBackendError('InvalidResponse', {
@@ -989,7 +1099,11 @@ export class RustCoreBackend implements TaskBackend {
   }
 
   /** Send an authenticated request and decode its JSON body. */
-  private async send(method: 'GET' | 'POST', path: string, payload?: unknown): Promise<unknown> {
+  private async send(
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    payload?: unknown,
+  ): Promise<unknown> {
     const token = await this.ensureToken();
     const response = await this.rawRequest(method, path, payload, true, token);
 
@@ -1006,7 +1120,7 @@ export class RustCoreBackend implements TaskBackend {
   }
 
   private async rawRequest(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'DELETE',
     path: string,
     payload: unknown,
     authenticated: boolean,
@@ -1014,6 +1128,11 @@ export class RustCoreBackend implements TaskBackend {
   ): Promise<{ status: number; body: unknown }> {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (authenticated && token) headers.Authorization = `Bearer ${token}`;
+    // AETHER-LOCAL-IDENTITY-2B: the Host requires the login session on every
+    // protected request, bootstrap included. It is read per call so a logout
+    // takes effect on the very next request rather than on the next rebuild.
+    const session = this.sessionProvider?.() ?? null;
+    if (session) headers['X-Aether-Session'] = session;
     if (payload !== undefined) headers['Content-Type'] = 'application/json';
     // P1-2E-B2-8.1: the optional operator display name travels as a LABEL, never
     // as a credential. The Host cleans it again and records it only in the audit

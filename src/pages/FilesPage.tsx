@@ -1,5 +1,5 @@
-import { ChevronLeft, FolderOpen, LockKeyhole, RotateCcw, SearchX } from 'lucide-react';
-import { useState } from 'react';
+import { ChevronLeft, Download, FolderOpen, LockKeyhole, RotateCcw, SearchX } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { FileGrid } from '@/components/files/FileGrid';
 import { FileList } from '@/components/files/FileList';
 import { FilePreview } from '@/components/files/FilePreview';
@@ -21,6 +21,8 @@ import { PageHeader } from '@/components/ui/PageHeader';
 import { DEMO_FILES, STARTER_FOLDER_ID } from '@/data/files';
 import { useI18n } from '@/i18n';
 import { cn } from '@/lib/cn';
+import { sharedBackend } from '@/core/backend';
+import type { ArtifactSnapshot, ConversationSnapshot } from '@/core/backend/types';
 import type { FileEntry } from '@/types';
 
 export function FilesPage({ embedded = false }: { embedded?: boolean }) {
@@ -29,6 +31,70 @@ export function FilesPage({ embedded = false }: { embedded?: boolean }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [view, setView] = useState<FileView>('list');
+
+  // OSS-3.7: the real artifacts the Core holds, grouped by the conversation that
+  // produced them.
+  //
+  // These are the files Aether actually wrote — the same bytes the Chat page can
+  // download — as opposed to the seeded tree below, which is illustrative. They
+  // are read once on mount; the browser tree is unrelated state and keeps
+  // working when the read fails.
+  const [artifacts, setArtifacts] = useState<
+    { conversation: ConversationSnapshot; items: ArtifactSnapshot[] }[]
+  >([]);
+  const [artifactsLoading, setArtifactsLoading] = useState(true);
+  const [artifactsError, setArtifactsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const backend = await sharedBackend();
+        if (!backend.conversations) {
+          if (active) setArtifactsLoading(false);
+          return;
+        }
+        const page = await backend.conversations();
+        const groups = await Promise.all(
+          page.items.map(async (conversation) => ({
+            conversation,
+            items: backend.conversationArtifacts
+              ? await backend.conversationArtifacts(conversation.conversation_id)
+              : [],
+          })),
+        );
+        if (active) setArtifacts(groups.filter((group) => group.items.length > 0));
+      } catch {
+        if (active) setArtifactsError(t('files.artifacts.unavailable'));
+      } finally {
+        if (active) setArtifactsLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    // `t` intentionally omitted: this reads once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const downloadArtifact = useCallback(
+    async (artifact: ArtifactSnapshot) => {
+      try {
+        const backend = await sharedBackend();
+        if (!backend.downloadArtifact) return;
+        const { bytes } = await backend.downloadArtifact(artifact.artifact_id);
+        const url = URL.createObjectURL(new Blob([bytes], { type: artifact.media_type }));
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = artifact.filename;
+        anchor.click();
+        URL.revokeObjectURL(url);
+      } catch {
+        setArtifactsError(t('files.artifacts.downloadFailed'));
+      }
+    },
+    [t],
+  );
 
   const currentFolder =
     getFileEntry(currentFolderId) ?? getFileEntry(ROOT_FOLDER_ID) ?? DEMO_FILES[0];
@@ -111,6 +177,67 @@ export function FilesPage({ embedded = false }: { embedded?: boolean }) {
             }
           />
         )}
+
+        {/* OSS-3.7: what Aether actually produced, before the seeded tree. */}
+        <section
+          aria-label={t('files.artifacts.title')}
+          data-testid="files-artifacts"
+          className={cn(
+            'shrink-0 rounded-[20px] border border-line/[0.075] bg-surface/45 p-3.5 backdrop-blur-sm',
+            embedded ? 'mt-3' : 'mt-4',
+          )}
+        >
+          <div className="flex items-baseline justify-between gap-3">
+            <h2 className="text-[12px] font-semibold text-ink">{t('files.artifacts.title')}</h2>
+            <p className="text-[10px] text-muted">{t('files.artifacts.description')}</p>
+          </div>
+          {artifactsError !== null && (
+            <p className="mt-2 text-[10.5px] text-warning" data-testid="files-artifacts-error">
+              {artifactsError}
+            </p>
+          )}
+          {artifactsLoading ? (
+            <p className="mt-2 text-[10.5px] text-muted">{t('files.artifacts.loading')}</p>
+          ) : artifacts.length === 0 && artifactsError === null ? (
+            <p
+              className="mt-2 text-[10.5px] text-muted"
+              data-testid="files-artifacts-empty"
+            >
+              {t('files.artifacts.empty')}
+            </p>
+          ) : (
+            <div className="mt-2 space-y-2">
+              {artifacts.map((group) => (
+                <div key={group.conversation.conversation_id}>
+                  <p className="truncate text-[10px] font-medium text-muted">
+                    {group.conversation.title || t('files.artifacts.untitled')}
+                  </p>
+                  <ul className="mt-1 flex flex-wrap gap-1.5">
+                    {group.items.map((item) => (
+                      <li key={item.artifact_id}>
+                        <button
+                          type="button"
+                          onClick={() => void downloadArtifact(item)}
+                          data-testid={`files-artifact-${item.artifact_id}`}
+                          className="flex items-center gap-1.5 rounded-[10px] border border-line/[0.09] bg-surface px-2 py-1 text-[10.5px] text-ink-2 transition-colors hover:border-accent/30 hover:text-ink"
+                          title={t('files.artifacts.download', { name: item.filename })}
+                        >
+                          <Download className="size-3 shrink-0" strokeWidth={1.9} aria-hidden />
+                          <span className="max-w-[180px] truncate">{item.filename}</span>
+                          <span className="text-muted">
+                            {item.size_bytes < 1024
+                              ? `${item.size_bytes} B`
+                              : `${Math.round(item.size_bytes / 1024)} KB`}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
 
         <section
           aria-label={t('files.browser')}

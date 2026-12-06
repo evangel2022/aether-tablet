@@ -8,6 +8,17 @@
 pub mod acl;
 #[cfg(windows)]
 pub mod dpapi;
+// AETHER-LOCAL-IDENTITY-2C: the UAC-elevated password-reset helper launcher and
+// the elevation checks that make its verdict trustworthy.
+#[cfg(windows)]
+pub mod uac_reset;
+// AETHER-LOCAL-IDENTITY-2C-R1: what "this process is our helper" actually means.
+// A handle-based identity check, because a pid alone can be recycled.
+#[cfg(windows)]
+pub mod process_identity;
+// AETHER-LOCAL-IDENTITY-2C-R2: Authenticode verification for the reset helper.
+#[cfg(windows)]
+pub mod authenticode;
 
 use std::path::Path;
 

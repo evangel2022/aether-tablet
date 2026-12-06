@@ -11,6 +11,9 @@ const agents = {
   'agents.workingNow.other': '{count} working now',
   'agents.summary.one': '1 specialist · {working} working · no agent backend',
   'agents.summary.other': '{count} specialists · {working} working · no agent backend',
+  'agents.templateNote.title': 'Configuration template · not a registered agent.',
+  'agents.templateNote.body':
+    'The cards below describe configurable role templates. Their status, progress and statistics are illustrative, and nothing on this page can start them. Live execution records are in the recovery section above.',
   'agents.demoNote.title': 'Demo sandbox · no agent backend.',
   'agents.demoNote.body': 'Statuses, progress and activity are illustrative and stored locally.',
 

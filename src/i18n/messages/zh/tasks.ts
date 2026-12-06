@@ -199,6 +199,16 @@ const tasks = {
     'tasks.recovery.field.recoveryStateNone': '无',
     'tasks.recovery.field.failureCode': '失败码',
     'tasks.recovery.readOnlyNote': '只读视图。本版本不提供对未决运行做出决策的操作。',
+    // P1-8-2 surface: deleting a Task (distinct from cancelling it).
+    'tasks.delete.action': '删除',
+    'tasks.delete.title': '删除此任务？',
+    'tasks.delete.description': '任务及其产出将被永久移除，此操作无法撤销。',
+    'tasks.delete.confirm': '删除任务',
+    'tasks.delete.cancelling': '删除中',
+    'tasks.delete.cancel': '保留',
+    'tasks.delete.success': '任务已删除。',
+    'tasks.delete.successReplayed': '该任务此前已删除。',
+    'tasks.delete.failed': '无法删除该任务。',
 } satisfies Record<keyof TasksMessages, string>;
 
 export default tasks;

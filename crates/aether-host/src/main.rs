@@ -149,6 +149,7 @@ fn database_path(root: &std::path::Path) -> PathBuf {
     root.join("state.sqlite3")
 }
 
+
 /// P1-3A-5: build the DPAPI-backed credential provider for `data_root`.
 ///
 /// Reading the store defensively: a missing or unreadable store is a normal
@@ -419,6 +420,9 @@ fn run_command(
             if let Some(diagnostics) = recovery_diagnostics_json(&error) {
                 eprintln!("recovery_diagnostics={diagnostics}");
             }
+            if let Some(diagnostics) = backup_diagnostics_json(&error) {
+                eprintln!("backup_diagnostics={diagnostics}");
+            }
             return ExitCode::from(EXIT_STARTUP_FAILED);
         }
     };
@@ -564,6 +568,9 @@ fn serve_command(
             if let Some(diagnostics) = recovery_diagnostics_json(&error) {
                 eprintln!("recovery_diagnostics={diagnostics}");
             }
+            if let Some(diagnostics) = backup_diagnostics_json(&error) {
+                eprintln!("backup_diagnostics={diagnostics}");
+            }
             return ExitCode::from(EXIT_STARTUP_FAILED);
         }
     };
@@ -610,7 +617,16 @@ fn serve_command(
             None => aether_core::persistent_core::
                 start_application_runtime_with_blocking_agent_executor(core),
         };
-        match http_host::start_http_host_with_artifact_store(runtime, port) {
+        // AETHER-LOCAL-IDENTITY-2B: the auth routes need a handle on the
+        // identity tables. Without this the Host starts with no identity store
+        // and every `/api/v1/auth/*` call answers 503 -- which is exactly what
+        // the first desktop run showed.
+        let identity = aether_host::local_identity_host::IdentityStore::new(db_path.clone());
+        match http_host::start_http_host_with_artifact_store_and_identity(
+            runtime,
+            identity,
+            port,
+        ) {
             Ok(host) => host,
             Err(error) => {
                 eprintln!("startup_failed stage=http_listener error={error}");
@@ -650,13 +666,15 @@ fn serve_command(
                         return ExitCode::from(EXIT_STARTUP_FAILED);
                     }
                 };
-            match http_host::start_http_host_with_artifact_store(
+            let identity = aether_host::local_identity_host::IdentityStore::new(db_path.clone());
+            match http_host::start_http_host_with_artifact_store_and_identity(
                 aether_core::persistent_core::
                     start_application_runtime_with_agent_executor_and_store(
                         core,
                         agent_executor,
                         Arc::clone(&artifact_store),
                     ),
+                identity,
                 port,
             ) {
                 Ok(host) => host,
@@ -666,14 +684,18 @@ fn serve_command(
                 }
             }
         }
-        None => match http_host::start_http_host_from_core(core, port) {
+        None => {
+            let identity =
+                aether_host::local_identity_host::IdentityStore::new(db_path.clone());
+            match http_host::start_http_host_from_core_with_identity(core, identity, port) {
             Ok(host) => host,
             Err(error) => {
                 // A listener failure must fail startup, never run without the API.
                 eprintln!("startup_failed stage=http_listener error={error}");
                 return ExitCode::from(EXIT_STARTUP_FAILED);
             }
-        },
+            }
+        }
     };
     // Report the authority only. The session token is deliberately never
     // printed; clients obtain it through the loopback bootstrap endpoint.
@@ -740,6 +762,44 @@ fn recovery_diagnostics_json(error: &StartupError) -> Option<String> {
         StartupError::RecoveryUnresolvedWithDiagnostics { diagnostics, .. } => diagnostics.to_json(),
         _ => None,
     }
+}
+
+/// A structurally tagged line describing a refused pre-migration backup.
+///
+/// AETHER-DB-BACKUP-ERROR-UX-1. The desktop shell reads Host stderr, and a
+/// free-text `startup_failed ... error=backup failed: ...` line is not something
+/// it can classify without guessing. This emits one extra line whose payload is
+/// a small JSON object: the shell parses it, decides which guidance to show, and
+/// never has to pattern-match prose.
+///
+/// # What is in it, and what is not
+///
+/// `detail` is the Core's diagnostic text verbatim. It names the backup
+/// directory and the SQLite message, which is exactly what the person needs to
+/// act on, and it never contains a password, a token or an API key — the backup
+/// path has no credentials in it. The object is emitted only for
+/// [`StartupError::BackupFailed`]; every other startup failure keeps its
+/// existing output byte-for-byte.
+fn backup_diagnostics_json(error: &StartupError) -> Option<String> {
+    let StartupError::BackupFailed(detail) = error else {
+        return None;
+    };
+    let payload = serde_json::json!({
+        "kind": "backup_failed",
+        "detail": detail,
+        "backup_dir": backup_dir_for_diagnostics(),
+    });
+    serde_json::to_string(&payload).ok()
+}
+
+/// The directory a refused backup would have been written to, for the UI.
+///
+/// Mirrors `aether_core`'s layout without reaching into its private module: the
+/// backups live in a `backups` directory beside the database, and the database
+/// is `<data_root>/state.sqlite3`.
+fn backup_dir_for_diagnostics() -> Option<String> {
+    let root = data_root().ok()?;
+    Some(root.join("backups").display().to_string())
 }
 
 /// P1-3A-7: store an LLM API key, read from stdin.

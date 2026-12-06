@@ -149,8 +149,25 @@ pub fn clear_api_key(paths: &SettingsPaths) -> Result<ProviderStatus, String> {
 
 /// The environment the Host needs, as `(name, value)` pairs.
 ///
-/// `None` when nothing is configured, which is what keeps the Host on its own
-/// deterministic default instead of starting with an empty provider.
+/// AETHER-PRODUCT-CORE-2: one authority, two sources.
+///
+/// The settings file is authoritative when it holds a valid provider selection --
+/// that is what the settings screen writes and what the user last chose. When it
+/// does not, the three variables are taken from the environment instead, because
+/// an operator who configured `AETHER_LLM_*` for `aether-core` directly expects
+/// the desktop shell to honour the same configuration. Before this, the two
+/// disagreed: `aether-core serve` read the variables, the shell reported
+/// "provider not configured yet" and started the Host on the deterministic
+/// default, so a configured model silently never ran.
+///
+/// The precedence is deliberate and narrow:
+///   1. a *valid* settings file   -- the user's explicit choice in the UI
+///   2. the process environment  -- an operator's explicit configuration
+///   3. nothing                  -- the Host keeps its own default
+///
+/// An invalid settings file is treated as absent rather than as an error: it
+/// means the screen holds a half-typed value, and falling back to a working
+/// configuration beats refusing to start the model.
 ///
 /// The API key is **not** here. It is read from `credentials.bin` by the Host
 /// itself through DPAPI; a key on a command line would be visible to every process
@@ -158,14 +175,35 @@ pub fn clear_api_key(paths: &SettingsPaths) -> Result<ProviderStatus, String> {
 #[must_use]
 pub fn host_environment(paths: &SettingsPaths) -> Option<Vec<(String, String)>> {
     let config = paths.config().load();
-    if config.validation_error().is_some() {
-        return None;
+    if config.validation_error().is_none() {
+        return Some(vec![
+            ("AETHER_LLM_PROVIDER".to_owned(), config.provider),
+            ("AETHER_LLM_MODEL".to_owned(), config.model),
+            ("AETHER_LLM_ENDPOINT".to_owned(), config.endpoint),
+        ]);
     }
-    Some(vec![
-        ("AETHER_LLM_PROVIDER".to_owned(), config.provider),
-        ("AETHER_LLM_MODEL".to_owned(), config.model),
-        ("AETHER_LLM_ENDPOINT".to_owned(), config.endpoint),
-    ])
+    // No usable settings: mirror the environment the shell itself was given. All
+    // three must be present, because a provider without a model is not a
+    // configuration the Host can use, and guessing one would be inventing a
+    // choice the operator did not make.
+    let read = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    match (
+        read("AETHER_LLM_PROVIDER"),
+        read("AETHER_LLM_MODEL"),
+        read("AETHER_LLM_ENDPOINT"),
+    ) {
+        (Some(provider), Some(model), Some(endpoint)) => Some(vec![
+            ("AETHER_LLM_PROVIDER".to_owned(), provider),
+            ("AETHER_LLM_MODEL".to_owned(), model),
+            ("AETHER_LLM_ENDPOINT".to_owned(), endpoint),
+        ]),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -274,8 +312,55 @@ mod tests {
 
     #[test]
     fn an_unconfigured_host_gets_no_environment() {
+        // AETHER-PRODUCT-CORE-2: this used to assert `None` unconditionally. The
+        // function now falls back to `AETHER_LLM_*` when the settings file has no
+        // valid selection, so "unconfigured" has to mean *both* sources empty.
+        // The variables are cleared for the duration of this test and restored
+        // afterwards, so the assertion is about this function and not about
+        // whatever the developer's shell happens to export.
         let p = paths("noenv");
-        assert!(host_environment(&p).is_none());
+        let names = ["AETHER_LLM_PROVIDER", "AETHER_LLM_MODEL", "AETHER_LLM_ENDPOINT"];
+        let saved: Vec<Option<String>> = names.iter().map(|n| std::env::var(n).ok()).collect();
+        for name in names {
+            // SAFETY: single-threaded test process; the values are restored below.
+            unsafe { std::env::remove_var(name) };
+        }
+        let empty = host_environment(&p);
+        for (name, value) in names.iter().zip(saved) {
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+        assert!(empty.is_none(), "no settings and no environment must be None");
+        let _ = std::fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn the_environment_is_used_when_no_settings_exist() {
+        // AETHER-PRODUCT-CORE-2: the shell and `aether-core serve` must agree on
+        // where the LLM configuration comes from. With no settings file, the three
+        // variables are mirrored through.
+        let p = paths("envfallback");
+        let names = ["AETHER_LLM_PROVIDER", "AETHER_LLM_MODEL", "AETHER_LLM_ENDPOINT"];
+        let saved: Vec<Option<String>> = names.iter().map(|n| std::env::var(n).ok()).collect();
+        // SAFETY: single-threaded test process; the values are restored below.
+        unsafe {
+            std::env::set_var("AETHER_LLM_PROVIDER", "deepseek");
+            std::env::set_var("AETHER_LLM_MODEL", "deepseek-chat");
+            std::env::set_var("AETHER_LLM_ENDPOINT", "https://api.deepseek.com");
+        }
+        let env = host_environment(&p);
+        for (name, value) in names.iter().zip(saved) {
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+        let pairs = env.expect("the environment must be mirrored");
+        assert_eq!(pairs[0].1, "deepseek");
+        assert_eq!(pairs[1].1, "deepseek-chat");
+        assert_eq!(pairs[2].1, "https://api.deepseek.com");
         let _ = std::fs::remove_dir_all(&p.data_dir);
     }
 

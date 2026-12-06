@@ -352,6 +352,11 @@ impl Store {
             });
         }
         configure_writable_connection(&connection, busy_timeout_ms)?;
+        // AETHER-DB-PRE-MIGRATION-BACKUP-1: snapshot the database before any DDL
+        // runs. Fail-closed: if this returns Err the open fails and nothing is
+        // migrated. A file that is already at the current version, or that does
+        // not exist yet, needs no copy and the guard says so.
+        let _backup = backup_before_migration(&connection, &path)?;
         let migration = migrate(&mut connection)?;
         validate_schema_version(&connection)?;
         validate_schema_objects(&connection)?;
@@ -948,7 +953,7 @@ impl Store {
         self.quarantine_reason.as_deref()
     }
 
-    fn ensure_writable(&self) -> Result<()> {
+    pub(super) fn ensure_writable(&self) -> Result<()> {
         self.ensure_readable()?;
         #[cfg(not(test))]
         if self.writer_lease.is_none() {
@@ -2460,6 +2465,285 @@ use rusqlite::OptionalExtension as _;
     }
 }
 
+/* -------------------------------------------------------------------------- */
+/*  AETHER-DB-PRE-MIGRATION-BACKUP-1                                          */
+/* -------------------------------------------------------------------------- */
+
+/// Directory, next to the database, that holds pre-migration backups.
+pub(super) fn pre_migration_backup_dir(db_path: &Path) -> PathBuf {
+    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join("backups")
+}
+
+/// What a pre-migration backup attempt produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PreMigrationBackup {
+    /// Nothing was backed up: the file does not exist yet, or it is already at
+    /// [`CURRENT_SCHEMA_VERSION`] so `migrate()` will apply nothing.
+    NotNeeded(NotNeededReason),
+    /// A verified snapshot is on disk at this path.
+    Created { path: PathBuf, pages: i64 },
+}
+
+/// Why no backup was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotNeededReason {
+    /// `user_version` already equals [`CURRENT_SCHEMA_VERSION`].
+    AlreadyCurrent,
+    /// The caller asked to skip the guard (tests that are not about the guard).
+    Disabled,
+}
+
+/// Back up the database before this open is allowed to run migrations.
+/// **Fail-closed: returns `Err` and the caller must not migrate.**
+///
+/// # Where this sits, and why
+///
+/// `open_with_busy_timeout_internal` reads the file's version with a read-only
+/// probe, opens the writable connection, rejects an unsupported target, then
+/// configures the connection and calls `migrate()`. This runs after the
+/// version is known and *before* `migrate()`, so nothing here can be looking at
+/// a half-migrated file. The DDL has not run yet at this point.
+///
+/// # Why not `Store::backup_to`
+///
+/// `backup_to` is an `&self` method: it needs a finished `Store`, and a `Store`
+/// only exists after `migrate()` has already changed the schema. The snapshot is
+/// therefore taken through a second, read-only connection opened here.
+///
+/// # Why not copy the file
+///
+/// These databases run in WAL mode, and committed rows can still live in `-wal`
+/// until a checkpoint -- the live Core database has a `-wal` larger than its
+/// main file. A plain copy would open cleanly and silently be missing data.
+/// `VACUUM INTO` reads the database (main file plus WAL) under one transaction
+/// and writes a self-contained file with no sidecar.
+///
+/// # What is verified before the snapshot counts as a backup
+///
+/// 1. `PRAGMA quick_check` on the snapshot.
+/// 2. Its `user_version` equals the source's.
+/// 3. Its `schema_migrations` rows equal the source's, so the backup provably
+///    describes the same schema state.
+///
+/// The snapshot is written under a `.partial` name and renamed into place only
+/// after those checks pass, so an interrupted run cannot leave a file that looks
+/// like a usable backup.
+///
+/// # Errors
+///
+/// [`PersistenceError::BackupFailed`] for any I/O, SQLite or verification
+/// failure: an unreadable source, a backup directory that cannot be created, a
+/// name that already exists, or insufficient disk space. `VACUUM INTO` fails
+/// rather than overwriting, so an existing valid backup is never replaced.
+pub(super) fn backup_before_migration(
+    connection: &Connection,
+    db_path: &Path,
+) -> Result<PreMigrationBackup> {
+    let from_version = schema_version(connection)?;
+    if from_version == CURRENT_SCHEMA_VERSION {
+        return Ok(PreMigrationBackup::NotNeeded(
+            NotNeededReason::AlreadyCurrent,
+        ));
+    }
+
+    // Read the source through the connection the caller already holds, so the
+    // history compared below is the history this open is about to extend.
+    let source_history = read_history_signature(connection, from_version)?;
+
+    let dir = pre_migration_backup_dir(db_path);
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        PersistenceError::BackupFailed(format!(
+            "create backup directory {}: {}",
+            dir.display(),
+            error.kind()
+        ))
+    })?;
+
+    let file_name = format!(
+        "{}.v{from_version}-to-v{}.{}.pid{}.{}.sqlite3",
+        db_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "state.sqlite3".to_owned()),
+        CURRENT_SCHEMA_VERSION,
+        utc_stamp(),
+        std::process::id(),
+        backup_nonce()
+    );
+    let final_path = dir.join(&file_name);
+    if final_path.exists() {
+        return Err(PersistenceError::BackupFailed(format!(
+            "a backup already exists at {}",
+            final_path.display()
+        )));
+    }
+    let staging_path = dir.join(format!("{file_name}.partial"));
+    if staging_path.exists() {
+        std::fs::remove_file(&staging_path).map_err(|error| {
+            PersistenceError::BackupFailed(format!(
+                "remove stale partial {}: {}",
+                staging_path.display(),
+                error.kind()
+            ))
+        })?;
+    }
+
+    // `VACUUM INTO` on a read-only second connection: it reads main file plus
+    // WAL under one transaction and refuses to overwrite an existing target.
+    let snapshot = (|| -> Result<()> {
+        let reader = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| {
+                PersistenceError::BackupFailed(format!("open source read-only: {error}"))
+            })?;
+        reader
+            .busy_timeout(Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS))
+            .map_err(|error| PersistenceError::BackupFailed(error.to_string()))?;
+        reader
+            .execute("VACUUM INTO ?1", params![path_for_sqlite(&staging_path)])
+            .map_err(|error| {
+                PersistenceError::BackupFailed(format!(
+                    "VACUUM INTO {}: {error}",
+                    staging_path.display()
+                ))
+            })?;
+        Ok(())
+    })();
+    if let Err(error) = snapshot {
+        let _ = std::fs::remove_file(&staging_path);
+        return Err(error);
+    }
+
+    let verification = (|| -> Result<i64> {
+        let backup = Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| PersistenceError::BackupFailed(format!("open snapshot: {error}")))?;
+        check_pragma(&backup, "quick_check").map_err(|error| {
+            PersistenceError::BackupFailed(format!("snapshot quick_check: {error}"))
+        })?;
+        let backup_version = schema_version(&backup)?;
+        if backup_version != from_version {
+            return Err(PersistenceError::BackupFailed(format!(
+                "snapshot user_version {backup_version} does not match source {from_version}"
+            )));
+        }
+        if read_history_signature(&backup, backup_version)? != source_history {
+            return Err(PersistenceError::BackupFailed(
+                "snapshot migration history does not match the source".to_owned(),
+            ));
+        }
+        backup
+            .query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+            .map_err(|error| PersistenceError::BackupFailed(format!("page_count: {error}")))
+    })();
+
+    let pages = match verification {
+        Ok(pages) => pages,
+        Err(error) => {
+            let _ = std::fs::remove_file(&staging_path);
+            return Err(error);
+        }
+    };
+
+    std::fs::rename(&staging_path, &final_path).map_err(|error| {
+        let _ = std::fs::remove_file(&staging_path);
+        PersistenceError::BackupFailed(format!(
+            "publish backup to {}: {}",
+            final_path.display(),
+            error.kind()
+        ))
+    })?;
+
+    Ok(PreMigrationBackup::Created {
+        path: final_path,
+        pages,
+    })
+}
+
+/// `(version, name, checksum)` for every history row, ordered by version.
+///
+/// A v1 database has no `schema_migrations` table at all; that is reported as an
+/// empty vector so a v1 source and a v1 snapshot compare equal.
+pub(super) fn read_history_signature(
+    connection: &Connection,
+    version: u32,
+) -> Result<Vec<(i64, String, String)>> {
+    let has_table: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_table == 0 {
+        if version >= 2 {
+            return Err(PersistenceError::BackupFailed(format!(
+                "user_version is {version} but schema_migrations is missing"
+            )));
+        }
+        return Ok(Vec::new());
+    }
+    let mut statement =
+        connection.prepare("SELECT version, name, checksum FROM schema_migrations ORDER BY version")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// `YYYY-MM-DDTHH-MM-SSZ` for the current time, without a date crate.
+fn utc_stamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}Z",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a civil date.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
+    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// A per-process discriminator so two backups in the same second cannot collide.
+///
+/// The Core has no RNG dependency and this task must not add one. Uniqueness
+/// comes from the process id in the name plus a monotonic counter and the
+/// sub-second clock.
+fn backup_nonce() -> String {
+    static BACKUP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BACKUP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    format!("{nanos:09x}{seq:04x}")
+}
+
+
+
 /// A write transaction wrapper exposing controlled persistence primitives.
 pub struct WriteTransaction<'a> {
     transaction: Transaction<'a>,
@@ -3257,7 +3541,7 @@ fn validate_command_request(request: &CommandRequest) -> Result<()> {
     Ok(())
 }
 
-fn configure_writable_connection(connection: &Connection, busy_timeout_ms: u64) -> Result<()> {
+pub(super) fn configure_writable_connection(connection: &Connection, busy_timeout_ms: u64) -> Result<()> {
     connection.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
@@ -4521,7 +4805,7 @@ fn quick_check_connection(connection: &Connection) -> Result<()> {
     check_pragma(connection, "quick_check")
 }
 
-fn check_pragma(connection: &Connection, pragma: &str) -> Result<()> {
+pub(super) fn check_pragma(connection: &Connection, pragma: &str) -> Result<()> {
     let mut statement = connection.prepare(&format!("PRAGMA {pragma}"))?;
     let mut rows = statement.query([])?;
     let mut saw_row = false;
@@ -5443,8 +5727,36 @@ fn delete_task_cascade(
         .optional()
         .map_err(PersistenceError::from)?
         .ok_or(PersistenceError::NotInitialized)?;
-    // `queued`, `running` and `review` all have a live execution or a possible one.
-    if !matches!(status.as_str(), "completed" | "cancelled" | "failed") {
+    // BATCH-3 (R1): a `queued` Task is deletable when it owns no AgentRun that is
+    // actually executing. That is the "asked for it, never submitted it" shape:
+    // the run row exists but is still `created`, so nothing is in flight and
+    // nothing will run unless somebody submits. `running`/`verifying`/`paused`
+    // runs keep the Task undeletable -- letting those through would be a delete
+    // used to skip cancellation.
+    let deletable = match status.as_str() {
+        "completed" | "cancelled" | "failed" => true,
+        "queued" => {
+            // BATCH-3 (R1): `created` is not "executing" -- that run is waiting for
+            // a client to submit it, holds no worker slot, and will never start on
+            // its own. Everything past `created` is owned by the scheduler or the
+            // worker, so the Task stays undeletable.
+            let executing: Option<String> = writable
+                .connection()
+                .query_row(
+                    "SELECT agent_run_id FROM agent_runs
+                      WHERE task_id = ?1
+                        AND status NOT IN ('completed', 'failed', 'cancelled', 'created')
+                      LIMIT 1",
+                    params![task_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(PersistenceError::from)?;
+            executing.is_none()
+        }
+        _ => false,
+    };
+    if !deletable {
         return Err(PersistenceError::InvalidArgument(format!(
             "task {task_id} is not terminal (status={status})"
         )));
