@@ -1,150 +1,168 @@
+<div align="center">
+
 # Aether Tablet
 
-**English** | [简体中文](README.zh-CN.md)
+### Your Local AI Workspace.
 
-> **Your Local-First AI Agent Workspace** — From conversations to task execution and deliverable artifacts.
+**A Windows desktop where an AI agent plans and executes real tasks on your machine — then hands the results, files included, back into the conversation that asked for them.**
 
-Aether Tablet is a Windows desktop application where an AI agent plans and executes real tasks on your machine, then hands back the results — files included — inside the conversation that asked for them. Everything runs locally: your data lives in a SQLite database on your disk, and your model provider credentials are protected by Windows DPAPI.
+[![Version](https://img.shields.io/badge/version-0.1.0-4f6bff?style=flat-square&labelColor=0b1020)](CHANGELOG.md)
+[![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-4f6bff?style=flat-square&labelColor=0b1020)](#system-requirements)
+[![License](https://img.shields.io/badge/license-Apache--2.0-4f6bff?style=flat-square&labelColor=0b1020)](LICENSE)
+[![Release](https://img.shields.io/badge/release-source--only-4f6bff?style=flat-square&labelColor=0b1020)](#getting-started)
 
-<!-- SCREENSHOT: main application window (hero) -->
-<!-- docs/screenshots/launch/hero-1920.png — pending capture from a real build -->
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+</div>
+
+---
+
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/01-home-1920.png" alt="Aether Tablet home screen" width="100%">
+</p>
+
+<p align="center">
+  <em>One window for everything: recent tasks, the agents working on them, and a prompt box that starts the next one.</em>
+</p>
 
 ---
 
 ## Table of Contents
 
-- [Why Local-First](#why-local-first)
-- [Screenshots](#screenshots)
-- [Features](#features)
-- [Architecture](#architecture)
-- [Install](#install)
-- [Quick Start](#quick-start)
-- [Codebase](#codebase)
-- [System Requirements](#system-requirements)
-- [Current Support Scope](#current-support-scope)
-- [Known Limitations](#known-limitations)
+- [See Aether Tablet in Action](#see-aether-tablet-in-action)
+- [Core Capabilities](#core-capabilities)
+- [Agent Workflow](#agent-workflow)
+- [Architecture & Technology](#architecture--technology)
+- [Getting Started](#getting-started)
 - [Security & Privacy](#security--privacy)
-- [Roadmap](#roadmap)
-- [Contributing](#contributing)
-- [License](#license)
-- [Changelog](#changelog)
-- [Third-Party Notices](#third-party-notices)
+- [Known Limitations](#known-limitations)
+- [License & Credits](#license--credits)
 
 ---
 
-## Why Local-First
+## See Aether Tablet in Action
 
-Most AI workspaces are web applications: your conversations, your files and your context live on someone else's server. Aether Tablet takes the opposite position.
+Every capture below comes from a real 0.1.0 build running against DeepSeek. No mockups, no
+prototype imagery, no fabricated interface.
 
-| Concern | How Aether Tablet handles it |
-| --- | --- |
-| **Where is my data?** | In a local SQLite database under `%LOCALAPPDATA%\AetherOS\AetherTablet`. Nothing is synchronized to a cloud. |
-| **Where is my API key?** | Encrypted at rest with **Windows DPAPI**, scoped to your Windows user account. It is never placed on a command line or in an environment variable visible to other processes. |
-| **Who decides which model runs?** | You do. The provider, model identifier and endpoint are configuration you own. |
-| **Can I audit what the agent did?** | Yes. Every task transition and execution step is appended to a durable event journal you can read back. |
-| **What happens when I delete something?** | Deletion is a real, transactional operation. Files are queued and removed by a background cleanup worker, and the queue's state is durable across restarts. |
+### AI Conversation with File Delivery
 
-Aether Tablet is **not** an operating system, a cloud service, or a multi-tenant platform. It is a single-user desktop application that keeps your work on your machine.
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/02-chat-delivery-1920.png" alt="A conversation with a delivered Markdown file" width="100%">
+</p>
 
----
-
-## Screenshots
-
-<!-- All screenshot slots below are placeholders. They will be filled from a real
-     build once the release capture pass runs (see OPEN-SOURCE-P0-VISUAL-AUDIT).
-     No prototype or mockup imagery is used here. -->
-
-### Main Application UI
-
-<!-- SCREENSHOT SLOT: docs/screenshots/launch/hero-1920.png -->
-
-_Placeholder: main workspace, captured from a real build._
-
-### AI Conversation
-
-<!-- SCREENSHOT SLOT: docs/screenshots/launch/chat-1920.png -->
-
-_Placeholder: a conversation with agent results and delivered artifacts._
-
-### Agent Task Execution
-
-<!-- SCREENSHOT SLOT: docs/screenshots/launch/execution-1920.png -->
-
-_Placeholder: the execution timeline of a task, read back from the event journal._
+A request goes in; a real model call comes back, and the file the agent produced —
+`product-positioning.md` — arrives **in the same conversation** with its size, type, and open /
+download actions. The conversation is the delivery surface, not a task list somewhere else.
 
 ### Task Management
 
-<!-- SCREENSHOT SLOT: docs/screenshots/launch/tasks-1920.png -->
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/03-tasks-1920.png" alt="Task list backed by real executions" width="100%">
+</p>
 
-_Placeholder: the task list, including terminal tasks with their delete action._
+Each request becomes a task backed by its own agent run. Completion state here is read from the
+Core — nothing is simulated, and the filter counts (`completed`, `cancelled`, `failed`) are real.
 
-### Artifact Management
+### Files Produced by Agents
 
-<!-- SCREENSHOT SLOT: docs/screenshots/launch/artifacts-1920.png -->
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/04-files-1920.png" alt="Files produced by real conversations" width="100%">
+</p>
 
-_Placeholder: delivered files with their metadata and download action._
+Everything an agent produced, grouped by the conversation that asked for it. Each entry is a real
+file on disk, recorded with its digest and size, downloadable directly from here or from the
+conversation.
 
-### Workflow Demo
+### Agents
 
-<!-- GIF SLOT: docs/screenshots/launch/workflow.gif -->
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/05-agents-1920.png" alt="Agent view" width="100%">
+</p>
 
-_Placeholder: an animated recording of the full flow — prompt, execution, delivered file._
+The agent surface, and where runs that need a human decision are surfaced.
 
 ---
 
-## Features
+## Core Capabilities
 
-### Conversations
+<table>
+<tr><td width="33%" valign="top">
 
-- Multi-turn conversations stored locally and restored on restart.
-- Each assistant turn is backed by its own agent run, so a conversation is a sequence of real executions rather than one long prompt.
-- Conversation deletion removes the messages, the runs, and the tasks that **only** that conversation owns, inside a single transaction.
+### AI Conversation
+
+Multi-turn conversations stored locally and restored on restart. Each assistant turn is a real
+execution, not one long prompt.
+
+</td><td width="33%" valign="top">
 
 ### Agent Execution
 
-- Tasks move through an explicit lifecycle: `queued` → `running` → `review` → `completed`, with `cancelled` and `failed` as terminal outcomes.
-- Every transition is revision-checked, so a stale client action is rejected rather than silently overwriting newer state.
-- Execution steps and their timings are appended to a durable event journal and can be read back at any time.
+Tasks move through an explicit lifecycle with a durable event journal. Every transition is
+revision-checked, so a stale action is rejected rather than silently overwriting newer state.
 
-### Artifacts
+</td><td width="33%" valign="top">
 
-- Files produced by an agent are written to a local artifact store and recorded with their digest and size.
-- Downloads are verified against the recorded digest, so a corrupted payload is reported rather than served.
-- When a task or conversation is deleted, its files are queued for a background cleanup worker instead of being removed inline — the database and the filesystem converge rather than being forced into one atomic step.
+### Artifact Delivery
 
-### Task & Conversation Management
+Files produced by an agent are stored with their digest and size, and delivered back into the
+conversation that requested them. Downloads are verified against the recorded digest.
 
-- Terminal tasks can be deleted from the task list; active tasks are stopped with **cancel** rather than deleted.
-- Conversations can be deleted from the conversation list.
-- Deletion is idempotent: a repeated request replays its original result rather than acting twice.
+</td></tr>
+<tr><td width="33%" valign="top">
 
-### Model Providers
+### Local-first Architecture
 
-Aether Tablet ships with an LLM gateway that supports three provider shapes:
+A Rust Host owns your data behind a loopback-only, token-authenticated HTTP API. Nothing is sent
+anywhere except to the model provider you configure.
 
-| Provider | Endpoint shape |
-| --- | --- |
-| **DeepSeek** | `https://api.deepseek.com` |
-| **OpenAI** | `https://api.openai.com` |
-| **Ollama** | A local loopback endpoint you run yourself |
+</td><td width="33%" valign="top">
 
-Provider, model and endpoint are configured in **Settings**. The API key is stored through the desktop shell into DPAPI-protected storage.
+### Provider Configuration
 
-> **No provider is configured by default.** Until you configure one, the Host uses its own deterministic executor and records that provenance honestly — it never presents simulated work as a real model call.
+DeepSeek, OpenAI and Ollama endpoint shapes. Choose provider, model and endpoint in Settings; the
+key goes into Windows DPAPI storage, never into a file or a command line.
 
-### Appearance
+</td><td width="33%" valign="top">
 
-- Light, dark and system themes.
-- English and Simplified Chinese, switchable at any time.
-- Reduced-motion support that respects the OS setting.
+### Windows Desktop Experience
+
+Light, dark and system themes. English and Simplified Chinese. Reduced-motion support that respects
+the OS setting.
+
+</td></tr>
+</table>
 
 ---
 
-## Architecture
+## Agent Workflow
 
-Aether Tablet is three cooperating processes' worth of design in one desktop window: a React renderer, a Tauri desktop shell, and a Rust Host that owns your data.
+<p align="center">
+  <img src="docs/assets/oss-launch/aether-agent-workflow.gif" alt="One real session: an empty conversation, the request, and the answer appearing in place" width="80%">
+</p>
 
+One real session, start to finish: an empty conversation, the request being typed, and the answer
+appearing in place. The capture is a sequence of frames from a single run — nothing is composited.
+
+The full chain, as implemented in 0.1.0:
+
+```text
+Your message
+   └─> Task created
+         └─> Agent run created and bound to that message
+               └─> Model call through your configured provider
+                     └─> Result (and any produced files) written to the artifact store
+                           └─> Delivered back into the original conversation
 ```
+
+---
+
+## Architecture & Technology
+
+Aether Tablet is three cooperating processes' worth of design in one desktop window: a React
+renderer, a Tauri desktop shell, and a Rust Host that owns your data.
+
+```text
 ┌──────────────────────────────────────────────────────────────┐
 │  Renderer (React 19 + TypeScript)                            │
 │  Loaded from a loopback static server on 127.0.0.1:4173      │
@@ -177,48 +195,22 @@ Aether Tablet is three cooperating processes' worth of design in one desktop win
 
 ### Design constraints worth knowing
 
-- **The Core has no filesystem capability.** `aether-core` is a `core`-role crate with no file or network access; artifacts reach the disk through an `ArtifactStore` trait implemented in `aether-host`. An architecture checker (`npm run arch:check`) enforces this over the whole module graph.
-- **One writer.** A single process owns the SQLite connection, guarded by a writer lock; the runtime loop is single-threaded.
-- **Blocking work never runs on the loop thread.** Long filesystem removals happen on a dedicated worker so a slow disk cannot stall command handling or shutdown.
-- **The event journal is append-only.** Deletion removes rows from the state tables but never rewrites history.
+- **The Core has no filesystem capability.** `aether-core` is a `core`-role crate with no file or
+  network access; artifacts reach the disk through an `ArtifactStore` trait implemented in
+  `aether-host`. An architecture checker (`npm run arch:check`) enforces this over the whole module
+  graph.
+- **One writer.** A single process owns the SQLite connection, guarded by a writer lock; the runtime
+  loop is single-threaded.
+- **Blocking work never runs on the loop thread.** Long filesystem removals happen on a dedicated
+  worker so a slow disk cannot stall command handling or shutdown.
+- **The event journal is append-only.** Deletion removes rows from the state tables but never
+  rewrites history.
 
-Deeper design material lives in [`docs/architecture/`](docs/architecture/), starting with [`adr.md`](docs/architecture/adr.md) and [`module-dependencies.md`](docs/architecture/module-dependencies.md).
+Deeper design material lives in [`docs/architecture/`](docs/architecture/), starting with
+[`adr.md`](docs/architecture/adr.md) and
+[`module-dependencies.md`](docs/architecture/module-dependencies.md).
 
----
-
-## Install
-
-> **This is a source-first release.** A packaged installer is produced by the build
-> pipeline described in [INSTALL.md](INSTALL.md); it is not yet published as a
-> downloadable binary on a release page. Build from source to run Aether Tablet today.
-
-For full prerequisites, build steps and troubleshooting, see **[INSTALL.md](INSTALL.md)**.
-
-### Short version
-
-```powershell
-git clone https://github.com/evangel2022/aether-tablet.git
-cd aether-tablet
-npm install
-npm run desktop:build     # builds UI, Rust Host and the desktop shell
-npm run desktop:start
-```
-
----
-
-## Quick Start
-
-1. Launch Aether Tablet.
-2. Open **Settings → Model provider**.
-3. Choose a provider, enter the model identifier and endpoint, and save your API key.
-4. Return to **Chat** and describe what you want.
-5. Watch the task execute, then open the delivered result — files included — from the conversation.
-
-If you skip step 3, the application still runs, but tasks are executed by the deterministic local executor rather than a model, and the recorded provenance says so.
-
----
-
-## Codebase
+### Codebase
 
 ```text
 aether-tablet/
@@ -240,6 +232,63 @@ aether-tablet/
 └── tests/                       End-to-end suites
 ```
 
+---
+
+## Getting Started
+
+> **This is a source-first release.** No prebuilt installer ships with 0.1.0. Build it yourself with
+> the steps below; full prerequisites and troubleshooting are in [BUILDING.md](BUILDING.md).
+
+### System requirements
+
+| Requirement | Version / Notes |
+| --- | --- |
+| **Operating system** | Windows 11 (x64). Windows 10 is not a supported target. |
+| **WebView2** | Evergreen runtime. Preinstalled on Windows 11; the installer can bootstrap it if missing. |
+| **Rust** | 1.100.0, pinned by `rust-toolchain.toml`. |
+| **Node.js** | 20 or newer, with npm. |
+| **Build tools** | MSVC toolchain (Visual Studio Build Tools with the "Desktop development with C++" workload). |
+| **An LLM provider** | Optional to start the app, required for real model execution. |
+
+### Build
+
+```powershell
+git clone https://github.com/evangel2022/aether-tablet.git
+cd aether-tablet
+npm ci
+npm run desktop:build     # builds the UI, the Rust Host and the desktop shell
+```
+
+To produce an installer:
+
+```powershell
+npx tauri bundle --bundles nsis
+```
+
+The installer lands in `src-tauri/target/release/bundle/nsis/`.
+
+> **Use `npm run p04b:build` or `npm run desktop:build` — never `npm run build` on its own.** A
+> production bundle must select the Core backend at build time, and `vite.config.ts` refuses to
+> build without it. `desktop:build` sets that up for you.
+
+### Run
+
+```powershell
+npm run desktop:start
+```
+
+### First launch
+
+1. Aether Tablet opens and asks you to **create a local user** — display name, avatar tone and a
+   password. You type the password; it is hashed with Argon2id and never stored in plaintext.
+2. Open **Settings → Model provider**, choose DeepSeek / OpenAI / Ollama, set the model and endpoint,
+   and enter your API key.
+3. Return to **Chat** and describe what you want. A file-producing request comes back with the file
+   attached to that conversation and downloadable from there.
+
+If you skip step 2, the application still runs, but tasks are executed by the deterministic local
+executor rather than a model — and the recorded provenance says so.
+
 ### Verification commands
 
 ```powershell
@@ -252,121 +301,72 @@ cargo test --manifest-path crates/Cargo.toml --workspace   # Rust suite
 
 ---
 
-## System Requirements
-
-| Requirement | Version / Notes |
-| --- | --- |
-| **Operating system** | Windows 11 (x64). Windows 10 is not a supported target. |
-| **WebView2** | Evergreen runtime. Preinstalled on Windows 11; the installer can bootstrap it if missing. |
-| **Rust** | 1.100.0 (pinned by `rust-toolchain.toml`) for the Core workspace. |
-| **Node.js** | 20 or newer, with npm. |
-| **Build tools** | MSVC toolchain (Visual Studio Build Tools with the "Desktop development with C++" workload). |
-| **Disk** | Several GB for the Rust build tree; the application data itself is small. |
-| **An LLM provider** | Optional for the app to start, required for real model execution. |
-
----
-
-## Current Support Scope
-
-What is implemented and verified today:
-
-- ✅ Windows 11 desktop application with a native window
-- ✅ AI conversation with multi-turn history
-- ✅ Agent task lifecycle with a durable event journal
-- ✅ Task creation, execution, cancellation and deletion
-- ✅ Conversation creation and deletion with cascade semantics
-- ✅ File delivery, digest-verified download, and background cleanup after deletion
-- ✅ Local SQLite persistence that survives restarts
-- ✅ Provider configuration for DeepSeek, OpenAI and Ollama
-- ✅ DPAPI-protected credential storage
-- ✅ English and Simplified Chinese interface
-- ✅ Light / dark / system themes
-
----
-
-## Known Limitations
-
-- **Windows 11 x64 only.** No macOS, Linux or ARM64 build.
-- **Single user, single process.** There is no multi-user support, no clustering and no remote API.
-- **No cloud sync.** Data lives on one machine; there is no multi-device story.
-- **No auto-update.** A new version must be downloaded and installed manually.
-- **No code signing yet.** Windows SmartScreen may warn on first launch.
-- **Bring your own provider.** There is no bundled quota or free tier.
-- **Model quality is the provider's.** Aether Tablet orchestrates execution; it does not change what the model can do.
-- **No plugin ecosystem.** The provider and executor seams exist for extension, but no public plugin API is shipped.
-- **No third-party security audit.** The security posture is documented, not externally certified.
-- **Forgot-password is not available in this build.** Resetting a forgotten password requires an
-  Authenticode-signed elevated helper, and no code-signing certificate is provisioned yet, so the
-  entry point is hidden and replaced with a note. **Changing** the password from Settings works.
-- **No retry button for failed tasks.** A failed run can be re-submitted by sending the message
-  again; nothing re-runs it in place.
-- **Some Agents-page content is illustrative.** The expert profiles and activity trails on the
-  Agents page are example content. Real executions are read from the Core: see the "Needs
-  attention" panel on that page, the Tasks page, or the original conversation.
-- **The installer is built by you.** This repository does not ship prebuilt binaries; see
-  [INSTALL.md](INSTALL.md) for the build and packaging steps.
-
----
-
 ## Security & Privacy
 
 | Aspect | Behaviour |
 | --- | --- |
 | **Network listener** | The Host binds to loopback only. It is not reachable from other machines. |
 | **Authentication** | A per-process bearer token, issued at bootstrap and compared in constant time. It dies with the process. |
+| **Local identity** | Accounts are local. Passwords are hashed with Argon2id (m=64 MiB, t=3, p=4) and verified by the Host on every request. |
 | **Origin policy** | The API accepts one exact origin (`http://127.0.0.1:4173`) and refuses mutations that cannot prove same-origin Fetch Metadata. |
 | **Credentials** | API keys are encrypted with Windows DPAPI under your user account. They are never written to a config file in plaintext and never passed on a command line. |
 | **Outbound traffic** | Only to the LLM provider endpoint you configure — nothing else. |
 | **Telemetry** | None. Aether Tablet does not phone home. |
 | **Deleted data** | Removal is transactional in the database; files are queued to a cleanup worker and removed after commit. |
 
-If you find a security issue, please read [SECURITY.md](SECURITY.md).
+The security posture is documented, not externally certified. Aether Tablet has not undergone a
+third-party security audit.
 
 ---
 
-## Roadmap
+## Known Limitations
 
-Planned, **not yet implemented** — listed here so it is not mistaken for shipped functionality:
+Disclosed so they are not mistaken for omissions:
 
-- Packaged, signed installers with automatic updates
-- Additional platforms under evaluation
-- Richer agent tool surface
-- Export and import of conversations and artifacts
-- Public extension API for custom executors and providers
+1. **The installer is not code-signed.** Windows SmartScreen may warn on first launch. No
+   Authenticode certificate is provisioned for 0.1.0.
+2. **Forgot-password is unavailable in release builds.** The elevated helper must carry a valid
+   Authenticode signature, so with no certificate the entry point is hidden and replaced with an
+   explanatory note. **Changing** the password from Settings works.
+3. **No retry button for failed tasks.** A failed run is re-submitted by sending the message again;
+   nothing re-runs it in place.
+4. **Some Agents-page content is illustrative.** Expert profiles and activity trails on the Agents
+   page are example content. Real runs are read from the Core and shown in the "Needs attention"
+   panel, the Tasks page, or the original conversation.
+5. **Windows 11 x64 only.** No macOS, Linux or ARM64 build.
+6. **No auto-update.** A new version is downloaded and installed manually.
+7. **No third-party security audit.** The security posture is documented, not externally certified.
+8. **This release ships source only.** No prebuilt installer or binary is attached to the release.
 
-Nothing in this list is a commitment or a schedule.
+### Other scope notes
 
----
-
-## Contributing
-
-Contributions are welcome once the repository's contribution guide is published. Until then, please open an issue to discuss substantial changes before writing code.
-
-The codebase is verified by an architecture boundary checker and a large test suite; a change that crosses a module boundary will be rejected by `npm run arch:check` before review.
-
----
-
-## License
-
-[Apache License 2.0](LICENSE) — the full license text ships with this repository.
-
----
-
-## Acknowledgements
-
-Aether Tablet is built on the work of many open-source projects, including Rust, Tauri, React and the wider Rust and npm ecosystems. Their respective licenses are acknowledged in their own distributions.
+- **Single user, single process.** No multi-user support, no clustering, no remote API.
+- **No cloud sync.** Data lives on one machine.
+- **Bring your own provider.** There is no bundled quota or free tier.
+- **Model quality is the provider's.** Aether Tablet orchestrates execution; it does not change what
+  the model can do.
+- **No plugin ecosystem.** The provider and executor seams exist for extension, but no public plugin
+  API is shipped.
 
 ---
 
-## Changelog
+## License & Credits
 
-Release history, including every known limitation of this version, is in [CHANGELOG.md](CHANGELOG.md).
+Aether Tablet is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE).
+Copyright © 2026 Lei Meng.
+
+The build depends on 116 Rust crates and 344 npm packages, every one permissively licensed. No GPL,
+LGPL or AGPL component is linked. The bundled Inter font is under the SIL Open Font License 1.1.
+Full attribution is in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+### Release history
+
+See [CHANGELOG.md](CHANGELOG.md) for the 0.1.0 feature list and its known limitations.
 
 ---
 
-## Third-Party Notices
+<div align="center">
 
-The font, dependency and toolchain licences this build relies on are recorded in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+**[English](README.md)** · **[简体中文](README.zh-CN.md)**
 
-Building from source is documented in [BUILDING.md](BUILDING.md).
-
+</div>

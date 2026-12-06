@@ -1,222 +1,207 @@
+<div align="center">
+
 # Aether Tablet
 
-[English](README.md) | **简体中文**
+### 属于你的本地 AI 工作空间。
 
-> **让 AI 不只是聊天，而是真正完成任务。**
-> 一个面向 Windows 的本地优先 AI Agent 桌面工作空间 —— 从对话到任务执行，再到可交付的成果文件。
+**一个 Windows 桌面应用：AI Agent 在你的机器上规划并真实执行任务，然后把结果——包括生成的文件——直接交付回发起它的那次对话。**
 
-Aether Tablet 是一款 Windows 桌面应用。AI Agent 会在你的机器上规划并真实执行任务，然后把结果——包括生成的文件——直接交付回发起它的那次对话。一切都在本地运行：数据存储在你磁盘上的 SQLite 数据库中，模型 Provider 的凭据由 Windows DPAPI 保护。
+[![Version](https://img.shields.io/badge/version-0.1.0-4f6bff?style=flat-square&labelColor=0b1020)](CHANGELOG.md)
+[![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-4f6bff?style=flat-square&labelColor=0b1020)](#系统要求)
+[![License](https://img.shields.io/badge/license-Apache--2.0-4f6bff?style=flat-square&labelColor=0b1020)](LICENSE)
+[![Release](https://img.shields.io/badge/release-source--only-4f6bff?style=flat-square&labelColor=0b1020)](#快速开始)
 
-<!-- 截图：主界面（Hero） -->
-<!-- docs/screenshots/launch/hero-1920.png — 待从真实构建中截取 -->
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+</div>
+
+---
+
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/01-home-1920.png" alt="Aether Tablet 首页" width="100%">
+</p>
+
+<p align="center">
+  <em>一个窗口装下全部：最近的任务、正在推进的智能体，还有一个帮你开启下一件事的输入框。</em>
+</p>
 
 ---
 
 ## 目录
 
-- [为什么选择本地优先](#为什么选择本地优先)
-- [截图](#截图)
-- [功能](#功能)
-- [系统架构](#系统架构)
-- [安装](#安装)
+- [产品实际界面](#产品实际界面)
+- [核心能力](#核心能力)
+- [Agent 工作流](#agent-工作流)
+- [架构与技术](#架构与技术)
 - [快速开始](#快速开始)
-- [代码结构](#代码结构)
-- [环境要求](#环境要求)
-- [当前支持范围](#当前支持范围)
-- [已知限制](#已知限制)
 - [安全与隐私](#安全与隐私)
-- [路线图](#路线图)
-- [如何参与贡献](#如何参与贡献)
-- [许可证](#许可证)
-- [变更日志](#变更日志)
-- [第三方声明](#第三方声明)
+- [已知限制](#已知限制)
+- [许可证与致谢](#许可证与致谢)
 
 ---
 
-## 为什么选择本地优先
+## 产品实际界面
 
-市面上大多数 AI 工作空间是 Web 应用：你的对话、文件和上下文都存放在别人的服务器上。Aether Tablet 选择了相反的立场。
+以下截图全部来自真实的 0.1.0 构建，运行在 DeepSeek 上。没有 mockup，没有设计稿，没有伪造的界面。
 
-| 关注点 | Aether Tablet 的做法 |
-| --- | --- |
-| **我的数据在哪？** | 在 `%LOCALAPPDATA%\AetherOS\AetherTablet` 下的本地 SQLite 数据库中。不会同步到任何云端。 |
-| **我的 API Key 在哪？** | 使用 **Windows DPAPI** 加密存储，作用域限定在你的 Windows 用户账户。它不会出现在命令行上，也不会写成其他进程可见的环境变量。 |
-| **谁决定用哪个模型？** | 由你决定。Provider、模型标识和端点都是你自己持有和配置的。 |
-| **我能审计 Agent 做了什么吗？** | 可以。每一次任务状态流转和执行步骤都会追加写入持久化事件日志，随时可读回。 |
-| **我删除东西时真正发生了吗？** | 删除是真实的事务性操作。文件被加入清理队列，由后台清理 Worker 移除，队列状态跨重启持久有效。 |
+### AI 对话与文件交付
 
-Aether Tablet **不是**操作系统，**不是**云服务，也**不是**多租户平台。它是单用户桌面应用，把你的工作留在你的机器上。
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/02-chat-delivery-1920.png" alt="带文件交付的对话界面" width="100%">
+</p>
 
----
-
-## 截图
-
-<!-- 以下全部为占位位置。它们将在发布拍摄环节用真实构建补全
-     （见 OPEN-SOURCE-P0-VISUAL-AUDIT）。此处不使用任何原型或设计稿图片。 -->
-
-### 主界面
-
-<!-- 截图位置：docs/screenshots/launch/hero-1920.png -->
-
-_占位：真实构建的主工作区。_
-
-### AI 对话
-
-<!-- 截图位置：docs/screenshots/launch/chat-1920.png -->
-
-_占位：包含 Agent 结果与交付文件的对话。_
-
-### Agent 任务执行
-
-<!-- 截图位置：docs/screenshots/launch/execution-1920.png -->
-
-_占位：从事件日志读回的任务执行时间线。_
+请求发进去，真实模型响应回来，Agent 生成的文件——`product-positioning.md`——**回到同一条对话**
+里，带着大小、类型和打开 / 下载操作。对话本身就是交付界面，不需要去别的地方找任务结果。
 
 ### 任务管理
 
-<!-- 截图位置：docs/screenshots/launch/tasks-1920.png -->
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/03-tasks-1920.png" alt="由真实执行支撑的任务列表" width="100%">
+</p>
 
-_占位：任务列表，包含终态任务及其删除操作。_
+每个请求都会成为一个任务，并由它自己的 Agent 运行支撑。这里的状态读自 Core——没有任何模拟，
+筛选栏的计数（已完成、已取消、已失败）都是真实的。
 
-### 成果（Artifact）管理
+### Agent 产出的文件
 
-<!-- 截图位置：docs/screenshots/launch/artifacts-1920.png -->
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/04-files-1920.png" alt="真实对话产生的文件" width="100%">
+</p>
 
-_占位：已交付文件及其元数据和下载操作。_
+所有 Agent 产出的文件，按发起它的对话分组。每条都是磁盘上的真实文件，记录了摘要和大小，可以
+在这里直接下载，也可以回到对话里下载。
 
-### 流程演示
+### 智能体
 
-<!-- GIF 位置：docs/screenshots/launch/workflow.gif -->
+<p align="center">
+  <img src="docs/assets/oss-launch/screenshots-v2/05-agents-1920.png" alt="智能体界面" width="100%">
+</p>
 
-_占位：完整流程的动态录制 —— 发起请求、执行、交付文件。_
+智能体界面，以及需要人工判定的运行会在这里浮出。
 
 ---
 
-## 功能
+## 核心能力
 
-### 对话
+<table>
+<tr><td width="33%" valign="top">
 
-- 多轮对话在本地存储，重启后完整恢复。
-- 每一轮助手回复都由独立的 Agent Run 支撑，因此一段对话是一串真实执行，而不是一次超长提示。
-- 删除会话会在单个事务中移除其消息、运行记录，以及**仅由该会话拥有**的任务。
+### AI 对话
+
+多轮对话保存在本地，重启后恢复。每一轮助手回复都是一次真实执行，而不是一段超长 prompt。
+
+</td><td width="33%" valign="top">
 
 ### Agent 执行
 
-- 任务沿显式生命周期流转：`queued` → `running` → `review` → `completed`，`cancelled` 与 `failed` 为终态。
-- 每次状态流转都做版本校验，过期的客户端操作会被拒绝，而不是静默覆盖更新的状态。
-- 执行步骤及其耗时会追加写入持久化事件日志，随时可读回。
+任务沿明确的生命周期流转，并有持久化的事件日志。每次状态转换都做 revision 校验，过期的操作会被
+拒绝，而不是静默覆盖更新的状态。
 
-### 成果（Artifact）
+</td><td width="33%" valign="top">
 
-- Agent 产出的文件写入本地 Artifact 存储，并记录摘要与大小。
-- 下载时会与记录的摘要校验，损坏的载荷会被报告而不是照常下发。
-- 删除任务或会话时，其文件进入清理队列，由后台清理 Worker 处理 —— 数据库与文件系统最终一致，而不是强行塞进一个原子操作。
+### 成果交付
 
-### 任务与会话管理
+Agent 生成的文件带着摘要和大小存入 artifact store，并交付回发起请求的那条对话。下载时会按记录的
+摘要校验。
 
-- 终态任务可以在任务列表中删除；仍在执行中的任务应使用**取消**而不是删除。
-- 会话可以在会话列表中删除。
-- 删除是幂等的：重复请求会重放首次结果，而不是执行两次。
+</td></tr>
+<tr><td width="33%" valign="top">
 
-### 模型 Provider
+### 本地优先架构
 
-Aether Tablet 内置 LLM 网关，支持三种 Provider 形态：
+Rust Host 在仅绑定 loopback 的、带令牌鉴权的 HTTP API 后面管理你的数据。除了你配置的模型
+Provider，不会向任何地方发送内容。
 
-| Provider | 端点形态 |
-| --- | --- |
-| **DeepSeek** | `https://api.deepseek.com` |
-| **OpenAI** | `https://api.openai.com` |
-| **Ollama** | 由你自己运行的本地回环端点 |
+</td><td width="33%" valign="top">
 
-Provider、模型和端点在**设置**中配置。API Key 由桌面壳经 DPAPI 保护存储。
+### Provider 配置
 
-> **默认不配置任何 Provider。** 在你完成配置之前，Host 使用自带的确定性执行器，并如实记录其来源 —— 它不会把模拟执行伪装成真实模型调用。
+支持 DeepSeek、OpenAI 与 Ollama 三种 endpoint 形态。在设置里选择 Provider、模型与 endpoint；
+密钥进入 Windows DPAPI 存储，不写入文件、不出现在命令行。
 
-### 外观
+</td><td width="33%" valign="top">
 
-- 浅色、深色、跟随系统三种主题。
-- 中文与英文界面，可随时切换。
-- 减少动效支持，并遵循系统设置。
+### Windows 桌面体验
+
+浅色、深色与跟随系统三套主题。英文与简体中文。减少动效设置会尊重操作系统偏好。
+
+</td></tr>
+</table>
 
 ---
 
-## 系统架构
+## Agent 工作流
 
-Aether Tablet 在一个桌面窗口背后，由三部分协作：React 渲染层、Tauri 桌面壳，以及持有你数据的 Rust Host。
+<p align="center">
+  <img src="docs/assets/oss-launch/aether-agent-workflow.gif" alt="一次真实会话：空对话、输入请求、答案就地出现" width="80%">
+</p>
 
+一次真实会话的完整过程：空对话、请求被输入、答案就地出现。这段录制是单次运行的连续帧，没有任何
+合成。
+
+0.1.0 实际实现的完整链路：
+
+```text
+你的消息
+   └─> 创建 Task
+         └─> 创建 AgentRun 并绑定到这条消息
+               └─> 通过你配置的 Provider 发起模型调用
+                     └─> 结果（及产生的文件）写入 artifact store
+                           └─> 交付回原始对话
 ```
+
+---
+
+## 架构与技术
+
+Aether Tablet 在一个桌面窗口里，用三个协作的进程实现整套设计：React 渲染层、Tauri 桌面外壳，
+以及拥有你数据的 Rust Host。
+
+```text
 ┌──────────────────────────────────────────────────────────────┐
-│  渲染层（React 19 + TypeScript）                              │
-│  由 127.0.0.1:4173 上的回环静态服务器提供                      │
+│  渲染层 (React 19 + TypeScript)                              │
+│  由 127.0.0.1:4173 上的 loopback 静态服务加载               │
 └───────────────────────────┬──────────────────────────────────┘
-                            │ HTTP（同源、Bearer 令牌）
+                            │ HTTP（同源，bearer token）
                             ▼
 ┌──────────────────────────────────────────────────────────────┐
-│  Tauri 桌面壳（Rust）                                         │
-│  · 在回环地址上提供 UI                                         │
-│  · 启动并监督 Host 子进程                                      │
-│  · 通过 Windows DPAPI 存储 Provider 凭据                       │
+│  Tauri 桌面外壳 (Rust)                                       │
+│  · 在 loopback 上提供 UI                                     │
+│  · 启动并监管 Host 子进程                                    │
+│  · 通过 Windows DPAPI 存储 Provider 凭据                     │
 └───────────────────────────┬──────────────────────────────────┘
-                            │ 子进程 + stdin EOF 关闭信号
+                            │ 子进程 + stdin EOF 关闭
                             ▼
 ┌──────────────────────────────────────────────────────────────┐
-│  Aether Host（aether-host，Rust）                             │
-│  · 回环地址上的 HTTP API，令牌认证                              │
-│  · 单写者 SQLite（WAL，synchronous=FULL）                      │
-│  · 运行时循环：调度器、执行器、清理 Worker                       │
-│  · LLM 网关（DeepSeek / OpenAI / Ollama）                     │
+│  Aether Host (aether-host, Rust)                             │
+│  · loopback 上的 HTTP API，令牌鉴权                          │
+│  · 单写者 SQLite (WAL, synchronous=FULL)                     │
+│  · 运行时循环：调度器、执行器、清理 worker                   │
+│  · LLM 网关 (DeepSeek / OpenAI / Ollama)                     │
 └───────────────────────────┬──────────────────────────────────┘
                             │
               ┌─────────────┴─────────────┐
               ▼                           ▼
      state.sqlite3                  artifacts/
-     （任务、运行、事件、             （每个交付载荷一个
-       会话、成果、清理队列）           文件）
+     (任务、运行、事件、             (每个交付载荷
+      对话、产物、清理队列)           一个文件)
 ```
 
 ### 值得了解的设计约束
 
-- **Core 没有任何文件系统能力。** `aether-core` 是 `core` 角色 crate，不具备文件与网络访问；Artifact 通过 `aether-host` 实现的 `ArtifactStore` trait 落盘。架构检查器（`npm run arch:check`）会在整个模块图上强制这一点。
-- **单一写者。** 单个进程持有 SQLite 连接，由写者锁保护；运行时循环是单线程的。
-- **阻塞工作永不运行在循环线程上。** 耗时的文件删除在专用 Worker 上执行，慢磁盘无法拖住命令处理或关闭流程。
-- **事件日志只追加。** 删除会从状态表中移除行，但绝不改写历史。
+- **Core 没有文件系统能力。** `aether-core` 是 `core` 角色的 crate，不访问文件与网络；产物通过
+  `aether-host` 中实现的 `ArtifactStore` trait 落盘。架构检查器（`npm run arch:check`）在整个
+  模块图上强制这条约束。
+- **单写者。** 一个进程独占 SQLite 连接，由 writer lock 保护；运行时循环是单线程的。
+- **阻塞工作绝不在循环线程上执行。** 长时间的文件删除发生在专用 worker 上，慢磁盘不会卡住命令
+  处理或关闭流程。
+- **事件日志只追加。** 删除会移除状态表中的行，但从不重写历史。
 
-更深入的设计材料见 [`docs/architecture/`](docs/architecture/)，可从 [`adr.md`](docs/architecture/adr.md) 与 [`module-dependencies.md`](docs/architecture/module-dependencies.md) 开始。
+更深的设计材料在 [`docs/architecture/`](docs/architecture/)，可从
+[`adr.md`](docs/architecture/adr.md) 和
+[`module-dependencies.md`](docs/architecture/module-dependencies.md) 开始阅读。
 
----
-
-## 安装
-
-> **本次是源码优先发布。** 安装包由 [INSTALL.md](INSTALL.md) 描述的构建流程产出，
-> 目前尚未在 Release 页面提供可直接下载的二进制。今天请从源码构建以运行 Aether Tablet。
-
-完整前置条件、构建步骤与故障排查见 **[INSTALL.md](INSTALL.md)**。
-
-### 简要步骤
-
-```powershell
-git clone https://github.com/evangel2022/aether-tablet.git
-cd aether-tablet
-npm install
-npm run desktop:build     # 构建 UI、Rust Host 与桌面壳
-npm run desktop:start
-```
-
----
-
-## 快速开始
-
-1. 启动 Aether Tablet。
-2. 打开 **设置 → 模型 Provider**。
-3. 选择 Provider，填写模型标识与端点，保存 API Key。
-4. 回到**对话**，描述你想要的结果。
-5. 观察任务执行，然后从对话中打开交付结果——包括文件。
-
-如果你跳过第 3 步，应用依然可以运行，但任务会由本地确定性执行器完成而不是模型，且记录的来源信息会如实说明这一点。
-
----
-
-## 代码结构
+### 代码结构
 
 ```text
 aether-tablet/
@@ -227,16 +212,72 @@ aether-tablet/
 │   ├── aether-platform-windows/ Windows 实现（DPAPI、路径）
 │   ├── aether-core/             运行时循环、持久化、任务生命周期
 │   ├── aether-agent/            Agent 执行契约
-│   ├── aether-host/             HTTP API、组装根、Artifact 存储
+│   ├── aether-host/             HTTP API、组合根、artifact store
 │   └── aether-llm/              LLM 网关（DeepSeek / OpenAI / Ollama）
 ├── src/                         React 渲染层
-├── src-tauri/                   Tauri 桌面壳
+├── src-tauri/                   Tauri 桌面外壳
 ├── src-tauri/permissions/       生成的 Tauri 权限清单
 ├── tools/archcheck/             架构边界检查器
 ├── scripts/                     构建、截图与发布辅助脚本
-├── docs/                        架构、协议与设计笔记
+├── docs/                        架构、协议与设计说明
 └── tests/                       端到端测试套件
 ```
+
+---
+
+## 快速开始
+
+> **本次为源码优先发布。** 0.1.0 不附带预编译安装包。请按下面的步骤自行构建；完整前置条件与故障
+> 排查见 [BUILDING.md](BUILDING.md)。
+
+### 系统要求
+
+| 要求 | 版本 / 说明 |
+| --- | --- |
+| **操作系统** | Windows 11 (x64)。Windows 10 不是受支持目标。 |
+| **WebView2** | Evergreen 运行时。Windows 11 已预装；缺失时安装程序可代为引导。 |
+| **Rust** | 1.100.0，由 `rust-toolchain.toml` 锁定。 |
+| **Node.js** | 20 或更新，带 npm。 |
+| **构建工具** | MSVC 工具链（Visual Studio Build Tools，"使用 C++ 的桌面开发"工作负载）。 |
+| **LLM Provider** | 应用启动非必需，真实模型执行必需。 |
+
+### 构建
+
+```powershell
+git clone https://github.com/evangel2022/aether-tablet.git
+cd aether-tablet
+npm ci
+npm run desktop:build     # 构建 UI、Rust Host 与桌面外壳
+```
+
+生成安装包：
+
+```powershell
+npx tauri bundle --bundles nsis
+```
+
+安装包输出到 `src-tauri/target/release/bundle/nsis/`。
+
+> **请使用 `npm run p04b:build` 或 `npm run desktop:build`，不要单独运行 `npm run build`。**
+> 生产构建必须在编译期选定 Core 后端，`vite.config.ts` 在未选定时会拒绝构建。
+> `desktop:build` 已经替你配置好了。
+
+### 运行
+
+```powershell
+npm run desktop:start
+```
+
+### 首次启动
+
+1. Aether Tablet 打开后请你**创建本地用户**——显示名称、头像颜色和密码。密码由你输入，使用
+   Argon2id 哈希，绝不存明文。
+2. 打开 **设置 → 模型 Provider**，选择 DeepSeek / OpenAI / Ollama，设置模型与 endpoint，并输入
+   API Key。
+3. 回到**对话**，描述你想要的结果。涉及文件的请求会带着文件回到那条对话，可直接下载。
+
+若跳过第 2 步，应用仍可运行，但任务由确定性的本地执行器完成而非模型，并且记录的来源会如实
+说明这一点。
 
 ### 验证命令
 
@@ -250,117 +291,66 @@ cargo test --manifest-path crates/Cargo.toml --workspace   # Rust 测试套件
 
 ---
 
-## 环境要求
+## 安全与隐私
 
-| 要求 | 版本 / 说明 |
+| 方面 | 行为 |
 | --- | --- |
-| **操作系统** | Windows 11 (x64)。Windows 10 不是支持目标。 |
-| **WebView2** | 常青版运行时。Windows 11 已预装；缺失时安装程序可引导安装。 |
-| **Rust** | 1.100.0（由 `rust-toolchain.toml` 固定），用于 Core workspace。 |
-| **Node.js** | 20 或更新版本，附带 npm。 |
-| **构建工具** | MSVC 工具链（Visual Studio Build Tools，勾选"使用 C++ 的桌面开发"工作负载）。 |
-| **磁盘** | Rust 构建树需要数 GB；应用数据本身很小。 |
-| **LLM Provider** | 应用启动非必需；真实模型执行必需。 |
+| **网络监听** | Host 仅绑定 loopback，其他机器无法访问。 |
+| **鉴权** | 每进程一枚 bearer token，启动时签发，恒定时间比较，随进程消亡。 |
+| **本地身份** | 账号是本地的。密码使用 Argon2id（m=64 MiB, t=3, p=4）哈希，Host 在每次请求时校验。 |
+| **来源策略** | API 只接受一个确切的来源（`http://127.0.0.1:4173`），拒绝无法证明同源 Fetch Metadata 的写操作。 |
+| **凭据** | API Key 在你的用户账户下由 Windows DPAPI 加密。从不以明文写入配置文件，也从不放在命令行上。 |
+| **出站流量** | 仅发往你配置的 LLM Provider endpoint，没有其他。 |
+| **遥测** | 无。Aether Tablet 不会回传任何数据。 |
+| **删除数据** | 数据库中的删除是事务性的；文件进入清理队列，在提交后移除。 |
 
----
-
-## 当前支持范围
-
-今天已经实现并验证的内容：
-
-- ✅ Windows 11 桌面应用，原生窗口
-- ✅ 多轮 AI 对话与历史记录
-- ✅ Agent 任务生命周期与持久化事件日志
-- ✅ 任务创建、执行、取消与删除
-- ✅ 会话创建与删除（含级联语义）
-- ✅ 文件交付、摘要校验下载、删除后后台清理
-- ✅ 本地 SQLite 持久化，重启后恢复
-- ✅ DeepSeek、OpenAI、Ollama 的 Provider 配置
-- ✅ DPAPI 保护的凭据存储
-- ✅ 中文与英文界面
-- ✅ 浅色 / 深色 / 跟随系统主题
+安全态势有文档说明，但未经外部认证。Aether Tablet 尚未经过第三方安全审计。
 
 ---
 
 ## 已知限制
 
-- **仅支持 Windows 11 x64。** 没有 macOS、Linux 或 ARM64 构建。
+如实披露，以免被误认为疏漏：
+
+1. **安装包未做代码签名。** 首次启动时 Windows SmartScreen 可能给出提示。0.1.0 未配置
+   Authenticode 证书。
+2. **Release 构建中「忘记密码」不可用。** 提权 helper 必须携带有效的 Authenticode 签名，无证书时
+   该入口被隐藏并替换为说明文字。在设置中**修改**密码可以正常工作。
+3. **失败任务没有重试按钮。** 重新发送消息即可重新提交；没有原地重新执行的功能。
+4. **Agents 页面部分内容为示例。** 该页的专家档案与活动轨迹是示例内容。真实的运行读自 Core，
+   显示在该页的「需要关注的执行」面板、任务页，或原始对话中。
+5. **仅支持 Windows 11 x64。** 没有 macOS、Linux 或 ARM64 构建。
+6. **无自动更新。** 新版本需要手动下载并安装。
+7. **未做第三方安全审计。** 安全态势有文档说明，但没有外部认证。
+8. **本次发布仅含源码。** 发布页不附带预编译安装包或二进制文件。
+
+### 其他范围说明
+
 - **单用户、单进程。** 不支持多用户、不支持集群、不提供远程 API。
-- **无云同步。** 数据只在一台机器上，不提供多设备方案。
-- **无自动更新。** 新版本需要手动下载并安装。
-- **暂未做代码签名。** 首次启动时 Windows SmartScreen 可能给出提示。
+- **无云同步。** 数据只在一台机器上。
 - **需要自备 Provider。** 不内置任何额度或免费档位。
-- **模型质量由 Provider 决定。** Aether Tablet 负责编排执行，不改变模型本身的能力。
+- **模型质量取决于 Provider。** Aether Tablet 负责编排执行，不改变模型本身的能力。
 - **暂无插件生态。** Provider 与执行器扩展点已经存在，但尚未发布公开插件 API。
-- **未做第三方安全审计。** 安全态势有文档说明，但没有外部认证。
-- **本版本不提供「忘记密码」。** 重置忘记的密码需要有 Authenticode 签名的提权 helper，
-  当前尚未配置代码签名证书，因此该入口被隐藏并替换为说明文字。**修改**密码可在设置中完成。
-- **失败任务没有重试按钮。** 失败的运行需要重新发送消息；没有原地重新执行的功能。
-- **Agents 页面部分内容为示例。** 该页的专家档案与活动轨迹是示例内容。真实执行记录来自 Core：
-  请看该页的「需要关注的执行」面板、任务页，或原始对话。
-- **安装包需要自行构建。** 本仓库不提供预编译二进制；构建与打包步骤见 [INSTALL.md](INSTALL.md)。
 
 ---
 
-## 安全与隐私
+## 许可证与致谢
 
-| 方面 | 行为 |
-| --- | --- |
-| **网络监听** | Host 只绑定回环地址，其他机器无法访问。 |
-| **认证** | 每进程一次性 Bearer 令牌，bootstrap 时签发，恒定时间比较，随进程结束失效。 |
-| **来源策略** | API 只接受唯一精确来源（`http://127.0.0.1:4173`），无法证明同源的变更请求会被拒绝。 |
-| **凭据** | API Key 使用 Windows DPAPI 在你的用户账户下加密。不写入明文配置文件，不通过命令行传递。 |
-| **出站流量** | 仅发往你配置的 LLM Provider 端点，别无其他。 |
-| **遥测** | 无。Aether Tablet 不回传任何数据。 |
-| **删除数据** | 数据库内为事务性移除；文件进入清理队列，在事务提交后由 Worker 实际删除。 |
+Aether Tablet 以 **Apache License 2.0** 授权，详见 [LICENSE](LICENSE)。
+Copyright © 2026 Lei Meng。
 
-如发现安全问题，请阅读 [SECURITY.md](SECURITY.md)。
+构建依赖 116 个 Rust crate 与 344 个 npm 包，全部为宽松许可。没有链接任何 GPL、LGPL 或 AGPL
+组件。内置的 Inter 字体使用 SIL Open Font License 1.1。完整署名见
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
----
+### 发布历史
 
-## 路线图
-
-以下为**规划中、尚未实现**的内容 —— 列出以免与已发布功能混淆：
-
-- 已签名安装包与自动更新
-- 评估中的其他平台
-- 更丰富的 Agent 工具面
-- 会话与成果的导出 / 导入
-- 面向自定义执行器与 Provider 的公开扩展 API
-
-本列表不构成任何承诺或时间表。
+0.1.0 的功能清单与已知限制见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
-## 如何参与贡献
+<div align="center">
 
-仓库的贡献指南发布后，欢迎参与贡献。在此之前，较大的改动请先开 Issue 讨论。
+**[English](README.md)** · **[简体中文](README.zh-CN.md)**
 
-代码库由架构边界检查器和大量测试保障；任何跨越模块边界的改动都会在评审前被 `npm run arch:check` 拒绝。
-
----
-
-## 许可证
-
-[Apache License 2.0](LICENSE) —— 完整许可证文本随本仓库分发。
-
----
-
-## 致谢
-
-Aether Tablet 建立在众多开源项目的成果之上，包括 Rust、Tauri、React 以及更广泛的 Rust 与 npm 生态。各项目的许可证在其自身分发包中予以说明。
-
----
-
-## 变更日志
-
-发布历史（含本版本全部已知限制）见 [CHANGELOG.md](CHANGELOG.md)。
-
----
-
-## 第三方声明
-
-本构建所依赖的字体、依赖库与工具链许可证记录在 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
-
-从源码构建的说明见 [BUILDING.md](BUILDING.md)。
-
+</div>
